@@ -6865,7 +6865,7 @@ var MediaStreams = class _MediaStreams {
     this.published.set(id, p);
     if (levels.length) {
       const started = performance.now();
-      p.timer = setInterval(() => this.encodeTick(p, started), Math.round(1e3 / opts.fps));
+      p.timer = workerInterval(() => this.encodeTick(p, started), Math.round(1e3 / opts.fps));
     }
     if (given.audio) p.audio = await this.startAudioSend(p, given.audio);
     this.streams.set(id, { ...info, seen: now() });
@@ -6879,7 +6879,8 @@ var MediaStreams = class _MediaStreams {
     const p = this.published.get(id);
     if (!p) return;
     this.published.delete(id);
-    if (p.timer) clearInterval(p.timer);
+    p.timer?.();
+    p.timer = null;
     if (p.announceTimer) clearInterval(p.announceTimer);
     for (const l of p.levels) {
       if (l.keyTimer) clearTimeout(l.keyTimer);
@@ -7858,6 +7859,20 @@ function waitOpen(channel, ms) {
   });
 }
 var sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+function workerInterval(fn, ms) {
+  try {
+    const url = URL.createObjectURL(new Blob([`setInterval(() => postMessage(0), ${Math.max(1, ms)})`], { type: "text/javascript" }));
+    const worker = new Worker(url);
+    worker.onmessage = () => fn();
+    return () => {
+      worker.terminate();
+      URL.revokeObjectURL(url);
+    };
+  } catch {
+    const t = setInterval(fn, ms);
+    return () => clearInterval(t);
+  }
+}
 
 // src/files.ts
 var FILES_PAYLOAD_PREFIX = "pp-files-";
