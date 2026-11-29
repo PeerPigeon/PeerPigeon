@@ -294,6 +294,7 @@
                   :title="formatHopTrace(entry.hopPath, entry.hops)"
                 >{{ formatHopLatency(entry.hops, entry.latencyMs) }}</div>
               </div>
+              <p v-if="aiWriting" class="ai-writing" data-testid="ai-writing">PigeonAI is writing…</p>
             </div>
 
             <div class="ai-box" data-testid="ai-box">
@@ -913,6 +914,8 @@ export default {
       // The prompts this room has had (newest first), as PigeonAI keeps them; asked for when History opens.
       aiHistory: [],
       aiHistoryOpen: false,
+      // PigeonAI's answer on its way: "PigeonAI is writing…" until its words come, then its line grows.
+      aiWriting: false,
       // True for a moment after the last link drops; see gossipBadgeSnapshot.
       noLinksHeld: false,
       // Dark unless this browser chose light (Light / Dark in the top bar).
@@ -1505,6 +1508,18 @@ export default {
     /** PigeonAI's gossip (the room's prompt); true when the payload was one. */
     handleAiPayload(payload, sourcePeer, local) {
       const type = payload?.__ppType;
+      if (type === 'pigeonai:writing') {
+        if (!local) {
+          if (!this.aiPeer) this.aiPeer = sourcePeer;
+          this.aiWriting = true;
+          if (this.autoScroll) this.$nextTick(() => this.scrollToBottom());
+        }
+        return true;
+      }
+      if (type === 'pigeonai:stream') {
+        if (!local) this.takeAiStream(payload, sourcePeer).catch(() => {});
+        return true;
+      }
       if (type === 'pigeonai:history') {
         if (!local && Array.isArray(payload.items)) {
           this.aiHistory = payload.items
@@ -1522,6 +1537,47 @@ export default {
       } else if (type === 'pigeonai:system-set') {
         this.takeAiSystem({ ...payload, by: sourcePeer });
       }
+      return true;
+    },
+
+    /** A chat line PigeonAI's answer is being written in (its stream's id), if there is one. */
+    aiStreamLine(id) {
+      return this.chatLogBuffer.find((e) => e.streamId === id) || null;
+    },
+    /** PigeonAI's answer so far (sealed as the chat is): its line, made or grown; gone, taken out. */
+    async takeAiStream(payload, sourcePeer) {
+      const id = String(payload.id || '');
+      if (!id) return;
+      const line = this.aiStreamLine(id);
+      if (payload.gone) {
+        this.aiWriting = false;
+        if (line && !line.streamDone) this.chatLogBuffer = this.chatLogBuffer.filter((e) => e !== line);
+        return;
+      }
+      if (line?.streamDone || !this.cryptoProtocol) return;
+      const direct = !!payload.direct && typeof payload.direct === 'object';
+      const text = direct
+        ? `[DM] ${await this.cryptoProtocol.decryptEncryptedDirect(payload.direct)}`
+        : await this.cryptoProtocol.decryptEncryptedBroadcast(payload.room);
+      if (!text) return;
+      this.aiWriting = false;
+      const again = this.aiStreamLine(id);
+      if (again?.streamDone) return;
+      if (again) again.text = text;
+      else {
+        this.messagesSeen++;
+        this.addLog('received', text, sourcePeer, 1, false, { icon: direct ? 'directReceive' : 'received', direct, streamId: id });
+      }
+      if (this.autoScroll) this.$nextTick(() => this.scrollToBottom());
+    },
+    /** PigeonAI's answer itself: into the line it was written in (true), or false when it wasn't streamed. */
+    finishAiStream(sourcePeer, text, direct) {
+      if (!sourcePeer || sourcePeer !== this.aiPeer) return false;
+      this.aiWriting = false;
+      const line = [...this.chatLogBuffer].reverse().find((e) => e.streamId && !e.streamDone && e.sender === sourcePeer && !!e.direct === direct);
+      if (!line) return false;
+      line.text = text;
+      line.streamDone = true;
       return true;
     },
 
@@ -2771,6 +2827,8 @@ export default {
             ? Number(gossipReceivedAt)
             : Date.now();
           const sourcePeer = String(fromPeer || message?.sender || 'peer');
+          // PigeonAI's answer, already shown as it was written: it takes that line's place.
+          if (this.finishAiStream(sourcePeer, plaintext, false)) return;
           this.messagesSeen++;
           this.addLog('received', plaintext, sourcePeer, message.hops, false, {
             icon: 'received',
@@ -2781,6 +2839,7 @@ export default {
           if (this.autoScroll) this.$nextTick(() => this.scrollToBottom());
         });
         this.cryptoProtocol.on('encryptedDirectReceived', ({ plaintext, message }) => {
+          if (this.finishAiStream(String(message.from || ''), `[DM] ${plaintext}`, true)) return;
           this.messagesSeen++;
           this.addLog('received', `[DM] ${plaintext}`, String(message.from || 'peer'), 0, false, {
             direct: true,
@@ -3766,6 +3825,7 @@ export default {
       const from = String(message.from || 'peer');
       const payload = normalizeMessagePayload(message?.data);
       if (this.isStorageInternalPayload(payload)) return;
+      if (this.handleAiPayload(payload, from, false)) return;
 
       if (this.isCryptoPublicInfoPayload(payload)) {
         if (this.cryptoProtocol) return;
@@ -4783,6 +4843,7 @@ export default {
         icon: String(options.icon || ''),
         messageId: String(options.messageId || ''),
         latencyMs: Number.isFinite(latencyMs) && latencyMs >= 0 ? Math.round(latencyMs) : null,
+        streamId: String(options.streamId || ''),
         hopPath: Array.isArray(options.hopPath)
           ? options.hopPath.filter((peerId) => typeof peerId === 'string' && peerId.length > 0)
           : [],
@@ -6201,6 +6262,7 @@ select.input {
 }
 
 /* PigeonAI: whether it is here, and the room's system prompt */
+.ai-writing { margin: 0.3rem 0 0; font-size: 0.85rem; color: var(--ink-2); font-style: italic; }
 .ai-box {
   border: 1px solid var(--line);
   border-radius: 8px;
