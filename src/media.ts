@@ -76,6 +76,12 @@ export interface MediaPublishOptions {
   /** The high level's size; medium is half, low a quarter. */
   width?: number;
   height?: number;
+  /**
+   * The most the high level is, scaled down to fit (1280×720 unless set). A shared screen wants more:
+   * 1920×1200, say, so its text can be read.
+   */
+  maxWidth?: number;
+  maxHeight?: number;
   fps?: number;
   /** The high level's bitrate, bits a second. */
   bitrate?: number;
@@ -144,7 +150,7 @@ interface LevelEncoder { level: number; width: number; height: number; fps: numb
 interface Published {
   id: string;
   name: string;
-  opts: Required<Omit<MediaPublishOptions, 'name' | 'width' | 'height' | 'levels'>>;
+  opts: Required<Omit<MediaPublishOptions, 'name' | 'width' | 'height' | 'levels' | 'maxWidth' | 'maxHeight'>>;
   video: HTMLVideoElement | null;
   ownVideo: boolean;
   levels: LevelEncoder[];
@@ -399,7 +405,7 @@ export class MediaStreams {
       }
       const srcW = options.width ?? (video.videoWidth || 1280);
       const srcH = options.height ?? (video.videoHeight || 720);
-      const scale = Math.min(1, 1280 / srcW, 720 / srcH);
+      const scale = Math.min(1, (options.maxWidth ?? 1280) / srcW, (options.maxHeight ?? 720) / srcH);
       const highW = even(srcW * scale); const highH = even(srcH * scale);
       const plan = options.levels === false
         ? [{ level: 2, div: 1, rate: 1, fps: opts.fps }]

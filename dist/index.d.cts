@@ -1564,6 +1564,12 @@ interface MediaPublishOptions {
     /** The high level's size; medium is half, low a quarter. */
     width?: number;
     height?: number;
+    /**
+     * The most the high level is, scaled down to fit (1280×720 unless set). A shared screen wants more:
+     * 1920×1200, say, so its text can be read.
+     */
+    maxWidth?: number;
+    maxHeight?: number;
     fps?: number;
     /** The high level's bitrate, bits a second. */
     bitrate?: number;
