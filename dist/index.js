@@ -3654,7 +3654,7 @@ var StorageServerLink = class {
     }
     if (data.t === "cleared") {
       if (validRoom(data.room) && validSlots(data.slots) && typeof data.at === "number" && typeof data.sig === "string" && typeof data.by === "string") {
-        this.emit({ type: "cleared", server: from, room: data.room, slots: data.slots, at: data.at, sig: data.sig, by: data.by });
+        this.emit({ type: "cleared", server: from, room: data.room, slots: data.slots, at: data.at, sig: data.sig, by: data.by, ...data.erase ? { erase: true } : {} });
       }
       return;
     }
@@ -3821,16 +3821,30 @@ var StorageServerLink = class {
    * server moves them aside and takes no copy of them as old or older again, and tells the peers watching
    * the room. Resolves with how many it moved, or null if it refused or could not be reached.
    */
-  async clearAt(serverId, room, slots, sign, waitMs = 6e3) {
+  /**
+   * Clears records off one server, signed by `sign`: as its owner (the default), or as an owned room's owner
+   * (options.by, their key). options.erase: the server deletes them outright instead of setting them aside.
+   */
+  async clearAt(serverId, room, slots, sign, waitMs = 6e3, options = {}) {
     const all = [...new Set(slots)];
     if (!validRoom(room) || !validSlots(all, Infinity) || !await this.linkTo(serverId, waitMs)) return null;
     let moved = 0;
     for (let i = 0; i < all.length; i += CLEAR_MAX_SLOTS) {
       const part = all.slice(i, i + CLEAR_MAX_SLOTS);
       const at = Date.now();
-      const sig = await sign(clearText(serverId, room, part, at)).catch(() => null);
+      const sig = await sign(clearText(serverId, room, part, at, !!options.erase)).catch(() => null);
       if (!sig) return null;
-      const answer = await this.ask(serverId, { pp: PP, t: "clear", req: newReq(), room, slots: part, at, sig });
+      const answer = await this.ask(serverId, {
+        pp: PP,
+        t: "clear",
+        req: newReq(),
+        room,
+        slots: part,
+        at,
+        sig,
+        ...options.erase ? { erase: true } : {},
+        ...options.by ? { by: options.by } : {}
+      });
       if (answer?.t !== "clearr" || !answer.ok) return null;
       moved += answer.moved ?? 0;
     }
@@ -3984,7 +3998,7 @@ var MemoryServerRecordStore = class {
     for (const b of this.blobMap.values()) bytes += b.length;
     return { count: this.blobMap.size, bytes };
   }
-  async remove(room, slots, at) {
+  async remove(room, slots, at, _options) {
     let moved = 0;
     for (const slot of slots) {
       if (this.byRoom.get(room)?.delete(slot)) moved++;
@@ -4003,7 +4017,7 @@ var STATS_SKEW_MS = 5 * 6e4;
 var grantText = (owner, member, until) => JSON.stringify(["pp-console-grant", 1, owner, member, until]);
 var revokeText = (serverId, member, at, restore) => JSON.stringify(["pp-ss-revoke", 1, serverId, member, at, restore]);
 var CLEAR_MAX_SLOTS = 200;
-var clearText = (serverId, room, slots, at) => JSON.stringify(["pp-ss-clear", 1, serverId, room, [...slots].sort(), at]);
+var clearText = (serverId, room, slots, at, erase = false) => erase ? JSON.stringify(["pp-ss-clear", 2, serverId, room, [...slots].sort(), at, "erase"]) : JSON.stringify(["pp-ss-clear", 1, serverId, room, [...slots].sort(), at]);
 var StorageServer = class {
   constructor(node, store = new MemoryServerRecordStore(), options = {}) {
     this.node = node;
@@ -4313,15 +4327,17 @@ var StorageServer = class {
         return;
       }
       case "clear": {
-        const owner = this.owner();
+        const by = typeof data.by === "string" && data.by ? data.by : null;
+        const signer = by ? validRoom(data.room) && data.room === await ownedRoomOf(by) ? by : null : this.owner();
+        const erase = data.erase === true;
         const id = this.node.getClientId() ?? "";
-        const fine = !!owner && validRoom(data.room) && validSlots(data.slots) && typeof data.sig === "string" && typeof data.at === "number" && Math.abs(Date.now() - data.at) <= STATS_SKEW_MS && await verifyMessage(clearText(id, data.room, data.slots, data.at), data.sig, owner).catch(() => false);
+        const fine = !!signer && validRoom(data.room) && validSlots(data.slots) && typeof data.sig === "string" && typeof data.at === "number" && Math.abs(Date.now() - data.at) <= STATS_SKEW_MS && await verifyMessage(clearText(id, data.room, data.slots, data.at, erase), data.sig, signer).catch(() => false);
         if (!fine) return void this.send(from, { pp: PP, t: "clearr", req: data.req, ok: false, why: "not-owner" });
         if (!this.store.remove) return void this.send(from, { pp: PP, t: "clearr", req: data.req, ok: false, why: "unsupported" });
-        const moved = await this.store.remove(data.room, data.slots, data.at);
+        const moved = await this.store.remove(data.room, data.slots, data.at, erase ? { erase: true } : void 0);
         this.send(from, { pp: PP, t: "clearr", req: data.req, ok: true, moved });
         for (const peer of this.watchers.get(data.room)?.keys() ?? []) {
-          this.send(peer, { pp: PP, t: "cleared", room: data.room, slots: data.slots, at: data.at, sig: data.sig, by: owner });
+          this.send(peer, { pp: PP, t: "cleared", room: data.room, slots: data.slots, at: data.at, sig: data.sig, by: signer, ...erase ? { erase: true } : {} });
         }
         return;
       }
@@ -4902,6 +4918,34 @@ var PeerPigeonStorage = class {
     }
   }
   /**
+   * The owner erasing this owned room from its storage servers: every record of it they keep (and its
+   * deletes) goes for good, not set aside, signed with the owner's key. Pages reading the room drop it.
+   * How many records went; null when no server could be asked or none took it (an older server, say).
+   */
+  async eraseFromServers(waitMs = 6e3) {
+    if (!this.owner || !this.servers || !this.serverIds || this.signingKeys?.pub !== this.owner) return null;
+    const priv = this.signingKeys.priv;
+    const room = this.serverIds.room;
+    const tags = /* @__PURE__ */ new Set();
+    for (const space of ["public", "user", "frozen", "epublic"]) tags.add((await this.slotOf(space, "")).tag);
+    let erased = 0, took = false;
+    for (const id of this.servers.serversFor(room)) {
+      const recs = await this.servers.listAt(id, room, waitMs).catch(() => null);
+      if (!recs) continue;
+      const slots = recs.filter((r) => tags.has(r.tag)).map((r) => r.slot);
+      if (!slots.length) {
+        took = true;
+        continue;
+      }
+      const n = await this.servers.clearAt(id, room, slots, (text) => signMessage(text, priv), waitMs, { erase: true, by: this.owner }).catch(() => null);
+      if (n !== null) {
+        took = true;
+        erased += n;
+      }
+    }
+    return took ? erased : null;
+  }
+  /**
    * Sign this peer's changes as an account from now on: its keys (after the
    * person signs in), so what they write is theirs on every device they sign
    * in from. null goes back to the keys this storage started with (signing out).
@@ -4984,8 +5028,8 @@ var PeerPigeonStorage = class {
    * or older go, each with a tombstone so a peer that still has one does not bring it back.
    */
   async applyServerClear(c) {
-    if (!this.clearers.has(c.by) || !this.serverIds) return 0;
-    if (!await verifyMessage2(clearText(c.server, c.room, c.slots, c.at), c.sig, c.by).catch(() => false)) return 0;
+    if (!(this.clearers.has(c.by) || !!this.owner && c.by === this.owner) || !this.serverIds) return 0;
+    if (!await verifyMessage2(clearText(c.server, c.room, c.slots, c.at, !!c.erase), c.sig, c.by).catch(() => false)) return 0;
     const slots = new Set(c.slots);
     const driver = this.requireDriver();
     let dropped = 0;
