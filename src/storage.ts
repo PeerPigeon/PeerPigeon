@@ -897,6 +897,30 @@ export class PeerPigeonStorage {
   }
 
   /**
+   * The owner erasing this owned room from its storage servers: every record of it they keep (and its
+   * deletes) goes for good, not set aside, signed with the owner's key. Pages reading the room drop it.
+   * How many records went; null when no server could be asked or none took it (an older server, say).
+   */
+  async eraseFromServers(waitMs = 6_000): Promise<number | null> {
+    if (!this.owner || !this.servers || !this.serverIds || this.signingKeys?.pub !== this.owner) return null;
+    const priv = this.signingKeys.priv;
+    const room = this.serverIds.room;
+    // An owner's rooms share one room on the servers: this one's records are the ones with its tags.
+    const tags = new Set<string>();
+    for (const space of ['public', 'user', 'frozen', 'epublic'] as StorageSpace[]) tags.add((await this.slotOf(space, '')).tag);
+    let erased = 0, took = false;
+    for (const id of this.servers.serversFor(room)) {
+      const recs = await this.servers.listAt(id, room, waitMs).catch(() => null);
+      if (!recs) continue;
+      const slots = recs.filter((r) => tags.has(r.tag)).map((r) => r.slot);
+      if (!slots.length) { took = true; continue; }
+      const n = await this.servers.clearAt(id, room, slots, (text) => signMessage(text, priv), waitMs, { erase: true, by: this.owner }).catch(() => null);
+      if (n !== null) { took = true; erased += n; }
+    }
+    return took ? erased : null;
+  }
+
+  /**
    * Sign this peer's changes as an account from now on: its keys (after the
    * person signs in), so what they write is theirs on every device they sign
    * in from. null goes back to the keys this storage started with (signing out).
@@ -981,9 +1005,10 @@ export class PeerPigeonStorage {
    * Records cleared off a server by a key this node trusts to clear (clearers): its copies of them as old
    * or older go, each with a tombstone so a peer that still has one does not bring it back.
    */
-  private async applyServerClear(c: { server: string; room: string; slots: string[]; at: number; sig: string; by: string }): Promise<number> {
-    if (!this.clearers.has(c.by) || !this.serverIds) return 0;
-    if (!(await verifyMessage(clearText(c.server, c.room, c.slots, c.at), c.sig, c.by).catch(() => false))) return 0;
+  private async applyServerClear(c: { server: string; room: string; slots: string[]; at: number; sig: string; by: string; erase?: boolean }): Promise<number> {
+    // A key trusted to clear, or this owned room's own owner (erasing their room).
+    if (!(this.clearers.has(c.by) || (!!this.owner && c.by === this.owner)) || !this.serverIds) return 0;
+    if (!(await verifyMessage(clearText(c.server, c.room, c.slots, c.at, !!c.erase), c.sig, c.by).catch(() => false))) return 0;
     const slots = new Set(c.slots);
     const driver = this.requireDriver();
     let dropped = 0;
