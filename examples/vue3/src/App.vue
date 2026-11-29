@@ -319,11 +319,30 @@
                   <span class="note">{{ aiSystemNote }}</span>
                   <button
                     type="button"
+                    class="link-btn"
+                    data-testid="ai-history"
+                    :aria-expanded="aiHistoryOpen"
+                    :disabled="!aiHere && !aiHistory.length"
+                    @click="toggleAiHistory"
+                  >{{ aiHistoryOpen ? 'Hide history' : 'History' }}</button>
+                  <button
+                    type="button"
                     class="btn btn-go"
                     data-testid="ai-system-save"
                     :disabled="!isRunning || !aiSystemDraft.trim() || aiSystemDraft.trim() === aiSystem"
                     @click="saveAiSystem"
                   >Save</button>
+                </div>
+                <div v-if="aiHistoryOpen" class="ai-history" data-testid="ai-history-list">
+                  <p v-if="!aiHistory.length" class="note">{{ aiHere ? 'Asking PigeonAI for this room’s prompts…' : 'PigeonAI isn’t here to tell this room’s prompts.' }}</p>
+                  <div v-for="h in aiHistory" :key="h.at + h.text.slice(0, 20)" class="ai-history-item" :class="{ now: h.text === aiSystem }">
+                    <div class="ai-history-meta">
+                      <span>{{ aiWho(h.by) }}, {{ formatAiTime(h.at) }}</span>
+                      <span v-if="h.text === aiSystem" class="ai-history-now">In use</span>
+                      <button v-else type="button" class="link-btn" @click="useAiPrompt(h.text)">Use this</button>
+                    </div>
+                    <p class="ai-history-text">{{ h.text }}</p>
+                  </div>
                 </div>
               </div>
             </div>
@@ -885,14 +904,15 @@ export default {
       // PigeonAI in this room (a PigeonAI server's AI helper): its peer, when it last said the prompt, and
       // the room's system prompt (shared: any page sets it, the server keeps it and tells it to all).
       aiPeer: '',
-      aiSeenAt: 0,
-      aiClock: Date.now(),
       aiSystem: '',
       aiSystemAt: 0,
       aiSystemBy: '',
       aiSystemDraft: '',
       aiSystemEditing: false,
       aiOpen: true,
+      // The prompts this room has had (newest first), as PigeonAI keeps them; asked for when History opens.
+      aiHistory: [],
+      aiHistoryOpen: false,
       // True for a moment after the last link drops; see gossipBadgeSnapshot.
       noLinksHeld: false,
       // Dark unless this browser chose light (Light / Dark in the top bar).
@@ -1045,8 +1065,6 @@ export default {
   },
   mounted() {
     window.__app = this;
-    // Whether PigeonAI is still here is judged against this clock.
-    this.aiClockTimer = setInterval(() => { this.aiClock = Date.now(); }, 15_000);
     this.startDiagnostics();
     this.setTheme(this.theme, false);
     const params = new URLSearchParams(window.location.search);
@@ -1232,16 +1250,14 @@ export default {
       if (this.aiPeer) roles[this.aiPeer] = 'ai-helper';
       return roles;
     },
-    /** PigeonAI is here: it said the room's prompt within the last few minutes (it says it every minute). */
+    /** PigeonAI is here: its peer (the one that told the room's prompt) is in the mesh now. No timers: the mesh's own list. */
     aiHere() {
-      return !!this.aiPeer && this.aiClock - this.aiSeenAt < 150_000;
+      return !!this.aiPeer && this.globalPeersList.includes(this.aiPeer);
     },
     aiSystemNote() {
       if (!this.aiSystem) return this.aiHere ? '' : 'Saved prompts reach PigeonAI when it is here.';
       if (!this.aiSystemBy) return 'The default prompt.';
-      const self = String(this.mesh?.getClientId?.() || this.clientId || '');
-      const who = this.aiSystemBy === self ? 'you' : formatMessagePeerId(this.aiSystemBy);
-      return `Set by ${who}, ${new Date(this.aiSystemAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}.`;
+      return `Set by ${this.aiWho(this.aiSystemBy)}, ${this.formatAiTime(this.aiSystemAt)}.`;
     },
     mediaOthers() {
       const mine = this.mediaPublished?.id;
@@ -1398,6 +1414,11 @@ export default {
     }
   },
   watch: {
+    // A peer joined while PigeonAI hasn't been heard from: ask again (it may be the one that joined, or
+    // the first ask went out before it could be reached). On joins only, never on a timer.
+    'globalPeersList.length'(count, previous) {
+      if (count > previous && !this.aiHere) this.helloAi();
+    },
     'connectedPeersList.length'(count, previous) {
       clearTimeout(this.noLinksHoldTimer);
       if (count === 0 && previous > 0 && this.isRunning) {
@@ -1484,12 +1505,19 @@ export default {
     /** PigeonAI's gossip (the room's prompt); true when the payload was one. */
     handleAiPayload(payload, sourcePeer, local) {
       const type = payload?.__ppType;
-      if (type !== 'pigeonai:system' && type !== 'pigeonai:system-set' && type !== 'pigeonai:hello') return false;
+      if (type === 'pigeonai:history') {
+        if (!local && Array.isArray(payload.items)) {
+          this.aiHistory = payload.items
+            .filter((h) => typeof h?.text === 'string' && h.text.trim())
+            .map((h) => ({ text: String(h.text).slice(0, 2000), at: Number(h.at) || 0, by: String(h.by || '') }))
+            .slice(0, 20);
+        }
+        return true;
+      }
+      if (type !== 'pigeonai:system' && type !== 'pigeonai:system-set' && type !== 'pigeonai:hello' && type !== 'pigeonai:history-ask') return false;
       if (local) return true;
       if (type === 'pigeonai:system') {
         this.aiPeer = sourcePeer;
-        this.aiSeenAt = Date.now();
-        this.aiClock = Date.now();
         this.takeAiSystem(payload);
       } else if (type === 'pigeonai:system-set') {
         this.takeAiSystem({ ...payload, by: sourcePeer });
@@ -1497,12 +1525,37 @@ export default {
       return true;
     },
 
+    /** Who set a prompt, as shown: you, or their id. */
+    aiWho(by) {
+      const self = String(this.mesh?.getClientId?.() || this.clientId || '');
+      if (!by) return 'the default';
+      return by === self ? 'you' : formatMessagePeerId(by);
+    },
+    formatAiTime(at) {
+      return at ? new Date(at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : 'from the start';
+    },
+    /** Opens the history (asking PigeonAI for it) or closes it. */
+    toggleAiHistory() {
+      this.aiHistoryOpen = !this.aiHistoryOpen;
+      if (!this.aiHistoryOpen) return;
+      try {
+        this.gossip?.broadcast({ __ppType: 'pigeonai:history-ask' }, { internal: true, sender: this.clientId, timestamp: Date.now() });
+      } catch {
+        // not in the mesh: the list says so
+      }
+    },
+    /** A past prompt back in the box, to be saved again (or changed first). */
+    useAiPrompt(text) {
+      this.aiSystemDraft = text;
+      this.aiSystemEditing = true;
+    },
+
     /** Asks the room's PigeonAI for the prompt (it answers with it, and so says it is here). */
     helloAi() {
       try {
         this.gossip?.broadcast({ __ppType: 'pigeonai:hello' }, { internal: true, sender: this.clientId, timestamp: Date.now() });
       } catch {
-        // not in the mesh yet: it says the prompt every minute anyway
+        // not in the mesh yet: asked again when a peer joins (globalPeersList's watcher)
       }
     },
 
@@ -5092,7 +5145,6 @@ export default {
   },
 
   beforeUnmount() {
-    clearInterval(this.aiClockTimer);
     clearTimeout(this.noLinksTimer);
     clearTimeout(this.noLinksHoldTimer);
     clearTimeout(this.storageTableScrollTimer);
@@ -6176,7 +6228,14 @@ select.input {
 .ai-prompt { margin-top: 0.55rem; display: flex; flex-direction: column; gap: 0.4rem; }
 .ai-label { font-size: 0.82rem; font-weight: 600; }
 .ai-prompt textarea { width: 100%; resize: vertical; min-height: 4.2rem; font: inherit; }
-.ai-prompt-foot { display: flex; align-items: center; justify-content: space-between; gap: 0.6rem; }
+.ai-prompt-foot { display: flex; align-items: center; gap: 0.6rem; }
+.ai-prompt-foot .note { flex: 1; }
+.ai-history { display: flex; flex-direction: column; gap: 0.4rem; max-height: 16rem; overflow-y: auto; border-top: 1px solid var(--line); padding-top: 0.5rem; }
+.ai-history-item { border: 1px solid var(--line); border-radius: 6px; padding: 0.4rem 0.55rem; }
+.ai-history-item.now { border-color: var(--sheen); }
+.ai-history-meta { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; font-size: 0.78rem; color: var(--ink-2); }
+.ai-history-now { color: var(--sheen); font-weight: 600; }
+.ai-history-text { margin: 0.25rem 0 0; font-size: 0.85rem; white-space: pre-wrap; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 
 /* storage */
 .storage-state {
