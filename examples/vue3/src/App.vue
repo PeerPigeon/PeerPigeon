@@ -274,7 +274,7 @@
                 :class="['msg', entry.type, entryBubbleClass(entry), { local: entry.local }]"
               >
                 <div class="msg-meta">
-                  <span class="msg-who" :title="entry.local ? '' : messagePeerSha1(entry.sender)">{{ entry.local ? 'You' : formatMessagePeerId(entry.sender) }}</span>
+                  <span class="msg-who" :title="entry.local ? '' : messagePeerSha1(entry.sender)">{{ entry.local ? 'You' : senderName(entry.sender) }}</span>
                   <span v-if="entry.direct" class="msg-tag">direct</span>
                   <span class="msg-time">{{ formatTime(entry.timestamp) }}</span>
                 </div>
@@ -295,6 +295,38 @@
               </div>
             </div>
 
+            <div class="ai-box" data-testid="ai-box">
+              <div class="ai-head">
+                <span class="ai-dot" :class="{ on: aiHere }" aria-hidden="true"></span>
+                <span v-if="aiHere" class="ai-line">PigeonAI is here. Start a message with <code>@pigeonai</code> to ask it, or send it a message alone.</span>
+                <span v-else class="ai-line">PigeonAI isn't in this room right now.</span>
+                <button type="button" class="link-btn" :aria-expanded="aiOpen" @click="aiOpen = !aiOpen">{{ aiOpen ? 'Hide system prompt' : 'System prompt' }}</button>
+              </div>
+              <div v-if="aiOpen" class="ai-prompt">
+                <label for="ai-system" class="ai-label">PigeonAI's system prompt, shared by everyone in this room</label>
+                <textarea
+                  id="ai-system"
+                  v-model="aiSystemDraft"
+                  class="input"
+                  rows="3"
+                  maxlength="2000"
+                  data-testid="ai-system"
+                  placeholder="How PigeonAI should answer here"
+                  @input="aiSystemEditing = true"
+                ></textarea>
+                <div class="ai-prompt-foot">
+                  <span class="note">{{ aiSystemNote }}</span>
+                  <button
+                    type="button"
+                    class="btn btn-go"
+                    data-testid="ai-system-save"
+                    :disabled="!isRunning || !aiSystemDraft.trim() || aiSystemDraft.trim() === aiSystem"
+                    @click="saveAiSystem"
+                  >Save</button>
+                </div>
+              </div>
+            </div>
+
             <div class="compose">
               <div class="compose-to">
                 <label class="check">
@@ -303,7 +335,7 @@
                 </label>
                 <select v-if="directMode" v-model="dmTarget" class="input" data-testid="dm-target">
                   <option value="" disabled>{{ globalPeersList.length ? 'Choose a peer' : 'No peers yet' }}</option>
-                  <option v-for="p in globalPeersList" :key="p" :value="p">{{ p.slice(0, 8) }}…</option>
+                  <option v-for="p in globalPeersList" :key="p" :value="p">{{ p === aiPeer ? 'PigeonAI' : `${p.slice(0, 8)}…` }}</option>
                 </select>
               </div>
               <div class="compose-row">
@@ -849,6 +881,17 @@ export default {
     return {
       // The build this page is (vite.config.js): shown in the footer.
       build: __BUILD__,
+      // PigeonAI in this room (a PigeonAI server's AI helper): its peer, when it last said the prompt, and
+      // the room's system prompt (shared: any page sets it, the server keeps it and tells it to all).
+      aiPeer: '',
+      aiSeenAt: 0,
+      aiClock: Date.now(),
+      aiSystem: '',
+      aiSystemAt: 0,
+      aiSystemBy: '',
+      aiSystemDraft: '',
+      aiSystemEditing: false,
+      aiOpen: true,
       // True for a moment after the last link drops; see gossipBadgeSnapshot.
       noLinksHeld: false,
       // Dark unless this browser chose light (Light / Dark in the top bar).
@@ -1001,6 +1044,8 @@ export default {
   },
   mounted() {
     window.__app = this;
+    // Whether PigeonAI is still here is judged against this clock.
+    this.aiClockTimer = setInterval(() => { this.aiClock = Date.now(); }, 15_000);
     this.startDiagnostics();
     this.setTheme(this.theme, false);
     const params = new URLSearchParams(window.location.search);
@@ -1175,6 +1220,17 @@ export default {
   computed: {
     defaultNetwork() {
       return DEFAULT_NETWORK;
+    },
+    /** PigeonAI is here: it said the room's prompt within the last few minutes (it says it every minute). */
+    aiHere() {
+      return !!this.aiPeer && this.aiClock - this.aiSeenAt < 150_000;
+    },
+    aiSystemNote() {
+      if (!this.aiSystem) return this.aiHere ? '' : 'Saved prompts reach PigeonAI when it is here.';
+      if (!this.aiSystemBy) return 'The default prompt.';
+      const self = String(this.mesh?.getClientId?.() || this.clientId || '');
+      const who = this.aiSystemBy === self ? 'you' : formatMessagePeerId(this.aiSystemBy);
+      return `Set by ${who}, ${new Date(this.aiSystemAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}.`;
     },
     mediaOthers() {
       const mine = this.mediaPublished?.id;
@@ -1398,6 +1454,61 @@ export default {
     }
   },
   methods: {
+    /** A message's sender as shown: PigeonAI by name, anyone else by their id. */
+    senderName(sender) {
+      return sender && sender === this.aiPeer ? 'PigeonAI' : formatMessagePeerId(sender);
+    },
+
+    /** The room's PigeonAI prompt, from the server (pigeonai:system) or a page (pigeonai:system-set): the newest wins. */
+    takeAiSystem({ text, at, by }) {
+      const t = String(text || '').trim().slice(0, 2000);
+      const when = Number(at) || 0;
+      if (!t || (this.aiSystem && when < this.aiSystemAt)) return;
+      this.aiSystem = t;
+      this.aiSystemAt = when;
+      this.aiSystemBy = String(by || '');
+      if (!this.aiSystemEditing) this.aiSystemDraft = t;
+    },
+
+    /** PigeonAI's gossip (the room's prompt); true when the payload was one. */
+    handleAiPayload(payload, sourcePeer, local) {
+      const type = payload?.__ppType;
+      if (type !== 'pigeonai:system' && type !== 'pigeonai:system-set' && type !== 'pigeonai:hello') return false;
+      if (local) return true;
+      if (type === 'pigeonai:system') {
+        this.aiPeer = sourcePeer;
+        this.aiSeenAt = Date.now();
+        this.aiClock = Date.now();
+        this.takeAiSystem(payload);
+      } else if (type === 'pigeonai:system-set') {
+        this.takeAiSystem({ ...payload, by: sourcePeer });
+      }
+      return true;
+    },
+
+    /** Asks the room's PigeonAI for the prompt (it answers with it, and so says it is here). */
+    helloAi() {
+      try {
+        this.gossip?.broadcast({ __ppType: 'pigeonai:hello' }, { internal: true, sender: this.clientId, timestamp: Date.now() });
+      } catch {
+        // not in the mesh yet: it says the prompt every minute anyway
+      }
+    },
+
+    saveAiSystem() {
+      const text = this.aiSystemDraft.trim().slice(0, 2000);
+      if (!text || !this.gossip) return;
+      const at = Date.now();
+      try {
+        this.gossip.broadcast({ __ppType: 'pigeonai:system-set', text, at }, { internal: true, sender: this.clientId, timestamp: at });
+      } catch (error) {
+        this.addLog('info', `PigeonAI's prompt not sent: ${String(error?.message || error)}`, 'System');
+        return;
+      }
+      this.aiSystemEditing = false;
+      this.takeAiSystem({ text, at, by: String(this.mesh?.getClientId?.() || this.clientId || '') });
+    },
+
     setTheme(theme, remember = true) {
       this.theme = theme === 'light' ? 'light' : 'dark';
       // The page behind the app (overscroll, the browser chrome) follows too.
@@ -2706,6 +2817,7 @@ export default {
 
         this.mesh.on('mesh:ready', () => {
           this.addLog('info', 'Gossip reached ready state', 'System');
+          this.helloAi();
           this.requestInterestedKeySync('mesh-ready');
         });
 
@@ -3495,6 +3607,8 @@ export default {
       if (this.isStorageInternalPayload(payload)) {
         return;
       }
+
+      if (this.handleAiPayload(payload, sourcePeer, local)) return;
 
       if (this.isCryptoPublicInfoPayload(payload)) {
         if (this.cryptoProtocol) return;
@@ -4967,6 +5081,7 @@ export default {
   },
 
   beforeUnmount() {
+    clearInterval(this.aiClockTimer);
     clearTimeout(this.noLinksTimer);
     clearTimeout(this.noLinksHoldTimer);
     clearTimeout(this.storageTableScrollTimer);
@@ -6021,6 +6136,36 @@ select.input {
   align-items: center;
   justify-content: space-between;
 }
+
+/* PigeonAI: whether it is here, and the room's system prompt */
+.ai-box {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 0.55rem 0.7rem;
+  margin-bottom: 0.6rem;
+  background: var(--surface);
+}
+.ai-head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  font-size: 0.88rem;
+}
+.ai-line { flex: 1 1 14rem; color: var(--ink-2); }
+.ai-line code { font-size: 0.85em; }
+.ai-dot {
+  width: 0.55rem;
+  height: 0.55rem;
+  border-radius: 50%;
+  border: 1.5px solid var(--line-strong);
+  flex: none;
+}
+.ai-dot.on { background: var(--sheen); border-color: var(--sheen); }
+.ai-prompt { margin-top: 0.55rem; display: flex; flex-direction: column; gap: 0.4rem; }
+.ai-label { font-size: 0.82rem; font-weight: 600; }
+.ai-prompt textarea { width: 100%; resize: vertical; min-height: 4.2rem; font: inherit; }
+.ai-prompt-foot { display: flex; align-items: center; justify-content: space-between; gap: 0.6rem; }
 
 /* storage */
 .storage-state {
