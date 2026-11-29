@@ -744,6 +744,8 @@
         <template v-if="account">
           <h2 id="account-title">{{ account.alias }}</h2>
           <p>You are signed in with your PigeonIdP account. Peers in the room see your name instead of your peer ID, and your storage records follow you to every device you log in on.</p>
+          <p v-if="accountShared === null" class="account-hint">Checking that the storage servers have your account…</p>
+          <p v-else-if="!accountShared" class="account-error" role="alert">No storage server has answered with your account yet, so other peers can't confirm your name and still see your peer ID. It is checked again as soon as storage servers are found ({{ storageServerCount }} now).</p>
           <div class="modal-actions">
             <button type="button" class="btn" @click="accountSheet = false">Close</button>
             <button type="button" class="btn btn-stop" data-testid="account-logout" @click="logOutAccount">Log out</button>
@@ -1067,6 +1069,7 @@ export default {
       accountBusy: false,
       accountError: '',
       peerNames: {},
+      accountShared: null,
       storage: null,
       storageIdentity: '',
       storagePeerScopeId: getOrCreateStoragePeerScopeId(),
@@ -1135,6 +1138,8 @@ export default {
   mounted() {
     window.__app = this;
     this.identity = createIdentity({ open: (room, options) => this.openServerRoom(room, options) });
+    // Names not confirmed yet (no storage server had answered): peer id -> its claim.
+    this.pendingClaims = new Map();
     keptSession().then((session) => { if (session && !this.account) this.useAccount(session); });
     this.startDiagnostics();
     this.setTheme(this.theme, false);
@@ -1497,6 +1502,15 @@ export default {
     }
   },
   watch: {
+    /** Storage servers found (or more of them): names not confirmed before are checked again, and ours is said again. */
+    storageServerCount(count, previous) {
+      if (!(count > previous)) return;
+      for (const claim of this.pendingClaims.values()) this.takeAccountClaim(claim);
+      if (this.account) {
+        this.announceAccount();
+        if (!this.accountShared) this.checkOwnAccount();
+      }
+    },
     // A peer joined while PigeonAI hasn't been heard from: ask again (it may be the one that joined, or
     // the first ask went out before it could be reached). On joins only, never on a timer.
     'globalPeersList.length'(count, previous) {
@@ -1633,12 +1647,24 @@ export default {
       this.storage?.signAs?.(this.storageSigningKeys());
       if (this.activeTab === 'storage') this.refreshStorageList().catch(() => {});
       await this.announceAccount();
+      await this.checkOwnAccount();
+    },
+
+    /** Whether the storage servers have this account, as other peers will check: shown in the account sheet. */
+    async checkOwnAccount() {
+      const account = this.account;
+      if (!account) return;
+      this.accountShared = null;
+      const record = await this.identity.findRecord(account.alias, 20000).catch(() => null);
+      if (this.account !== account) return;
+      this.accountShared = !!record && record.pub === account.keys.pub;
     },
 
     async logOutAccount() {
       const was = this.account;
       if (was) await this.announceAccount({ out: true });
       this.account = null;
+      this.accountShared = null;
       this.accountSheet = false;
       await this.identity.logOut();
       this.storage?.signAs?.(this.storageSigningKeys());
@@ -1661,8 +1687,15 @@ export default {
     async takeAccountClaim(claim) {
       const peerId = String(claim?.peerId || '');
       if (!peerId || (this.peerNames[peerId]?.at || 0) >= Number(claim?.at)) return;
-      const alias = await this.identity.checkClaim(claim).catch(() => null);
-      if (!alias || (this.peerNames[peerId]?.at || 0) >= claim.at) return;
+      const { alias, why } = await this.identity.checkClaim(claim).catch((error) => ({ why: error?.message || 'error' }));
+      if (!alias) {
+        // Not confirmed (yet): tried again when the storage servers here change, or when the peer says it again.
+        if (why === 'no-record') this.pendingClaims.set(peerId, claim);
+        console.warn(`[accounts] ${claim?.alias} on ${peerId.slice(0, 8)} not shown: ${why}`);
+        return;
+      }
+      this.pendingClaims.delete(peerId);
+      if ((this.peerNames[peerId]?.at || 0) >= claim.at) return;
       const next = { ...this.peerNames };
       if (claim.out) delete next[peerId];
       else next[peerId] = { alias, at: claim.at };

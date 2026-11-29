@@ -153,14 +153,18 @@ export function createIdentity({ open }) {
     return claim;
   }
 
-  /** The claim's account name when its signature is the account's (by its record), else null. */
+  /**
+   * The claim checked against the account's record on the storage servers: { alias } when its signature is
+   * the account's, else { why }: 'no-record' (no server answered with the name yet), 'other-key' or 'bad-sig'.
+   */
   async function checkClaim(claim) {
-    if (!claim?.alias || !claim.peerId || !claim.sig || !Number.isFinite(claim.at)) return null;
-    const record = await findRecord(claim.alias, 5000);
-    if (!record || record.pub !== claim.pub) return null;
+    if (!claim?.alias || !claim.peerId || !claim.sig || !Number.isFinite(claim.at)) return { why: 'malformed' };
+    const record = await findRecord(claim.alias, 20000);
+    if (!record) return { why: 'no-record' };
+    if (record.pub !== claim.pub) return { why: 'other-key' };
     const keys = isPostQuantumRecord(record) ? { pub: record.pub, qpub: record.qpub } : record.pub;
     const ok = await unsea.verifyMessage(claimText(claim), claim.sig, keys).catch(() => false);
-    return ok ? record.alias : null;
+    return ok ? { alias: record.alias } : { why: 'bad-sig' };
   }
 
   return { findRecord, createAccount, logIn, logOut, signClaim, checkClaim };
