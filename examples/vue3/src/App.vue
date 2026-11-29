@@ -27,6 +27,14 @@
 
       <button
         type="button"
+        class="link-btn account-btn"
+        data-testid="account"
+        :title="account ? `Signed in as ${account.alias}` : 'Log in with your PigeonIdP account'"
+        @click="openAccountSheet"
+      ><FontAwesomeIcon :icon="icons.account" aria-hidden="true" /><span>{{ account ? account.alias : 'Log in' }}</span></button>
+
+      <button
+        type="button"
         class="link-btn theme-switch"
         :aria-label="theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'"
         :title="theme === 'dark' ? 'Light mode' : 'Dark mode'"
@@ -179,6 +187,7 @@
               :links="networkGraphModel.links"
               :activity-by-peer="networkGraphActivityByPeer"
               :role-by-peer="networkGraphRoles"
+              :name-by-peer="networkGraphNames"
               :show-network-status="false"
               :logo-nodes="logoNodes"
             />
@@ -218,7 +227,7 @@
         <aside class="side" :class="{ 'side-grow': activeTab !== 'message' }">
           <dl class="facts">
             <div class="fact fact-you">
-              <dt>You</dt>
+              <dt>You<template v-if="account"> · {{ account.alias }}</template></dt>
               <dd class="mono" :title="clientId" data-testid="client-id">{{ peerIdDisplay }}</dd>
             </div>
             <div class="fact">
@@ -356,7 +365,7 @@
                 </label>
                 <select v-if="directMode" v-model="dmTarget" class="input" data-testid="dm-target">
                   <option value="" disabled>{{ globalPeersList.length ? 'Choose a peer' : 'No peers yet' }}</option>
-                  <option v-for="p in globalPeersList" :key="p" :value="p">{{ p === aiPeer ? 'PigeonAI' : `${p.slice(0, 8)}…` }}</option>
+                  <option v-for="p in globalPeersList" :key="p" :value="p">{{ p === aiPeer ? 'PigeonAI' : (peerNames[p]?.alias || `${p.slice(0, 8)}…`) }}</option>
                 </select>
               </div>
               <div class="compose-row">
@@ -729,6 +738,53 @@
         </div>
       </div>
     </div>
+
+    <div v-if="accountSheet" class="modal-backdrop" @click.self="accountSheet = false" @keydown.esc="accountSheet = false">
+      <div class="modal account-sheet" role="dialog" aria-modal="true" aria-labelledby="account-title" data-testid="account-sheet">
+        <template v-if="account">
+          <h2 id="account-title">{{ account.alias }}</h2>
+          <p>You are signed in with your PigeonIdP account. Peers in the room see your name instead of your peer ID, and your storage records follow you to every device you log in on.</p>
+          <p v-if="accountShared === null" class="account-hint">Checking that the storage servers have your account…</p>
+          <p v-else-if="!accountShared" class="account-error" role="alert">No storage server has answered with your account yet, so other peers can't confirm your name and still see your peer ID. It is checked again as soon as storage servers are found ({{ storageServerCount }} now).</p>
+          <div class="modal-actions">
+            <button type="button" class="btn" @click="accountSheet = false">Close</button>
+            <button type="button" class="btn btn-stop" data-testid="account-logout" @click="logOutAccount">Log out</button>
+          </div>
+        </template>
+        <template v-else>
+          <h2 id="account-title">{{ accountMode === 'login' ? 'Log in' : 'Create an account' }}</h2>
+          <p>{{ accountMode === 'login'
+            ? 'Your PigeonIdP account: the same one as PigeonChess, PigeonMeet, Jot and the console. Your password never leaves this browser.'
+            : 'Pick a name, and a password to protect it. The account works on PigeonChess, PigeonMeet, Jot and the console too.' }}</p>
+          <label class="field"><span>Username</span><input v-model="accountName" class="input" type="text" autocomplete="username" data-testid="account-name" @keyup.enter="submitAccount" /></label>
+          <label class="field"><span>Password</span><input v-model="accountPassword" class="input" type="password" :autocomplete="accountMode === 'login' ? 'current-password' : 'new-password'" data-testid="account-password" @keyup.enter="submitAccount" /></label>
+          <template v-if="accountMode === 'register'">
+            <ul class="account-rules">
+              <li :class="{ met: accountPassword.length >= 12 }">12 or more characters</li>
+              <li :class="{ met: /[A-Z]/.test(accountPassword) && /[a-z]/.test(accountPassword) }">Upper and lower case letters</li>
+              <li :class="{ met: /\d/.test(accountPassword) }">A number</li>
+            </ul>
+            <p class="account-hint">Save this password somewhere safe. It cannot be reset.</p>
+          </template>
+          <p v-if="!isRunning" class="account-hint">Join the mesh first: accounts are found through it.</p>
+          <p v-if="accountError" class="account-error" role="alert">{{ accountError }}</p>
+          <div class="modal-actions">
+            <button type="button" class="btn" @click="accountSheet = false">Close</button>
+            <button
+              type="button"
+              class="btn btn-go"
+              data-testid="account-submit"
+              :disabled="accountBusy || !isRunning || !accountName.trim() || !accountPassword || (accountMode === 'register' && !accountStrong)"
+              @click="submitAccount"
+            >{{ accountBusy ? 'Checking…' : (accountMode === 'login' ? 'Log in' : 'Create account') }}</button>
+          </div>
+          <p class="account-foot">
+            {{ accountMode === 'login' ? 'New here?' : 'Already have an account?' }}
+            <a href="#" @click.prevent="accountMode = accountMode === 'login' ? 'register' : 'login'; accountError = ''">{{ accountMode === 'login' ? 'Create an account' : 'Log in' }}</a>
+          </p>
+        </template>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -775,8 +831,10 @@ import {
   faWifi,
   faXmark,
   faRightFromBracket,
+  faCircleUser,
 } from '@fortawesome/free-solid-svg-icons';
 import PeerNetworkGraph from './components/PeerNetworkGraph.vue';
+import { createIdentity, keptSession } from './identity.js';
 import { canonicalPeerId } from './peer-id.js';
 import {
   CHAT_LOG_BUFFER_LIMIT,
@@ -818,6 +876,7 @@ const APP_ICONS = Object.freeze({
   message: faCommentDots,
   media: faFilm,
   storage: faDatabase,
+  account: faCircleUser,
   crypto: faLock,
   diagnostics: faScrewdriverWrench,
   eye: faEye,
@@ -1001,6 +1060,16 @@ export default {
       pendingDirectMessages: {},
       cryptoStorageKey: 'peerpigeon:unsea:keypair:v1',
       cryptoAnnounceTimer: null,
+      // PigeonIdP: the account signed in here, and the names other peers proved (peer id -> { alias, at }).
+      account: null,
+      accountSheet: false,
+      accountMode: 'login',
+      accountName: (() => { try { return localStorage.getItem('peerpigeon:account-name') || ''; } catch { return ''; } })(),
+      accountPassword: '',
+      accountBusy: false,
+      accountError: '',
+      peerNames: {},
+      accountShared: null,
       storage: null,
       storageIdentity: '',
       storagePeerScopeId: getOrCreateStoragePeerScopeId(),
@@ -1068,6 +1137,10 @@ export default {
   },
   mounted() {
     window.__app = this;
+    this.identity = createIdentity({ open: (room, options) => this.openServerRoom(room, options) });
+    // Names not confirmed yet (no storage server had answered): peer id -> its claim.
+    this.pendingClaims = new Map();
+    keptSession().then((session) => { if (session && !this.account) this.useAccount(session); });
     this.startDiagnostics();
     this.setTheme(this.theme, false);
     const params = new URLSearchParams(window.location.search);
@@ -1244,6 +1317,18 @@ export default {
       return DEFAULT_NETWORK;
     },
     /** What the graph's peers are, where known: the relay's word, and PigeonAI here an AI helper. */
+    /** Names shown on the graph: PigeonAI, and the accounts peers proved. */
+    networkGraphNames() {
+      const names = {};
+      for (const [id, entry] of Object.entries(this.peerNames)) if (entry?.alias) names[id] = entry.alias;
+      if (this.aiPeer) names[this.aiPeer] = 'PigeonAI';
+      if (this.account && this.clientId) names[this.clientId] = this.account.alias;
+      return names;
+    },
+    accountStrong() {
+      const p = this.accountPassword;
+      return p.length >= 12 && /[A-Z]/.test(p) && /[a-z]/.test(p) && /\d/.test(p);
+    },
     networkGraphRoles() {
       const roles = {};
       for (const node of this.networkGraphModel?.nodes || []) {
@@ -1417,10 +1502,20 @@ export default {
     }
   },
   watch: {
+    /** Storage servers found (or more of them): names not confirmed before are checked again, and ours is said again. */
+    storageServerCount(count, previous) {
+      if (!(count > previous)) return;
+      for (const claim of this.pendingClaims.values()) this.takeAccountClaim(claim);
+      if (this.account) {
+        this.announceAccount();
+        if (!this.accountShared) this.checkOwnAccount();
+      }
+    },
     // A peer joined while PigeonAI hasn't been heard from: ask again (it may be the one that joined, or
     // the first ask went out before it could be reached). On joins only, never on a timer.
     'globalPeersList.length'(count, previous) {
       if (count > previous && !this.aiHere) this.helloAi();
+      if (count > previous) this.announceAccount();
     },
     'connectedPeersList.length'(count, previous) {
       clearTimeout(this.noLinksHoldTimer);
@@ -1489,9 +1584,128 @@ export default {
     }
   },
   methods: {
+    /** Who signs this peer's storage changes: the account signed in here, else this browser's keys. */
+    storageSigningKeys() {
+      const k = this.account?.keys?.pub && this.account?.keys?.priv ? this.account.keys : this.cryptoKeys;
+      return k?.pub && k?.priv ? { pub: k.pub, priv: k.priv } : null;
+    },
+
+    /**
+     * A storage room of its own, kept on the storage servers only (PigeonIdP's accounts): signed with this
+     * peer's keys unless told otherwise; owner: a room only that key writes to.
+     */
+    async openServerRoom(room, { owner, signingKeys } = {}) {
+      if (!this.storageServerLink) this.linkStorageServers();
+      const until = Date.now() + 20_000;
+      while (!this.storageServerLink && Date.now() < until) await new Promise((r) => setTimeout(r, 200));
+      const link = this.storageServerLink;
+      if (!link) throw new Error('No storage servers');
+      const own = this.cryptoKeys?.pub && this.cryptoKeys?.priv ? { pub: this.cryptoKeys.pub, priv: this.cryptoKeys.priv } : null;
+      const storage = new PeerPigeonStorage({
+        userId: this.storageUserId() || this.storagePeerId() || 'peer',
+        peerId: this.storagePeerId(),
+        sessionId: room,
+        dbName: `peerpigeon-rooms:${room}${owner ? `:${owner}` : ''}`,
+        signingKeys: signingKeys !== undefined ? signingKeys : own,
+        ...(owner ? { owner } : {}),
+      });
+      await storage.init();
+      storage.expectServers();
+      await storage.attachServers(link);
+      return storage;
+    },
+
+    openAccountSheet() {
+      this.accountError = '';
+      this.accountPassword = '';
+      this.accountSheet = true;
+    },
+
+    async submitAccount() {
+      if (this.accountBusy || !this.isRunning) return;
+      this.accountBusy = true;
+      this.accountError = '';
+      const register = this.accountMode === 'register';
+      try {
+        const session = register
+          ? await this.identity.createAccount(this.accountName, this.accountPassword)
+          : await this.identity.logIn(this.accountName, this.accountPassword);
+        this.accountPassword = '';
+        this.accountSheet = false;
+        await this.useAccount(session);
+      } catch (error) {
+        this.accountError = error?.code ? error.message : (register ? `Could not create the account: ${error?.message || error}` : 'Wrong username or password');
+      } finally {
+        this.accountBusy = false;
+      }
+    },
+
+    /** Signed in: storage signs with the account, and the room hears the name. */
+    async useAccount(session) {
+      this.account = markRaw({ alias: session.alias, keys: session.keys });
+      try { localStorage.setItem('peerpigeon:account-name', session.alias); } catch { /* not kept */ }
+      this.storage?.signAs?.(this.storageSigningKeys());
+      if (this.activeTab === 'storage') this.refreshStorageList().catch(() => {});
+      await this.announceAccount();
+      await this.checkOwnAccount();
+    },
+
+    /** Whether the storage servers have this account, as other peers will check: shown in the account sheet. */
+    async checkOwnAccount() {
+      const account = this.account;
+      if (!account) return;
+      this.accountShared = null;
+      const record = await this.identity.findRecord(account.alias, 20000).catch(() => null);
+      if (this.account !== account) return;
+      this.accountShared = !!record && record.pub === account.keys.pub;
+    },
+
+    async logOutAccount() {
+      const was = this.account;
+      if (was) await this.announceAccount({ out: true });
+      this.account = null;
+      this.accountShared = null;
+      this.accountSheet = false;
+      await this.identity.logOut();
+      this.storage?.signAs?.(this.storageSigningKeys());
+      if (this.activeTab === 'storage') this.refreshStorageList().catch(() => {});
+    },
+
+    /** Tell the room which account is on this peer (or that it left). Sent on a change and when a peer joins. */
+    async announceAccount({ out = false } = {}) {
+      const peerId = String(this.mesh?.getClientId?.() || this.clientId || '').trim();
+      if (!this.account || !this.gossip || !peerId) return;
+      try {
+        const claim = await this.identity.signClaim(this.account, peerId, out);
+        this.gossip.broadcast({ __ppType: 'pp-account', claim }, { internal: true, sender: peerId, timestamp: claim.at });
+      } catch {
+        // not in the mesh yet: sent when it is ready, and again when a peer joins
+      }
+    },
+
+    /** Another peer's account claim: its name shown once the signature checks out against the account. */
+    async takeAccountClaim(claim) {
+      const peerId = String(claim?.peerId || '');
+      if (!peerId || (this.peerNames[peerId]?.at || 0) >= Number(claim?.at)) return;
+      const { alias, why } = await this.identity.checkClaim(claim).catch((error) => ({ why: error?.message || 'error' }));
+      if (!alias) {
+        // Not confirmed (yet): tried again when the storage servers here change, or when the peer says it again.
+        if (why === 'no-record') this.pendingClaims.set(peerId, claim);
+        console.warn(`[accounts] ${claim?.alias} on ${peerId.slice(0, 8)} not shown: ${why}`);
+        return;
+      }
+      this.pendingClaims.delete(peerId);
+      if ((this.peerNames[peerId]?.at || 0) >= claim.at) return;
+      const next = { ...this.peerNames };
+      if (claim.out) delete next[peerId];
+      else next[peerId] = { alias, at: claim.at };
+      this.peerNames = next;
+    },
+
     /** A message's sender as shown: PigeonAI by name, anyone else by their id. */
     senderName(sender) {
-      return sender && sender === this.aiPeer ? 'PigeonAI' : formatMessagePeerId(sender);
+      if (sender && sender === this.aiPeer) return 'PigeonAI';
+      return this.peerNames[sender]?.alias || formatMessagePeerId(sender);
     },
 
     /** The room's PigeonAI prompt, from the server (pigeonai:system) or a page (pigeonai:system-set): the newest wins. */
@@ -2084,7 +2298,7 @@ export default {
 
     // Who owns this peer's user records: its signing key, once it has one (records are signed with it).
     storageOwnerId() {
-      return String(this.cryptoKeys?.pub || this.storageUserId() || '').trim();
+      return String(this.account?.keys?.pub || this.cryptoKeys?.pub || this.storageUserId() || '').trim();
     },
 
     storageUserId() {
@@ -2263,7 +2477,7 @@ export default {
         sessionId: this.effectiveSessionId,
         dbName,
         // Every change is signed with this peer's key: its user records stay its own.
-        signingKeys: this.cryptoKeys?.pub && this.cryptoKeys?.priv ? { pub: this.cryptoKeys.pub, priv: this.cryptoKeys.priv } : null,
+        signingKeys: this.storageSigningKeys(),
       });
       await this.storage.init();
       // The PigeonFS storage servers keep the room's records: a peer that comes back finds what it left,
@@ -2941,6 +3155,7 @@ export default {
         this.mesh.on('mesh:ready', () => {
           this.addLog('info', 'Gossip reached ready state', 'System');
           this.helloAi();
+          this.announceAccount();
           this.requestInterestedKeySync('mesh-ready');
         });
 
@@ -3732,6 +3947,10 @@ export default {
       }
 
       if (this.handleAiPayload(payload, sourcePeer, local)) return;
+      if (payload?.__ppType === 'pp-account') {
+        if (!local) this.takeAccountClaim(payload.claim);
+        return;
+      }
 
       if (this.isCryptoPublicInfoPayload(payload)) {
         if (this.cryptoProtocol) return;
@@ -5349,8 +5568,27 @@ export default {
   color: var(--stop);
 }
 
-.link-btn.theme-switch {
+.link-btn.account-btn {
   margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  max-width: 14rem;
+  height: 36px;
+  white-space: nowrap;
+}
+
+.link-btn.account-btn span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.link-btn.account-btn svg {
+  width: 16px;
+  height: 16px;
+}
+
+.link-btn.theme-switch {
   display: grid;
   place-items: center;
   width: 36px;
@@ -6593,6 +6831,41 @@ select.input {
 
 .modal p {
   color: var(--ink-2);
+}
+
+.account-sheet .field {
+  margin-top: 0.75rem;
+}
+
+.account-rules {
+  margin: 0.75rem 0 0;
+  padding-left: 1.1rem;
+  font-size: 0.85rem;
+  color: var(--ink-2);
+}
+
+.account-rules li.met {
+  color: var(--sheen);
+}
+
+.account-hint,
+.account-foot {
+  margin-top: 0.75rem;
+  font-size: 0.85rem;
+}
+
+.account-error {
+  margin-top: 0.75rem;
+  padding: 0.5rem 0.75rem;
+  border-radius: var(--radius);
+  background: var(--stop-wash);
+  color: var(--stop);
+  font-size: 0.85rem;
+}
+
+.account-foot a {
+  color: var(--sheen);
+  font-weight: 600;
 }
 
 .modal-actions {
