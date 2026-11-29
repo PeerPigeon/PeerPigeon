@@ -1134,10 +1134,7 @@ export default {
   },
   mounted() {
     window.__app = this;
-    this.identity = createIdentity({
-      relayRequest: (body) => (this.mesh?.relayRequest ? this.mesh.relayRequest(body, { timeoutMs: 5000 }) : Promise.reject(new Error('not on a relay'))),
-      storage: () => (this.storageReady ? this.storage : null),
-    });
+    this.identity = createIdentity({ open: (room, options) => this.openServerRoom(room, options) });
     keptSession().then((session) => { if (session && !this.account) this.useAccount(session); });
     this.startDiagnostics();
     this.setTheme(this.theme, false);
@@ -1577,6 +1574,31 @@ export default {
     storageSigningKeys() {
       const k = this.account?.keys?.pub && this.account?.keys?.priv ? this.account.keys : this.cryptoKeys;
       return k?.pub && k?.priv ? { pub: k.pub, priv: k.priv } : null;
+    },
+
+    /**
+     * A storage room of its own, kept on the storage servers only (PigeonIdP's accounts): signed with this
+     * peer's keys unless told otherwise; owner: a room only that key writes to.
+     */
+    async openServerRoom(room, { owner, signingKeys } = {}) {
+      if (!this.storageServerLink) this.linkStorageServers();
+      const until = Date.now() + 20_000;
+      while (!this.storageServerLink && Date.now() < until) await new Promise((r) => setTimeout(r, 200));
+      const link = this.storageServerLink;
+      if (!link) throw new Error('No storage servers');
+      const own = this.cryptoKeys?.pub && this.cryptoKeys?.priv ? { pub: this.cryptoKeys.pub, priv: this.cryptoKeys.priv } : null;
+      const storage = new PeerPigeonStorage({
+        userId: this.storageUserId() || this.storagePeerId() || 'peer',
+        peerId: this.storagePeerId(),
+        sessionId: room,
+        dbName: `peerpigeon-rooms:${room}${owner ? `:${owner}` : ''}`,
+        signingKeys: signingKeys !== undefined ? signingKeys : own,
+        ...(owner ? { owner } : {}),
+      });
+      await storage.init();
+      storage.expectServers();
+      await storage.attachServers(link);
+      return storage;
     },
 
     openAccountSheet() {

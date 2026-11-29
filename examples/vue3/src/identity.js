@@ -3,10 +3,9 @@
  * Nobody has to sign in; a peer without an account shows its peer id.
  *
  * An account is a signed record (pigeonidp/records): name, public keys, and the private keys sealed with
- * the password. A local freertc relay keeps them (it is a PigeonIdP server); the room's storage keeps a
- * copy too, so a record put here can be found by the room's other peers on any relay. A relay keeps a
- * name for the key that registered it first. Accounts are post-quantum (version 2 records, unsea 3);
- * an older one is moved over at its next login.
+ * the password. The mesh's storage servers keep them (pigeonidp/accounts), not relays: a name belongs to
+ * the key that claimed it first, and any app finds any account, whatever relay it is on. Accounts are
+ * post-quantum (version 2 records, unsea 3); an older one is moved over at its next login.
  *
  * Who is who: a signed-in peer tells the room "account <name> is on peer <id>", signed with the
  * account's key. The others check it against the account's record before showing the name.
@@ -16,10 +15,10 @@ import {
   aliasKey, createAccountRecord, isPostQuantumRecord, openAccountRecord, upgradeAccountRecord,
   validAlias, verifyAccountRecord,
 } from 'pigeonidp/records';
+import { createAccountStore } from 'pigeonidp/accounts';
 
 /** PigeonChess's namespace: an account made there signs in here, and a name is one person on both. */
 export const NAMESPACE = 'pigeon-chess';
-const storeKey = (alias) => `account:${aliasKey(alias)}:${NAMESPACE}`;
 
 // Staying signed in on this device until logging out: the account's keys, encrypted with an AES key kept
 // in IndexedDB beside them (the browser's own, not extractable, on a secure page; bytes on plain http).
@@ -75,44 +74,15 @@ export async function keptSession() {
 const coded = (message, code) => Object.assign(new Error(message), { code });
 
 /**
- * The account functions, given how to reach the mesh: { relayRequest(body), storage() } where storage()
- * is the room's PeerPigeonStorage (or null before it is up).
+ * The account functions, given open(room, { owner, signingKeys }): a PeerPigeon storage room kept on the
+ * storage servers.
  */
-export function createIdentity({ relayRequest, storage }) {
-  const askRelay = async (body) => {
-    try {
-      const answer = await relayRequest(body);
-      return answer?.error === 'unsupported' ? null : answer;
-    } catch { return null; } // not on a relay, or a cloud relay that keeps no accounts
-  };
-
-  async function storeGet(alias, waitMs) {
-    const s = storage();
-    if (!s) return null;
-    const deadline = Date.now() + Math.max(0, waitMs || 0);
-    for (;;) {
-      const record = await s.retrieve('public', storeKey(alias), { timeoutMs: 3000 }).catch(() => null);
-      if (record?.value) return record.value;
-      if (Date.now() >= deadline) return null;
-      await new Promise((resolve) => setTimeout(resolve, 1000));
-    }
-  }
-
-  /** Put a record wherever accounts are kept. 'taken': the relay has the name for another key. */
-  async function publishRecord(record) {
-    const answer = await askRelay({ action: 'idp-put', record });
-    if (answer?.ok === false && answer.error === 'taken') return 'taken';
-    await storage()?.put('public', storeKey(record.alias), JSON.parse(JSON.stringify(record))).catch(() => {});
-    return 'ok';
-  }
-
-  /** The verified record for a name: from the relay first, then the room's storage. */
-  async function findRecord(alias, waitMs = 0) {
-    const answer = await askRelay({ action: 'idp-get', namespace: NAMESPACE, alias });
-    if (answer?.record && await verifyAccountRecord(answer.record)) return answer.record;
-    const record = await storeGet(alias, waitMs);
-    return record && await verifyAccountRecord(record) && aliasKey(record.alias) === aliasKey(alias) ? record : null;
-  }
+export function createIdentity({ open }) {
+  const store = createAccountStore({ open });
+  /** Keep a record on the servers. 'taken': the name is another key's. */
+  const publishRecord = (record, keys) => store.publish(record, keys);
+  /** The verified record for a name, or null. */
+  const findRecord = (alias, waitMs = 0) => store.find(NAMESPACE, alias, { waitMs });
 
   async function finish(alias, keys) {
     await keepSession({ alias, keys }).catch((e) => console.warn('Could not keep the session:', e));
@@ -125,7 +95,7 @@ export function createIdentity({ relayRequest, storage }) {
     if (await findRecord(alias, 1000)) throw coded('That name is already taken', 'name-taken');
     const keys = await unsea.generateRandomPair(); // with post-quantum keys
     const record = await createAccountRecord({ alias, namespace: NAMESPACE, keys, password });
-    if (await publishRecord(record) === 'taken') throw coded('That name is already taken', 'name-taken');
+    if (await publishRecord(record, keys) === 'taken') throw coded('That name is already taken', 'name-taken');
     await unsea.saveKeys(alias, keys, password).catch(() => {});
     return finish(alias, keys);
   }
@@ -152,11 +122,11 @@ export function createIdentity({ relayRequest, storage }) {
           const upgraded = await upgradeAccountRecord(record, password);
           keys = upgraded.keys;
           record = upgraded.record;
-          await publishRecord(record);
+          await publishRecord(record, keys);
         }
       } else if (!record) {
         if (!unsea.hasPostQuantumKeys(keys)) keys = unsea.upgradePair(keys);
-        await publishRecord(await createAccountRecord({ alias, namespace: NAMESPACE, keys, password }));
+        await publishRecord(await createAccountRecord({ alias, namespace: NAMESPACE, keys, password }), keys);
       } else {
         // The name's record is another key's: what was saved on this device is not that account.
         throw coded('Wrong username or password', 'bad-login');

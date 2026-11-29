@@ -22,7 +22,7 @@
     "d3": "^7.9.0",
     "freertc": "github:draeder/freertc#dev",
     "peerpigeon": "file:../..",
-    "pigeonidp": "https://codeload.github.com/PeerPigeon/PigeonIdP/tar.gz/0932fe78bca815ace06aa5d7f39f8013c41fe126",
+    "pigeonidp": "https://codeload.github.com/PeerPigeon/PigeonIdP/tar.gz/e90fe6cda7a4759089fe63c9a345df3a106d9e24",
     "unsea": "https://codeload.github.com/draeder/unsea/tar.gz/3fff047dfb151838fc92a5d403de9351814aa9e0",
     "vue": "^3.5.44"
   },
