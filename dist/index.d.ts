@@ -145,6 +145,7 @@ type LinkListener = (event: {
     at: number;
     sig: string;
     by: string;
+    erase?: boolean;
 }) => void;
 /**
  * A peer's link to the storage servers: a small PeerPigeon node in the
@@ -243,7 +244,14 @@ declare class StorageServerLink {
      * server moves them aside and takes no copy of them as old or older again, and tells the peers watching
      * the room. Resolves with how many it moved, or null if it refused or could not be reached.
      */
-    clearAt(serverId: string, room: string, slots: string[], sign: (text: string) => Promise<string>, waitMs?: number): Promise<number | null>;
+    /**
+     * Clears records off one server, signed by `sign`: as its owner (the default), or as an owned room's owner
+     * (options.by, their key). options.erase: the server deletes them outright instead of setting them aside.
+     */
+    clearAt(serverId: string, room: string, slots: string[], sign: (text: string) => Promise<string>, waitMs?: number, options?: {
+        erase?: boolean;
+        by?: string;
+    }): Promise<number | null>;
     /** Writes a record to the room's servers; resolves with how many took it. */
     put(rec: Omit<ServerRecord, 'wh'>, write: string): Promise<number>;
     /** The newest copy of a record the room's servers hold, or null. */
@@ -281,7 +289,9 @@ interface ServerRecordStore {
      * rather than deleting them), keeps that they were cleared at `at`, and resolves with how many it had.
      * A store without it can't be cleared.
      */
-    remove?(room: string, slots: string[], at: number): Promise<number>;
+    remove?(room: string, slots: string[], at: number, options?: {
+        erase?: boolean;
+    }): Promise<number>;
     /** When a slot was last cleared (0: never); a record as old or older is not taken again. */
     clearedAt?(room: string, slot: string): Promise<number>;
 }
@@ -300,7 +310,9 @@ declare class MemoryServerRecordStore implements ServerRecordStore {
         bytes: number;
     }>;
     private readonly clearedMap;
-    remove(room: string, slots: string[], at: number): Promise<number>;
+    remove(room: string, slots: string[], at: number, _options?: {
+        erase?: boolean;
+    }): Promise<number>;
     clearedAt(room: string, slot: string): Promise<number>;
 }
 /**
@@ -1217,6 +1229,12 @@ declare class PeerPigeonStorage {
      * read (a new browser, slow to reach them) gets the room's records all the same.
      */
     private pullFromServers;
+    /**
+     * The owner erasing this owned room from its storage servers: every record of it they keep (and its
+     * deletes) goes for good, not set aside, signed with the owner's key. Pages reading the room drop it.
+     * How many records went; null when no server could be asked or none took it (an older server, say).
+     */
+    eraseFromServers(waitMs?: number): Promise<number | null>;
     /**
      * Sign this peer's changes as an account from now on: its keys (after the
      * person signs in), so what they write is theirs on every device they sign
