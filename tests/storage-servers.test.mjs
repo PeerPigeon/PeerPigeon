@@ -629,3 +629,41 @@ test('the owner clears records off its server: moved aside, old copies not taken
   assert.deepEqual(after, [sha(`${seed}:slot:public:keep`), slots[1]].sort());
   await a.link.close(); await b.link.close();
 });
+
+test('an owned room\'s owner erases it from the servers: its records go, the owner\'s other rooms stay, readers drop theirs, and nobody else can', async () => {
+  const { generateRandomPair, signMessage } = await import('unsea');
+  const owner = await generateRandomPair();
+  const stranger = await generateRandomPair();
+  const operator = await generateRandomPair();
+  const scope = makeScope();
+  const s = new StorageServer(scope.node(hex('e'), STORAGE_SERVER_ROLE), undefined, { owner: operator.pub });
+  await s.start();
+  const own = { owner: owner.pub, signingKeys: { pub: owner.pub, priv: owner.priv }, replicate: ['t/'] };
+  const a = await peer(scope, 'a', own);
+  const other = await peer(scope, 'o', { ...own, sessionId: 'another-room-of-the-owner' });
+  const b = await peer(scope, 'b', { owner: owner.pub, replicate: ['t/'] });
+  await settle();
+  await a.storage.put('public', 't/1', 'one');
+  await a.storage.put('public', 't/2', 'two');
+  await a.storage.delete('public', 't/2');
+  await other.storage.put('public', 't/x', 'elsewhere');
+  await settle(100);
+  assert.equal((await b.storage.get('public', 't/1'))?.value, 'one');
+  const room = a.storage['serverIds'].room;
+  assert.equal(room, other.storage['serverIds'].room, 'an owner\'s rooms share one room on the servers');
+  assert.equal((await a.link.listAt(hex('e'), room)).length, 3);
+
+  // Someone else can't erase it, with the owner's name or the operator's.
+  const slots = (await a.link.listAt(hex('e'), room)).map((r) => r.slot);
+  assert.equal(await a.link.clearAt(hex('e'), room, slots, (t) => signMessage(t, stranger.priv), 6_000, { erase: true, by: owner.pub }), null);
+  assert.equal(await a.link.clearAt(hex('e'), room, slots, (t) => signMessage(t, stranger.priv), 6_000, { erase: true, by: stranger.pub }), null, 'not the owner of this room');
+  assert.equal(await b.storage.eraseFromServers(), null, 'a reader has no key to erase with');
+
+  // The owner erases: t/1 and t/2's delete go; the owner's other room stays.
+  assert.equal(await a.storage.eraseFromServers(), 2);
+  await settle(100);
+  assert.equal((await a.link.listAt(hex('e'), room)).length, 1);
+  assert.equal((await other.storage.get('public', 't/x'))?.value, 'elsewhere');
+  assert.equal(await b.storage.get('public', 't/1'), null, 'a reader trusts its room\'s owner to erase');
+  await a.link.close(); await b.link.close(); await other.link.close(); await s.close();
+});
