@@ -324,6 +324,11 @@ export default {
       type: Object,
       default: () => ({}),
     },
+    // A peer's name where it has one (peer id -> name): PigeonAI, or a PigeonIdP account the peer proved.
+    nameByPeer: {
+      type: Object,
+      default: () => ({}),
+    },
     showNetworkStatus: {
       type: Boolean,
       default: true,
@@ -364,6 +369,12 @@ export default {
       },
     },
     links: {
+      deep: true,
+      handler() {
+        this.rebuildScene();
+      },
+    },
+    nameByPeer: {
       deep: true,
       handler() {
         this.rebuildScene();
@@ -500,7 +511,7 @@ export default {
             // Self is a role in this local view, not a second identity. Remote
             // nodes show the canonical compact ID; the center node says (You)
             // while its full canonical ID remains available in the tooltip.
-            label: input.isSelf ? '(You)' : formatPeerId(id),
+            label: input.isSelf ? '(You)' : (this.nameByPeer?.[id] || formatPeerId(id)),
             color: this._peerColorById.get(id),
             distanceScale: Number.isFinite(requestedScale)
               ? Math.max(0.35, Math.min(1, requestedScale))
@@ -971,7 +982,7 @@ export default {
       const selfAppearance = selfNode ? nodeCoreAppearance(selfNode) : null;
       const items = [
         {
-          label: selfNode?.id ? `You (${formatPeerId(selfNode.id)})` : 'You',
+          label: selfNode?.id ? `You (${this.nameByPeer?.[selfNode.id] || formatPeerId(selfNode.id)})` : 'You',
           type: 'node',
           radius: 12,
           color: selfAppearance?.color || 'rgba(217, 223, 227, 0.82)',
