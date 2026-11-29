@@ -594,8 +594,10 @@ export class PeerPigeonStorage {
     const pk = this.makePk(space, key);
     let persisted = await driver.get(pk);
     if (!persisted && space !== 'private' && await this.serversLinked()) {
-      // Kept on the room's servers rather than here: read it from them.
-      if (await this.readFromServers(space, this.normalizeKey(key))) persisted = await driver.get(pk);
+      // Kept on the room's servers rather than here: read it from them. Read here again whatever that
+      // says: the servers' own push for the room (on linking) may have brought it a moment before.
+      await this.readFromServers(space, this.normalizeKey(key));
+      persisted = await driver.get(pk);
     }
     if (!persisted) return null;
 
