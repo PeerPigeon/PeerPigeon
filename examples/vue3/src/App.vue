@@ -178,6 +178,7 @@
               :nodes="networkGraphModel.nodes"
               :links="networkGraphModel.links"
               :activity-by-peer="networkGraphActivityByPeer"
+              :role-by-peer="networkGraphRoles"
               :show-network-status="false"
               :logo-nodes="logoNodes"
             />
@@ -1220,6 +1221,16 @@ export default {
   computed: {
     defaultNetwork() {
       return DEFAULT_NETWORK;
+    },
+    /** What the graph's peers are, where known: the relay's word, and PigeonAI here an AI helper. */
+    networkGraphRoles() {
+      const roles = {};
+      for (const node of this.networkGraphModel?.nodes || []) {
+        const role = this.mesh?.getPeerRole?.(node.id);
+        if (role) roles[node.id] = role;
+      }
+      if (this.aiPeer) roles[this.aiPeer] = 'ai-helper';
+      return roles;
     },
     /** PigeonAI is here: it said the room's prompt within the last few minutes (it says it every minute). */
     aiHere() {

@@ -319,6 +319,11 @@ export default {
       type: Object,
       default: () => ({}),
     },
+    // What a peer is, where it says (peer id -> role): an AI helper is drawn in a ring, as the Console does.
+    roleByPeer: {
+      type: Object,
+      default: () => ({}),
+    },
     showNetworkStatus: {
       type: Boolean,
       default: true,
@@ -978,6 +983,8 @@ export default {
         { label: '3 or 4 hops', type: 'star', radius: DISTANT_STAR_POINT_RADIUS, color: 'rgba(217, 223, 227, 0.9)' },
         { label: '5 or more (far away)', type: 'star', radius: 0.6, color: 'rgba(217, 223, 227, 0.55)', faint: true },
         { label: 'Gone (fading)', type: 'star', radius: DEAD_STAR_RADIUS, color: 'rgba(217, 223, 227, 0.4)', faint: true },
+        // As the graph and the Console show one: a dot in a ring.
+        { label: 'AI helper', type: 'helper', radius: 4, color: 'rgba(217, 223, 227, 0.7)' },
         { label: 'Direct', type: 'line' },
         { label: 'Relayed', type: 'line', relayed: true },
         // As the graph shows it: the peer's own colour, in a green halo.
@@ -1058,6 +1065,13 @@ export default {
             ctx.shadowBlur = item.faint ? 2 : 5;
           }
           ctx.fill();
+          if (item.type === 'helper') {
+            ctx.beginPath();
+            ctx.arc(iconX, rowY, item.radius + 4, 0, Math.PI * 2);
+            ctx.strokeStyle = item.color;
+            ctx.lineWidth = 1.4;
+            ctx.stroke();
+          }
           ctx.restore();
         }
         ctx.fillText(item.label, labelX, rowY);
@@ -1231,6 +1245,18 @@ export default {
         ctx.beginPath();
         ctx.arc(node.screenX, node.screenY, radius, 0, Math.PI * 2);
         ctx.fill();
+      }
+      // An AI helper: a ring round it (the Console's mark for one).
+      if (this.roleByPeer?.[node.id] === 'ai-helper' && !node.distantPoint && radius > DISTANT_STAR_RADIUS_THRESHOLD) {
+        ctx.save();
+        ctx.shadowBlur = 0;
+        ctx.strokeStyle = activityColor;
+        ctx.globalAlpha = coreAlpha * visibilityOpacity * 0.8;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.arc(node.screenX, node.screenY, radius * (logo ? LOGO_SCALE : 1) + 4, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
       }
 
       // A distant peer is still a real peer. Keep its exact ID prefix visible
