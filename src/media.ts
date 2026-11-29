@@ -154,7 +154,8 @@ interface Published {
   video: HTMLVideoElement | null;
   ownVideo: boolean;
   levels: LevelEncoder[];
-  timer: ReturnType<typeof setInterval> | null;
+  /** Stops the encode clock. */
+  timer: (() => void) | null;
   audio: AudioSend | null;
   children: Map<string, Child>;
   members: Map<string, Member>;
@@ -430,7 +431,8 @@ export class MediaStreams {
 
     if (levels.length) {
       const started = performance.now();
-      p.timer = setInterval(() => this.encodeTick(p, started), Math.round(1000 / opts.fps));
+      // On a clock in a worker: a page in the background (its tab not shown) still sends every frame.
+      p.timer = workerInterval(() => this.encodeTick(p, started), Math.round(1000 / opts.fps));
     }
     if (given.audio) p.audio = await this.startAudioSend(p, given.audio);
 
@@ -446,7 +448,8 @@ export class MediaStreams {
     const p = this.published.get(id);
     if (!p) return;
     this.published.delete(id);
-    if (p.timer) clearInterval(p.timer);
+    p.timer?.();
+    p.timer = null;
     if (p.announceTimer) clearInterval(p.announceTimer);
     for (const l of p.levels) { if (l.keyTimer) clearTimeout(l.keyTimer); try { l.encoder?.close(); } catch { /* closed */ } }
     if (p.ownVideo && p.video) p.video.srcObject = null;
@@ -1170,3 +1173,20 @@ function waitOpen(channel: RTCDataChannel, ms: number): Promise<boolean> {
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * setInterval on a clock in a worker. A page's own timers slow to about once a second while its tab is in
+ * the background, which would send a shared screen or a camera at one frame a second; a worker's are not
+ * held back that way. Falls back to setInterval where a worker can't be made. Returns the stop.
+ */
+function workerInterval(fn: () => void, ms: number): () => void {
+  try {
+    const url = URL.createObjectURL(new Blob([`setInterval(() => postMessage(0), ${Math.max(1, ms)})`], { type: 'text/javascript' }));
+    const worker = new Worker(url);
+    worker.onmessage = () => fn();
+    return () => { worker.terminate(); URL.revokeObjectURL(url); };
+  } catch {
+    const t = setInterval(fn, ms);
+    return () => clearInterval(t);
+  }
+}
