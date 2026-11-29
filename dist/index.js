@@ -6746,7 +6746,7 @@ var MediaStreams = class _MediaStreams {
       }
       const srcW = options.width ?? (video.videoWidth || 1280);
       const srcH = options.height ?? (video.videoHeight || 720);
-      const scale = Math.min(1, 1280 / srcW, 720 / srcH);
+      const scale = Math.min(1, (options.maxWidth ?? 1280) / srcW, (options.maxHeight ?? 720) / srcH);
       const highW = even(srcW * scale);
       const highH = even(srcH * scale);
       const plan = options.levels === false ? [{ level: 2, div: 1, rate: 1, fps: opts.fps }] : [{ level: 0, div: 4, rate: 0.1, fps: Math.min(15, opts.fps) }, { level: 1, div: 2, rate: 0.3, fps: opts.fps }, { level: 2, div: 1, rate: 1, fps: opts.fps }];
