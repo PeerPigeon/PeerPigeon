@@ -3040,7 +3040,8 @@ export default {
           const receivedAt = Number.isFinite(gossipReceivedAt) && Number(gossipReceivedAt) > 0
             ? Number(gossipReceivedAt)
             : Date.now();
-          const sourcePeer = String(fromPeer || message?.sender || 'peer');
+          // Who wrote it (the gossip's sender), not the neighbour that passed it on (fromPeer).
+          const sourcePeer = String(message?.sender || fromPeer || 'peer');
           // PigeonAI's answer, already shown as it was written: it takes that line's place.
           if (this.finishAiStream(sourcePeer, plaintext, false)) return;
           this.messagesSeen++;
@@ -3939,7 +3940,8 @@ export default {
       const receivedAt = Number.isFinite(gossipReceivedAt) && Number(gossipReceivedAt) > 0
         ? Number(gossipReceivedAt)
         : Date.now();
-      const sourcePeer = String(fromPeer || message?.sender || 'peer');
+      // Who wrote it (the gossip's sender), not the neighbour that passed it on (fromPeer).
+      const sourcePeer = String(message?.sender || fromPeer || 'peer');
       const payload = normalizeMessagePayload(message?.data);
 
       if (this.isStorageInternalPayload(payload)) {
