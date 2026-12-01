@@ -5554,9 +5554,9 @@ export default {
   --stop-wash: #3d2a2e;
   --night: #10161e;
   --on-sheen: #1e2a37;
-  --go: #7fd8a6;           /* dark: light green, black text */
+  --go: #7fd8a6;           /* dark: light green, white text */
   --go-deep: #9ae3b9;
-  --on-go: #1e2a37;
+  --on-go: #ffffff;
   --zebra: rgba(255, 255, 255, 0.025);
   --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%239dbfc8' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
 }
