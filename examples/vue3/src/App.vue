@@ -5506,6 +5506,9 @@ export default {
   --stop-wash: #f6dcd8;
   --night: #1b2430;
   --on-sheen: #ffffff;
+  --go: #7fd8a6;
+  --go-deep: #9ae3b9;
+  --on-go: #1e2a37;
   --zebra: rgba(214, 220, 224, 0.35);
   --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%2346586e' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
   --radius: 6px;
@@ -5551,6 +5554,9 @@ export default {
   --stop-wash: #3d2a2e;
   --night: #10161e;
   --on-sheen: #1e2a37;
+  --go: #237a50;
+  --go-deep: #2b8f5f;
+  --on-go: #ffffff;
   --zebra: rgba(255, 255, 255, 0.025);
   --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%239dbfc8' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
 }
@@ -5763,14 +5769,14 @@ export default {
 }
 
 .btn-go {
-  border-color: var(--sheen);
-  background: var(--sheen);
-  color: var(--on-sheen);
+  border-color: var(--go);
+  background: var(--go);
+  color: var(--on-go);
 }
 
 .btn-go:hover:not(:disabled) {
-  border-color: var(--sheen-deep);
-  background: var(--sheen-deep);
+  border-color: var(--go-deep);
+  background: var(--go-deep);
 }
 
 .btn-stop {
