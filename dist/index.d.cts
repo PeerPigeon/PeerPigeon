@@ -89,6 +89,8 @@ declare const STORAGE_SERVER_ROOM = "servers";
 declare const STORAGE_SERVER_ROLE = "storage";
 /** Servers per room. */
 declare const STORAGE_REPLICAS = 3;
+/** Reserved messages between neighbours on an app's mesh, for blobs (never seen by the app). */
+declare const BLOB_SWARM_TYPE = "pp-blob-swarm";
 /** One record as a server keeps it. Every field is a hash or ciphertext, except `at` and `once`. */
 interface ServerRecord {
     /** sha256 of the room's secret: which room. */
@@ -130,6 +132,48 @@ declare function openBlob(hash: string, sealed: Uint8Array): Promise<Uint8Array 
 declare function ownedRoomOf(owner: string): Promise<string>;
 /** A room id: 64 hex (a shared room), or 'o' and 64 hex (an owned room). */
 declare function validRoom(v: unknown): v is string;
+/** The app's own node, as the swarm uses it (see StorageServerLink.swarm). */
+interface SwarmHost {
+    getConnectedPeers(): string[];
+    /** A reserved message to a linked neighbour; false when it can't go. */
+    sendDirect(peerId: string, data: Record<string, unknown>): boolean;
+    /** Bytes in one binary frame to a linked neighbour (it arrives with `bytes` in the data). */
+    sendBytes(peerId: string, meta: Record<string, unknown>, bytes: Uint8Array): boolean;
+    /** Reserved swarm messages from neighbours (BLOB_SWARM_TYPE). */
+    onMessage(handler: (from: string, data: Record<string, unknown>) => void): void;
+    onPeerGone(handler: (peerId: string) => void): void;
+}
+/** Blobs a page has had, sealed as the servers keep them, by address. */
+interface BlobCache {
+    get(address: string): Promise<Uint8Array | null>;
+    put(address: string, sealed: Uint8Array): Promise<void>;
+}
+/** In memory, the most recently used kept up to `maxBytes`. */
+declare class MemoryBlobCache implements BlobCache {
+    private readonly maxBytes;
+    private readonly map;
+    private bytes;
+    constructor(maxBytes?: number);
+    get(address: string): Promise<Uint8Array | null>;
+    put(address: string, sealed: Uint8Array): Promise<void>;
+}
+/**
+ * In the browser's IndexedDB, so a page opened again has them at once (and gives them to neighbours):
+ * up to `maxBlobs`, the oldest kept going first, with a small memory cache in front.
+ */
+declare class IndexedDbBlobCache implements BlobCache {
+    private readonly dbName;
+    private readonly maxBlobs;
+    private db;
+    private readonly memory;
+    private puts;
+    constructor(dbName?: string, maxBlobs?: number);
+    private open;
+    get(address: string): Promise<Uint8Array | null>;
+    put(address: string, sealed: Uint8Array): Promise<void>;
+    /** The oldest go once there are more than maxBlobs. */
+    private trim;
+}
 type LinkListener = (event: {
     type: 'servers';
     room: string;
@@ -260,13 +304,48 @@ declare class StorageServerLink {
     private serversForBlob;
     /** Whether any server is known in the scope (linked or not). */
     hasServers(): Promise<boolean>;
-    /** Keeps content on the servers closest to it; resolves with how many took it. */
+    /**
+     * Keeps content on the servers closest to it; resolves with how many took it. It resolves once one has
+     * taken it and the others have had a moment more (the servers pass it on among themselves), not after
+     * the slowest: a server whose answer was lost held each piece of a picture up to 20 s.
+     */
     putBlob(bytes: Uint8Array): Promise<number>;
+    /** One server takes a blob: asked again when its answer does not come (a frame lost on the way). */
+    private putOn;
     /** Servers that answered this page's recent blob reads, newest first. */
     private readonly blobHolders;
     private heldBy;
-    /** Content by its SHA-256 from the servers, checked; null if none has it. */
+    /** Blob asks in a row that a linked server did not answer at all, by server. */
+    private readonly silent;
+    private answered;
+    /**
+     * A linked server that answers no blob ask, twice over, has a link that only looks alive (after a
+     * computer slept, say): it is dropped, so the link is made again (refresh) instead of every piece
+     * waiting it out.
+     */
+    private unanswered;
+    /** A blob from one server (linking to it first, a while at most); the sealed bytes, or null. */
+    private blobFrom;
+    /**
+     * Content by its SHA-256, checked; null if nobody has it. From this page's own copy first, else asked
+     * of the neighbours (pages that have had it: see swarm) and of the servers at once, the first that has
+     * it wins. Then kept here, for this page and for neighbours that ask.
+     */
     getBlob(hash: string): Promise<Uint8Array | null>;
+    private swarmHost;
+    /** Where this page keeps the blobs it has had (sealed, as the servers keep them). */
+    cache: BlobCache;
+    /**
+     * Share blobs with the neighbours on the app's own mesh (`host`: the app's node): this page answers
+     * their asks for blobs it has had, and asks them as it asks the servers. A blob is sealed by its hash
+     * and checked against it on arrival, so a neighbour can neither read one it was not given the hash of
+     * nor pass off anything else.
+     */
+    swarm(host: SwarmHost): void;
+    /** The neighbours to ask, a few at most. */
+    private swarmPeers;
+    private askPeer;
+    private onSwarm;
     /** Every record the room's servers hold (of one space, with `tag`), the newest copy of each. */
     list(room: string, tag?: string): Promise<Omit<ServerRecord, 'wh'>[]>;
 }
@@ -2558,6 +2637,10 @@ declare class PeerPigeonNode {
      * https sites only: not a local or test address, not Node.
      */
     private listInDirectory;
+    /** Swarm messages (BLOB_SWARM_TYPE) go here, not to the app's 'message' listeners. */
+    private swarmHandler;
+    /** This node as the storage link's swarm uses it: reserved direct messages to linked neighbours only. */
+    private swarmHost;
     private linkServers;
     getConfig(): Readonly<Required<PartialMeshConfig>>;
     updateConfig(patch: Partial<PartialMeshRuntimeConfig>): Readonly<Required<PartialMeshConfig>>;
@@ -2647,4 +2730,4 @@ declare class PeerPigeonNode {
     private emit;
 }
 
-export { APPS_ROOM, type CecrConfigSnapshot, type CecrMembershipRecordSnapshot, type CecrOverlaySnapshot, type CecrStateSnapshot, DEFAULT_CLOSE_SIGNALING_RELAY_COUNT, DEFAULT_SIGNALING_SERVERS, type DaySummary, type EncryptedBroadcastPayload, type EncryptedDirectPayload, type FileDownload, FileShares, type GossipAggregateDeliveryStatus, type GossipBroadcastOptions, type GossipDeliveryStatus, type GossipMessage, GossipProtocol, type GossipProtocolOptions, type GossipStats, type HourSummary, MAX_BLOB_BYTES, MESH_SIGNAL_PAYLOAD_TYPE, type MediaPublishOptions, type MediaStats, type MediaStreamInfo, MediaStreams, MemoryRoomStatsStore, MemoryServerRecordStore, type MinuteSample, NEGOTIATION_ACTIVE_ICE_DEADLINE_MS, NEGOTIATION_DEAD_TRANSPORT_DEADLINE_MS, NEGOTIATION_OFFER_DEADLINE_MS, PartialMesh, type PartialMeshConfig, type PartialMeshEvents, type PartialMeshRuntimeConfig, type PeerCapacityAdvertisement, type PeerCapacitySnapshot, type PeerConnection, type PeerGraphEdge, type PeerGraphNode, type PeerGraphSnapshot, type PeerPigeonCryptoEvents, type PeerPigeonCryptoOptions, PeerPigeonCryptoProtocol, type PeerPigeonKeyPair, PeerPigeonNode, type PeerPigeonNodeEvents, type PeerPigeonNodeMessage, type PeerPigeonNodeOptions, type PeerPigeonNodeStorageOptions, PeerPigeonStorage, type PeerPublicKey, RELAY_CANDIDATES, RELAY_SCORE_STORAGE_KEY, RELAY_SWITCH_MARGIN, RELAY_VIRTUAL_IDS, type RelayInfo, type RelayKind, type RelayMeasurement, RelayScoreBook, type RoomCipher, type RoomHistory, type RoomNow, RoomStats, type RoomStatsPoint, type RoomStatsStore, STORAGE_REPLICAS, STORAGE_SERVER_NETWORK, STORAGE_SERVER_ROLE, STORAGE_SERVER_ROOM, type ServerRecord, type ServerRecordStore, type SharedFileInfo, type SharedRelayScore, type SignalingRelayCandidate, type StatsPass, type StorageChangeOrigin, type StorageEvents, type StorageOptions, type StoragePutOptions, type StorageRecord, type StorageRetrieveOptions, StorageServer, StorageServerLink, type StorageServerOptions, type StorageServerStats, type StorageSpace, type StorageSyncFilterContext, type StorageSyncOptions, type StorageUnsubscribe, blobAddress, chooseRelays, PartialMesh as default, directRelaySupported, discoverClosestSignalingServer, discoverClosestSignalingServers, discoverSignalingRelays, grantText, isHealthy, isMeshSignalPayload, openBlob, ownedRoomOf, packPoints, rankSignalingServersByDistance, reachableFromThisPage, relayDisplayName, relayNameOf, relayScore, revokeText, roomRoutingKey, sealBlob, selectClosestSignalingServer, sha1Hex, statsText, unpackPoints, validRoom, visitorOf };
+export { APPS_ROOM, BLOB_SWARM_TYPE, type CecrConfigSnapshot, type CecrMembershipRecordSnapshot, type CecrOverlaySnapshot, type CecrStateSnapshot, DEFAULT_CLOSE_SIGNALING_RELAY_COUNT, DEFAULT_SIGNALING_SERVERS, type DaySummary, type EncryptedBroadcastPayload, type EncryptedDirectPayload, type FileDownload, FileShares, type GossipAggregateDeliveryStatus, type GossipBroadcastOptions, type GossipDeliveryStatus, type GossipMessage, GossipProtocol, type GossipProtocolOptions, type GossipStats, type HourSummary, IndexedDbBlobCache, MAX_BLOB_BYTES, MESH_SIGNAL_PAYLOAD_TYPE, type MediaPublishOptions, type MediaStats, type MediaStreamInfo, MediaStreams, MemoryBlobCache, MemoryRoomStatsStore, MemoryServerRecordStore, type MinuteSample, NEGOTIATION_ACTIVE_ICE_DEADLINE_MS, NEGOTIATION_DEAD_TRANSPORT_DEADLINE_MS, NEGOTIATION_OFFER_DEADLINE_MS, PartialMesh, type PartialMeshConfig, type PartialMeshEvents, type PartialMeshRuntimeConfig, type PeerCapacityAdvertisement, type PeerCapacitySnapshot, type PeerConnection, type PeerGraphEdge, type PeerGraphNode, type PeerGraphSnapshot, type PeerPigeonCryptoEvents, type PeerPigeonCryptoOptions, PeerPigeonCryptoProtocol, type PeerPigeonKeyPair, PeerPigeonNode, type PeerPigeonNodeEvents, type PeerPigeonNodeMessage, type PeerPigeonNodeOptions, type PeerPigeonNodeStorageOptions, PeerPigeonStorage, type PeerPublicKey, RELAY_CANDIDATES, RELAY_SCORE_STORAGE_KEY, RELAY_SWITCH_MARGIN, RELAY_VIRTUAL_IDS, type RelayInfo, type RelayKind, type RelayMeasurement, RelayScoreBook, type RoomCipher, type RoomHistory, type RoomNow, RoomStats, type RoomStatsPoint, type RoomStatsStore, STORAGE_REPLICAS, STORAGE_SERVER_NETWORK, STORAGE_SERVER_ROLE, STORAGE_SERVER_ROOM, type ServerRecord, type ServerRecordStore, type SharedFileInfo, type SharedRelayScore, type SignalingRelayCandidate, type StatsPass, type StorageChangeOrigin, type StorageEvents, type StorageOptions, type StoragePutOptions, type StorageRecord, type StorageRetrieveOptions, StorageServer, StorageServerLink, type StorageServerOptions, type StorageServerStats, type StorageSpace, type StorageSyncFilterContext, type StorageSyncOptions, type StorageUnsubscribe, blobAddress, chooseRelays, PartialMesh as default, directRelaySupported, discoverClosestSignalingServer, discoverClosestSignalingServers, discoverSignalingRelays, grantText, isHealthy, isMeshSignalPayload, openBlob, ownedRoomOf, packPoints, rankSignalingServersByDistance, reachableFromThisPage, relayDisplayName, relayNameOf, relayScore, revokeText, roomRoutingKey, sealBlob, selectClosestSignalingServer, sha1Hex, statsText, unpackPoints, validRoom, visitorOf };

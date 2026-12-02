@@ -3326,7 +3326,13 @@ var STORAGE_SERVER_ROOM = "servers";
 var STORAGE_SERVER_ROLE = "storage";
 var STORAGE_REPLICAS = 3;
 var REQUEST_TIMEOUT_MS = 4e3;
-var BLOB_TIMEOUT_MS = 2e4;
+var BLOB_GET_MS = 5e3;
+var BLOB_PUT_MS = 8e3;
+var BLOB_TRIES = 2;
+var PUT_GRACE_MS = 1500;
+var SWARM_PEERS = 6;
+var SWARM_ASK_MS = 3e3;
+var BLOB_SWARM_TYPE = "pp-blob-swarm";
 var BYTES_WAIT_MS = 1500;
 var BATCH_RECORDS = 64;
 var BATCH_BYTES = 96 * 1024;
@@ -3459,6 +3465,142 @@ var noBytesTo = /* @__PURE__ */ new WeakMap();
 var NO_BYTES_MS = 3e4;
 var reqCounter = 0;
 var newReq = () => `${Date.now().toString(36)}-${(reqCounter++).toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+function race(tasks, stop) {
+  return new Promise((resolve) => {
+    if (!tasks.length) {
+      resolve(null);
+      return;
+    }
+    let open = tasks.length, settled = false;
+    for (const task of tasks) {
+      void task().catch(() => null).then((v) => {
+        if (settled) return;
+        if (v !== null && v !== void 0) {
+          settled = true;
+          stop.done = true;
+          resolve(v);
+          return;
+        }
+        if (--open === 0) {
+          settled = true;
+          resolve(null);
+        }
+      });
+    }
+  });
+}
+var MemoryBlobCache = class {
+  constructor(maxBytes = 48 * 1024 * 1024) {
+    this.maxBytes = maxBytes;
+    this.map = /* @__PURE__ */ new Map();
+    this.bytes = 0;
+  }
+  async get(address) {
+    const v = this.map.get(address);
+    if (!v) return null;
+    this.map.delete(address);
+    this.map.set(address, v);
+    return v;
+  }
+  async put(address, sealed) {
+    if (this.map.has(address)) return;
+    this.map.set(address, sealed);
+    this.bytes += sealed.length;
+    for (const [k, v] of this.map) {
+      if (this.bytes <= this.maxBytes) break;
+      this.map.delete(k);
+      this.bytes -= v.length;
+    }
+  }
+};
+var IndexedDbBlobCache = class {
+  constructor(dbName = "peerpigeon-blobs-v1", maxBlobs = 1024) {
+    this.dbName = dbName;
+    this.maxBlobs = maxBlobs;
+    this.db = null;
+    this.memory = new MemoryBlobCache(16 * 1024 * 1024);
+    this.puts = 0;
+  }
+  open() {
+    return this.db ?? (this.db = new Promise((resolve) => {
+      try {
+        const req = indexedDB.open(this.dbName, 1);
+        req.onupgradeneeded = () => {
+          const store = req.result.createObjectStore("b");
+          store.createIndex("at", "at");
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    }));
+  }
+  async get(address) {
+    const hit = await this.memory.get(address);
+    if (hit) return hit;
+    const db = await this.open();
+    if (!db) return null;
+    const v = await new Promise((resolve) => {
+      try {
+        const r = db.transaction("b", "readonly").objectStore("b").get(address);
+        r.onsuccess = () => resolve(r.result);
+        r.onerror = () => resolve(void 0);
+      } catch {
+        resolve(void 0);
+      }
+    });
+    const sealed = v?.s instanceof Uint8Array ? v.s : v?.s instanceof ArrayBuffer ? new Uint8Array(v.s) : null;
+    if (sealed) await this.memory.put(address, sealed);
+    return sealed;
+  }
+  async put(address, sealed) {
+    await this.memory.put(address, sealed);
+    const db = await this.open();
+    if (!db) return;
+    await new Promise((resolve) => {
+      try {
+        const tx = db.transaction("b", "readwrite");
+        tx.objectStore("b").put({ s: sealed.slice(), at: Date.now() }, address);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+    if (++this.puts % 32 === 0) await this.trim(db);
+  }
+  /** The oldest go once there are more than maxBlobs. */
+  trim(db) {
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction("b", "readwrite");
+        const store = tx.objectStore("b");
+        const count = store.count();
+        count.onsuccess = () => {
+          let extra = count.result - this.maxBlobs;
+          if (extra <= 0) return;
+          const cursor = store.index("at").openKeyCursor();
+          cursor.onsuccess = () => {
+            const c = cursor.result;
+            if (!c || extra-- <= 0) return;
+            store.delete(c.primaryKey);
+            c.continue();
+          };
+        };
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  }
+};
+function defaultBlobCache() {
+  return typeof indexedDB !== "undefined" ? new IndexedDbBlobCache() : new MemoryBlobCache();
+}
 var StorageServerLink = class {
   constructor(node) {
     this.node = node;
@@ -3484,6 +3626,12 @@ var StorageServerLink = class {
     this.refreshAgain = false;
     /** Servers that answered this page's recent blob reads, newest first. */
     this.blobHolders = [];
+    /** Blob asks in a row that a linked server did not answer at all, by server. */
+    this.silent = /* @__PURE__ */ new Map();
+    // ---------- the swarm: pages that have had a blob give it to their neighbours
+    this.swarmHost = null;
+    /** Where this page keeps the blobs it has had (sealed, as the servers keep them). */
+    this.cache = defaultBlobCache();
     node.on("message", (m) => {
       if (m.kind === "direct" && m.fromPeerId) this.onMessage(m.fromPeerId, m.data);
     });
@@ -3618,7 +3766,7 @@ var StorageServerLink = class {
     });
   }
   failPending(peerId) {
-    for (const [req, p] of this.pending) if (p.from === peerId) {
+    for (const [req, p] of this.pending) if (p.from === peerId || p.from === `swarm:${peerId}`) {
       clearTimeout(p.timer);
       this.pending.delete(req);
       this.listings.delete(req);
@@ -3876,17 +4024,52 @@ var StorageServerLink = class {
   async hasServers() {
     return (await this.knownServers()).length > 0;
   }
-  /** Keeps content on the servers closest to it; resolves with how many took it. */
+  /**
+   * Keeps content on the servers closest to it; resolves with how many took it. It resolves once one has
+   * taken it and the others have had a moment more (the servers pass it on among themselves), not after
+   * the slowest: a server whose answer was lost held each piece of a picture up to 20 s.
+   */
   async putBlob(bytes) {
     if (bytes.length > MAX_BLOB_BYTES) throw new Error(`a blob is at most ${MAX_BLOB_BYTES} bytes`);
     const { address, sealed } = await sealBlob(bytes);
-    let d = null;
-    const acks = await Promise.all((await this.serversForBlob(address)).map((id) => {
+    void this.cache.put(address, sealed).catch(() => {
+    });
+    const servers = await this.serversForBlob(address);
+    if (!servers.length) return 0;
+    return new Promise((resolve) => {
+      let took = 0, open = servers.length, done = false;
+      let grace = null;
+      const finish = () => {
+        if (!done) {
+          done = true;
+          if (grace) clearTimeout(grace);
+          resolve(took);
+        }
+      };
+      for (const id of servers) {
+        void this.putOn(id, address, sealed).then((ok) => {
+          if (ok) {
+            took++;
+            grace ?? (grace = setTimeout(finish, PUT_GRACE_MS));
+          }
+          if (--open === 0) finish();
+        });
+      }
+    });
+  }
+  /** One server takes a blob: asked again when its answer does not come (a frame lost on the way). */
+  async putOn(id, address, sealed) {
+    for (let attempt = 0; attempt < BLOB_TRIES && !this.closed; attempt++) {
+      if (!this.node.getConnectedPeers().includes(id)) return false;
       const req = newReq();
-      if (this.readsBytes.has(id)) return this.ask(id, { pp: PP, t: "bput", req, addr: address }, BLOB_TIMEOUT_MS, sealed);
-      return this.ask(id, { pp: PP, t: "bput", req, addr: address, d: d ?? (d = toB64(sealed)) }, BLOB_TIMEOUT_MS);
-    }));
-    return acks.filter((a) => a?.t === "back" && a.ok).length;
+      const a = this.readsBytes.has(id) ? await this.ask(id, { pp: PP, t: "bput", req, addr: address }, BLOB_PUT_MS, sealed) : await this.ask(id, { pp: PP, t: "bput", req, addr: address, d: toB64(sealed) }, BLOB_PUT_MS);
+      if (a) {
+        this.answered(id);
+        return a.t === "back" && a.ok;
+      }
+    }
+    this.unanswered(id);
+    return false;
   }
   heldBy(id) {
     const at = this.blobHolders.indexOf(id);
@@ -3896,50 +4079,130 @@ var StorageServerLink = class {
       this.blobHolders.length = Math.min(this.blobHolders.length, 4);
     }
   }
-  /** Content by its SHA-256 from the servers, checked; null if none has it. */
+  answered(id) {
+    this.silent.delete(id);
+  }
+  /**
+   * A linked server that answers no blob ask, twice over, has a link that only looks alive (after a
+   * computer slept, say): it is dropped, so the link is made again (refresh) instead of every piece
+   * waiting it out.
+   */
+  unanswered(id) {
+    const n = (this.silent.get(id) ?? 0) + 1;
+    this.silent.set(id, n);
+    if (n < 2 || !this.node.getConnectedPeers().includes(id)) return;
+    this.silent.delete(id);
+    try {
+      this.node.mesh?.disconnectFromPeer?.(id, "storage_unanswered");
+    } catch {
+    }
+  }
+  /** A blob from one server (linking to it first, a while at most); the sealed bytes, or null. */
+  async blobFrom(id, address, stop) {
+    const linked = () => this.node.getConnectedPeers().includes(id);
+    if (!linked()) {
+      this.node.connectToPeer(id);
+      for (const until = Date.now() + 6e3; !linked() && Date.now() < until && !stop.done; ) await new Promise((r) => setTimeout(r, 100));
+    }
+    for (let attempt = 0; attempt < BLOB_TRIES && !stop.done && linked(); attempt++) {
+      const a = await this.ask(id, { pp: PP, t: "bget", req: newReq(), addr: address, bin: 1 }, BLOB_GET_MS);
+      if (!a) continue;
+      this.answered(id);
+      return a.t !== "bgot" ? null : a.bytes instanceof Uint8Array ? a.bytes : typeof a.d === "string" ? fromB64(a.d) : null;
+    }
+    if (!stop.done && linked()) this.unanswered(id);
+    return null;
+  }
+  /**
+   * Content by its SHA-256, checked; null if nobody has it. From this page's own copy first, else asked
+   * of the neighbours (pages that have had it: see swarm) and of the servers at once, the first that has
+   * it wins. Then kept here, for this page and for neighbours that ask.
+   */
   async getBlob(hash) {
     const address = await blobAddress(hash);
-    for (const until = Date.now() + 4e3; !(await this.knownServers()).length && Date.now() < until; ) {
-      await new Promise((r) => setTimeout(r, 200));
+    const kept = await this.cache.get(address).catch(() => null);
+    if (kept) {
+      const bytes = await openBlob(hash, kept);
+      if (bytes) return bytes;
     }
-    const asked = /* @__PURE__ */ new Set();
-    const tryOn = async (id) => {
-      asked.add(id);
-      const a = await this.ask(id, { pp: PP, t: "bget", req: newReq(), addr: address, bin: 1 }, BLOB_TIMEOUT_MS);
-      const sealed = a?.t !== "bgot" ? null : a.bytes instanceof Uint8Array ? a.bytes : typeof a.d === "string" ? fromB64(a.d) : null;
-      return sealed ? await openBlob(hash, sealed) : null;
+    const stop = { done: false };
+    const open = (from) => async (sealed) => {
+      const bytes = sealed ? await openBlob(hash, sealed) : null;
+      if (bytes) {
+        if (from) this.heldBy(from);
+        void this.cache.put(address, sealed).catch(() => {
+        });
+      }
+      return bytes;
     };
-    const linkedNow = () => new Set(this.node.getConnectedPeers());
-    const race = (ids) => new Promise((resolve) => {
-      if (!ids.length) {
+    const fromPeers = this.swarmPeers().map((peer) => () => this.askPeer(peer, address).then(open(null)));
+    const fromServers = async () => {
+      for (const until = Date.now() + 4e3; !(await this.knownServers()).length && Date.now() < until && !stop.done; ) {
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      const linkedNow = new Set(this.node.getConnectedPeers());
+      const known = await this.knownServers();
+      const first = [.../* @__PURE__ */ new Set([...this.blobHolders.filter((id) => linkedNow.has(id)), ...closestIds(address, known, this.hashed)])];
+      const found = await race(first.map((id) => () => this.blobFrom(id, address, stop).then(open(id))), stop);
+      if (found || stop.done) return found;
+      const rest = (await this.knownServers()).filter((id) => !first.includes(id));
+      return race(rest.map((id) => () => this.blobFrom(id, address, stop).then(open(id))), stop);
+    };
+    return race([...fromPeers, fromServers], stop);
+  }
+  /**
+   * Share blobs with the neighbours on the app's own mesh (`host`: the app's node): this page answers
+   * their asks for blobs it has had, and asks them as it asks the servers. A blob is sealed by its hash
+   * and checked against it on arrival, so a neighbour can neither read one it was not given the hash of
+   * nor pass off anything else.
+   */
+  swarm(host) {
+    this.swarmHost = host;
+    host.onMessage((from, data) => void this.onSwarm(from, data));
+    host.onPeerGone((peerId) => this.failPending(peerId));
+  }
+  /** The neighbours to ask, a few at most. */
+  swarmPeers() {
+    return (this.swarmHost?.getConnectedPeers() ?? []).slice(0, SWARM_PEERS);
+  }
+  askPeer(peer, address) {
+    const host = this.swarmHost;
+    if (!host) return Promise.resolve(null);
+    const req = newReq();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(req);
         resolve(null);
-        return;
+      }, SWARM_ASK_MS);
+      this.pending.set(req, { resolve, timer, from: `swarm:${peer}` });
+      if (!host.sendDirect(peer, { __ppType: BLOB_SWARM_TYPE, t: "sget", req, addr: address, bin: 1 })) {
+        clearTimeout(timer);
+        this.pending.delete(req);
+        resolve(null);
       }
-      let open = ids.length, done = false;
-      const finish = (bytes) => {
-        if (!done && (bytes || --open === 0)) {
-          done = true;
-          resolve(bytes);
-        }
-      };
-      for (const id of ids) {
-        if (!linkedNow().has(id)) this.node.connectToPeer(id);
-        void (async () => {
-          for (const until = Date.now() + 6e3; !linkedNow().has(id) && Date.now() < until && !done; ) {
-            await new Promise((r) => setTimeout(r, 100));
-          }
-          if (done || !linkedNow().has(id)) return finish(null);
-          const bytes = await tryOn(id).catch(() => null);
-          if (bytes) this.heldBy(id);
-          finish(bytes);
-        })();
+    }).then((a) => a?.t !== "bgot" ? null : a.bytes instanceof Uint8Array ? a.bytes : typeof a.d === "string" ? fromB64(a.d) : null);
+  }
+  async onSwarm(from, data) {
+    const host = this.swarmHost;
+    if (!host || typeof data.req !== "string" || data.req.length > 64) return;
+    if (data.t === "sget") {
+      if (!validId(data.addr) || !host.getConnectedPeers().includes(from)) return;
+      const sealed = await this.cache.get(data.addr).catch(() => null);
+      const meta = { __ppType: BLOB_SWARM_TYPE, t: "shave", req: data.req };
+      if (sealed && data.bin && await sendBytesSoon(host, from, meta, sealed)) return;
+      try {
+        host.sendDirect(from, { ...meta, d: sealed ? toB64(sealed) : null });
+      } catch {
       }
-    });
-    const known = await this.knownServers();
-    const first = [.../* @__PURE__ */ new Set([...this.blobHolders.filter((id) => linkedNow().has(id)), ...closestIds(address, known, this.hashed)])];
-    const found = await race(first);
-    if (found) return found;
-    return race((await this.knownServers()).filter((id) => !asked.has(id) && !first.includes(id)));
+      return;
+    }
+    if (data.t === "shave") {
+      const p = this.pending.get(data.req);
+      if (!p || p.from !== `swarm:${from}`) return;
+      clearTimeout(p.timer);
+      this.pending.delete(data.req);
+      p.resolve({ pp: PP, t: "bgot", req: data.req, ...data.bytes instanceof Uint8Array ? { bytes: data.bytes } : { d: typeof data.d === "string" ? data.d : null } });
+    }
   }
   /** Every record the room's servers hold (of one space, with `tag`), the newest copy of each. */
   async list(room, tag) {
@@ -11190,6 +11453,8 @@ var PeerPigeonNode = class _PeerPigeonNode {
     this.started = false;
     this.relayScoreTimer = null;
     this.useServers = false;
+    /** Swarm messages (BLOB_SWARM_TYPE) go here, not to the app's 'message' listeners. */
+    this.swarmHandler = null;
     this.mediaStreams = null;
     this.fileShares = null;
     const { gossip = {}, crypto: crypto2 = {}, storage = false, listApp = {}, ...meshOptions } = options;
@@ -11349,6 +11614,26 @@ var PeerPigeonNode = class _PeerPigeonNode {
       this.openedStorages.delete(room);
     }
   }
+  /** This node as the storage link's swarm uses it: reserved direct messages to linked neighbours only. */
+  swarmHost() {
+    return {
+      getConnectedPeers: () => this.mesh.getConnectedPeers(),
+      sendDirect: (peerId, data) => {
+        try {
+          return this.gossip.sendDirect(peerId, data, { connectedOnly: true }) !== null;
+        } catch {
+          return false;
+        }
+      },
+      sendBytes: (peerId, meta, bytes) => this.mesh.sendBytes(peerId, meta, bytes),
+      onMessage: (handler) => {
+        this.swarmHandler = handler;
+      },
+      onPeerGone: (handler) => {
+        this.mesh.on("peer:disconnected", handler);
+      }
+    };
+  }
   async linkServers() {
     const until = Date.now() + 2e4;
     while (!this.currentRelay() && Date.now() < until && this.storage) await new Promise((r) => setTimeout(r, 200));
@@ -11358,6 +11643,7 @@ var PeerPigeonNode = class _PeerPigeonNode {
     this.serverLink = new StorageServerLink(_PeerPigeonNode.serverScopeNode(signaling, { dialRoles: [] }));
     const role = this.getConfig().role;
     this.serverLink.role = typeof role === "string" && role ? role : null;
+    this.serverLink.swarm(this.swarmHost());
     await this.storage.attachServers(this.serverLink);
     await this.serverLink.start();
   }
@@ -11602,6 +11888,10 @@ var PeerPigeonNode = class _PeerPigeonNode {
         if (Array.isArray(relayScores.scores)) this.mesh.getRelayScores().mergeShared(message.from, relayScores.scores);
         return;
       }
+      if (message.data?.__ppType === BLOB_SWARM_TYPE) {
+        this.swarmHandler?.(message.from, message.data);
+        return;
+      }
       if (this.isReservedPayload(message.data)) return;
       this.emit("message", {
         kind: "direct",
@@ -11615,6 +11905,10 @@ var PeerPigeonNode = class _PeerPigeonNode {
       });
     });
     this.mesh.on("peer:bytes", ({ peerId, meta, bytes }) => {
+      if (meta?.__ppType === BLOB_SWARM_TYPE) {
+        this.swarmHandler?.(peerId, { ...meta, bytes });
+        return;
+      }
       this.emit("message", { kind: "direct", data: { ...meta, bytes }, encrypted: false, local: false, fromPeerId: peerId, messageId: "", hops: 0, message: null });
     });
     this.gossip.on("deliveryProgress", (status) => this.emit("deliveryProgress", status));
@@ -11654,7 +11948,7 @@ var PeerPigeonNode = class _PeerPigeonNode {
     if (PeerPigeonCryptoProtocol.isProtocolPayload(data)) return true;
     if (!data || typeof data !== "object") return false;
     const type = data.__ppType;
-    return typeof type === "string" && (type.startsWith("pp-storage-") || type.startsWith("pp-signal-") || type.startsWith("pp-relay-") || type.startsWith("pp-media-") || type.startsWith("pp-files-"));
+    return typeof type === "string" && (type.startsWith("pp-storage-") || type.startsWith("pp-signal-") || type.startsWith("pp-relay-") || type.startsWith("pp-media-") || type.startsWith("pp-files-") || type.startsWith("pp-blob-"));
   }
   emitError(error) {
     this.emit("error", error instanceof Error ? error : new Error(String(error)));
@@ -11671,13 +11965,16 @@ var PeerPigeonNode = class _PeerPigeonNode {
 var index_default = PartialMesh;
 export {
   APPS_ROOM,
+  BLOB_SWARM_TYPE,
   DEFAULT_CLOSE_SIGNALING_RELAY_COUNT,
   DEFAULT_SIGNALING_SERVERS,
   FileShares,
   GossipProtocol,
+  IndexedDbBlobCache,
   MAX_BLOB_BYTES,
   MESH_SIGNAL_PAYLOAD_TYPE,
   MediaStreams,
+  MemoryBlobCache,
   MemoryRoomStatsStore,
   MemoryServerRecordStore,
   NEGOTIATION_ACTIVE_ICE_DEADLINE_MS,
