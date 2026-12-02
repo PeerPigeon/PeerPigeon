@@ -28,8 +28,20 @@ export const STORAGE_SERVER_ROLE = 'storage';
 export const STORAGE_REPLICAS = 3;
 
 const REQUEST_TIMEOUT_MS = 4_000;
-/** A blob is larger: allow for a busy link. */
-const BLOB_TIMEOUT_MS = 20_000;
+/**
+ * A blob asked of a server, per try (twice): a frame can be lost on the way, and waiting out one lost
+ * answer for 20 s held a picture's piece that long. A put allows longer (an upload is slower).
+ */
+const BLOB_GET_MS = 5_000;
+const BLOB_PUT_MS = 8_000;
+const BLOB_TRIES = 2;
+/** After the first server took a blob, how long a put waits for the others before it resolves. */
+const PUT_GRACE_MS = 1_500;
+/** Neighbours a blob is asked of at once, and how long each has to answer (they answer a miss at once). */
+const SWARM_PEERS = 6;
+const SWARM_ASK_MS = 3_000;
+/** Reserved messages between neighbours on an app's mesh, for blobs (never seen by the app). */
+export const BLOB_SWARM_TYPE = 'pp-blob-swarm';
 /** How long a server keeps trying to send a blob as bytes before it sends it as base64. */
 const BYTES_WAIT_MS = 1_500;
 /** Records per message, and roughly bytes, so one stays well under a data channel's limit. */
@@ -284,6 +296,134 @@ const NO_BYTES_MS = 30_000;
 let reqCounter = 0;
 const newReq = () => `${Date.now().toString(36)}-${(reqCounter++).toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
+/** Runs `tasks` at once: the first non-null result wins (and sets `stop.done`); null when all are null. */
+function race<T>(tasks: (() => Promise<T | null>)[], stop: { done: boolean }): Promise<T | null> {
+  return new Promise((resolve) => {
+    if (!tasks.length) { resolve(null); return; }
+    let open = tasks.length, settled = false;
+    for (const task of tasks) {
+      void task().catch(() => null).then((v) => {
+        if (settled) return;
+        if (v !== null && v !== undefined) { settled = true; stop.done = true; resolve(v); return; }
+        if (--open === 0) { settled = true; resolve(null); }
+      });
+    }
+  });
+}
+
+/** The app's own node, as the swarm uses it (see StorageServerLink.swarm). */
+export interface SwarmHost {
+  getConnectedPeers(): string[];
+  /** A reserved message to a linked neighbour; false when it can't go. */
+  sendDirect(peerId: string, data: Record<string, unknown>): boolean;
+  /** Bytes in one binary frame to a linked neighbour (it arrives with `bytes` in the data). */
+  sendBytes(peerId: string, meta: Record<string, unknown>, bytes: Uint8Array): boolean;
+  /** Reserved swarm messages from neighbours (BLOB_SWARM_TYPE). */
+  onMessage(handler: (from: string, data: Record<string, unknown>) => void): void;
+  onPeerGone(handler: (peerId: string) => void): void;
+}
+
+/** Blobs a page has had, sealed as the servers keep them, by address. */
+export interface BlobCache {
+  get(address: string): Promise<Uint8Array | null>;
+  put(address: string, sealed: Uint8Array): Promise<void>;
+}
+
+/** In memory, the most recently used kept up to `maxBytes`. */
+export class MemoryBlobCache implements BlobCache {
+  private readonly map = new Map<string, Uint8Array>();
+  private bytes = 0;
+  constructor(private readonly maxBytes = 48 * 1024 * 1024) {}
+  async get(address: string): Promise<Uint8Array | null> {
+    const v = this.map.get(address);
+    if (!v) return null;
+    this.map.delete(address); this.map.set(address, v);
+    return v;
+  }
+  async put(address: string, sealed: Uint8Array): Promise<void> {
+    if (this.map.has(address)) return;
+    this.map.set(address, sealed);
+    this.bytes += sealed.length;
+    for (const [k, v] of this.map) {
+      if (this.bytes <= this.maxBytes) break;
+      this.map.delete(k); this.bytes -= v.length;
+    }
+  }
+}
+
+/**
+ * In the browser's IndexedDB, so a page opened again has them at once (and gives them to neighbours):
+ * up to `maxBlobs`, the oldest kept going first, with a small memory cache in front.
+ */
+export class IndexedDbBlobCache implements BlobCache {
+  private db: Promise<IDBDatabase | null> | null = null;
+  private readonly memory = new MemoryBlobCache(16 * 1024 * 1024);
+  private puts = 0;
+  constructor(private readonly dbName = 'peerpigeon-blobs-v1', private readonly maxBlobs = 1024) {}
+  private open(): Promise<IDBDatabase | null> {
+    return (this.db ??= new Promise((resolve) => {
+      try {
+        const req = indexedDB.open(this.dbName, 1);
+        req.onupgradeneeded = () => { const store = req.result.createObjectStore('b'); store.createIndex('at', 'at'); };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      } catch { resolve(null); }
+    }));
+  }
+  async get(address: string): Promise<Uint8Array | null> {
+    const hit = await this.memory.get(address);
+    if (hit) return hit;
+    const db = await this.open();
+    if (!db) return null;
+    const v = await new Promise<{ s?: unknown } | undefined>((resolve) => {
+      try { const r = db.transaction('b', 'readonly').objectStore('b').get(address); r.onsuccess = () => resolve(r.result); r.onerror = () => resolve(undefined); } catch { resolve(undefined); }
+    });
+    const sealed = v?.s instanceof Uint8Array ? v.s : v?.s instanceof ArrayBuffer ? new Uint8Array(v.s) : null;
+    if (sealed) await this.memory.put(address, sealed);
+    return sealed;
+  }
+  async put(address: string, sealed: Uint8Array): Promise<void> {
+    await this.memory.put(address, sealed);
+    const db = await this.open();
+    if (!db) return;
+    await new Promise<void>((resolve) => {
+      try {
+        const tx = db.transaction('b', 'readwrite');
+        tx.objectStore('b').put({ s: sealed.slice(), at: Date.now() }, address);
+        tx.oncomplete = () => resolve(); tx.onerror = () => resolve(); tx.onabort = () => resolve();
+      } catch { resolve(); }
+    });
+    if (++this.puts % 32 === 0) await this.trim(db);
+  }
+  /** The oldest go once there are more than maxBlobs. */
+  private trim(db: IDBDatabase): Promise<void> {
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction('b', 'readwrite');
+        const store = tx.objectStore('b');
+        const count = store.count();
+        count.onsuccess = () => {
+          let extra = count.result - this.maxBlobs;
+          if (extra <= 0) return;
+          const cursor = store.index('at').openKeyCursor();
+          cursor.onsuccess = () => {
+            const c = cursor.result;
+            if (!c || extra-- <= 0) return;
+            store.delete(c.primaryKey);
+            c.continue();
+          };
+        };
+        tx.oncomplete = () => resolve(); tx.onerror = () => resolve(); tx.onabort = () => resolve();
+      } catch { resolve(); }
+    });
+  }
+}
+
+/** IndexedDB where there is one (a browser), else memory. */
+export function defaultBlobCache(): BlobCache {
+  return typeof indexedDB !== 'undefined' ? new IndexedDbBlobCache() : new MemoryBlobCache();
+}
+
 // ---------------------------------------------------------------------------
 // The client side: a peer's link to the servers.
 // ---------------------------------------------------------------------------
@@ -430,7 +570,7 @@ export class StorageServerLink {
   }
 
   private failPending(peerId: string): void {
-    for (const [req, p] of this.pending) if (p.from === peerId) { clearTimeout(p.timer); this.pending.delete(req); this.listings.delete(req); p.resolve(null); }
+    for (const [req, p] of this.pending) if (p.from === peerId || p.from === `swarm:${peerId}`) { clearTimeout(p.timer); this.pending.delete(req); this.listings.delete(req); p.resolve(null); }
   }
 
   private onMessage(from: string, data: unknown): void {
@@ -665,18 +805,44 @@ export class StorageServerLink {
     return (await this.knownServers()).length > 0;
   }
 
-  /** Keeps content on the servers closest to it; resolves with how many took it. */
+  /**
+   * Keeps content on the servers closest to it; resolves with how many took it. It resolves once one has
+   * taken it and the others have had a moment more (the servers pass it on among themselves), not after
+   * the slowest: a server whose answer was lost held each piece of a picture up to 20 s.
+   */
   async putBlob(bytes: Uint8Array): Promise<number> {
     if (bytes.length > MAX_BLOB_BYTES) throw new Error(`a blob is at most ${MAX_BLOB_BYTES} bytes`);
     const { address, sealed } = await sealBlob(bytes);
-    let d: string | null = null;
-    const acks = await Promise.all((await this.serversForBlob(address)).map((id) => {
+    // Kept here too: this page has it at once, and gives it to neighbours that ask (see swarm).
+    void this.cache.put(address, sealed).catch(() => {});
+    const servers = await this.serversForBlob(address);
+    if (!servers.length) return 0;
+    return new Promise((resolve) => {
+      let took = 0, open = servers.length, done = false;
+      let grace: ReturnType<typeof setTimeout> | null = null;
+      const finish = () => { if (!done) { done = true; if (grace) clearTimeout(grace); resolve(took); } };
+      for (const id of servers) {
+        void this.putOn(id, address, sealed).then((ok) => {
+          if (ok) { took++; grace ??= setTimeout(finish, PUT_GRACE_MS); }
+          if (--open === 0) finish();
+        });
+      }
+    });
+  }
+
+  /** One server takes a blob: asked again when its answer does not come (a frame lost on the way). */
+  private async putOn(id: string, address: string, sealed: Uint8Array): Promise<boolean> {
+    for (let attempt = 0; attempt < BLOB_TRIES && !this.closed; attempt++) {
+      if (!this.node.getConnectedPeers().includes(id)) return false;
       const req = newReq();
       // A server that has sent us bytes reads them too: the blob as bytes (no base64).
-      if (this.readsBytes.has(id)) return this.ask(id, { pp: PP, t: 'bput', req, addr: address }, BLOB_TIMEOUT_MS, sealed);
-      return this.ask(id, { pp: PP, t: 'bput', req, addr: address, d: (d ??= toB64(sealed)) }, BLOB_TIMEOUT_MS);
-    }));
-    return acks.filter((a) => a?.t === 'back' && a.ok).length;
+      const a = this.readsBytes.has(id)
+        ? await this.ask(id, { pp: PP, t: 'bput', req, addr: address }, BLOB_PUT_MS, sealed)
+        : await this.ask(id, { pp: PP, t: 'bput', req, addr: address, d: toB64(sealed) }, BLOB_PUT_MS);
+      if (a) { this.answered(id); return a.t === 'back' && a.ok; }
+    }
+    this.unanswered(id);
+    return false;
   }
 
   /** Servers that answered this page's recent blob reads, newest first. */
@@ -686,51 +852,134 @@ export class StorageServerLink {
     if (at !== 0) { if (at > 0) this.blobHolders.splice(at, 1); this.blobHolders.unshift(id); this.blobHolders.length = Math.min(this.blobHolders.length, 4); }
   }
 
-  /** Content by its SHA-256 from the servers, checked; null if none has it. */
+  /** Blob asks in a row that a linked server did not answer at all, by server. */
+  private readonly silent = new Map<string, number>();
+  private answered(id: string): void { this.silent.delete(id); }
+  /**
+   * A linked server that answers no blob ask, twice over, has a link that only looks alive (after a
+   * computer slept, say): it is dropped, so the link is made again (refresh) instead of every piece
+   * waiting it out.
+   */
+  private unanswered(id: string): void {
+    const n = (this.silent.get(id) ?? 0) + 1;
+    this.silent.set(id, n);
+    if (n < 2 || !this.node.getConnectedPeers().includes(id)) return;
+    this.silent.delete(id);
+    try { (this.node as unknown as { mesh?: { disconnectFromPeer?: (id: string, reason: string) => void } }).mesh?.disconnectFromPeer?.(id, 'storage_unanswered'); } catch { /* gone already */ }
+  }
+
+  /** A blob from one server (linking to it first, a while at most); the sealed bytes, or null. */
+  private async blobFrom(id: string, address: string, stop: { done: boolean }): Promise<Uint8Array | null> {
+    const linked = () => this.node.getConnectedPeers().includes(id);
+    if (!linked()) {
+      this.node.connectToPeer(id);
+      // A server not linked yet is asked the moment it is, not after the others.
+      for (const until = Date.now() + 6_000; !linked() && Date.now() < until && !stop.done;) await new Promise((r) => setTimeout(r, 100));
+    }
+    for (let attempt = 0; attempt < BLOB_TRIES && !stop.done && linked(); attempt++) {
+      // bin: we read bytes; a server that does answers with them, one that doesn't with base64 ('d').
+      const a = await this.ask(id, { pp: PP, t: 'bget', req: newReq(), addr: address, bin: 1 }, BLOB_GET_MS);
+      if (!a) continue;
+      this.answered(id);
+      return a.t !== 'bgot' ? null : a.bytes instanceof Uint8Array ? a.bytes : typeof a.d === 'string' ? fromB64(a.d) : null;
+    }
+    if (!stop.done && linked()) this.unanswered(id);
+    return null;
+  }
+
+  /**
+   * Content by its SHA-256, checked; null if nobody has it. From this page's own copy first, else asked
+   * of the neighbours (pages that have had it: see swarm) and of the servers at once, the first that has
+   * it wins. Then kept here, for this page and for neighbours that ask.
+   */
   async getBlob(hash: string): Promise<Uint8Array | null> {
     const address = await blobAddress(hash);
-    // A page just opened may not know the servers yet: give it a moment to hear of them.
-    for (const until = Date.now() + 4_000; !(await this.knownServers()).length && Date.now() < until;) {
-      await new Promise((r) => setTimeout(r, 200));
+    const kept = await this.cache.get(address).catch(() => null);
+    if (kept) {
+      const bytes = await openBlob(hash, kept);
+      if (bytes) return bytes;
     }
-    const asked = new Set<string>();
-    const tryOn = async (id: string): Promise<Uint8Array | null> => {
-      asked.add(id);
-      // bin: we read bytes; a server that does answers with them, one that doesn't with base64 ('d').
-      const a = await this.ask(id, { pp: PP, t: 'bget', req: newReq(), addr: address, bin: 1 }, BLOB_TIMEOUT_MS);
-      const sealed = a?.t !== 'bgot' ? null : a.bytes instanceof Uint8Array ? a.bytes : typeof a.d === 'string' ? fromB64(a.d) : null;
-      return sealed ? await openBlob(hash, sealed) : null;
+    const stop = { done: false };
+    const open = (from: string | null) => async (sealed: Uint8Array | null): Promise<Uint8Array | null> => {
+      const bytes = sealed ? await openBlob(hash, sealed) : null;
+      if (bytes) { if (from) this.heldBy(from); void this.cache.put(address, sealed!).catch(() => {}); }
+      return bytes;
     };
-    // Asked all at once, the first that has it wins: the servers that had this page's last blobs (a
-    // file's pieces were kept together) and the closest ones, then, if none of those has it, every other
-    // known server. One at a time, a server that is linked but slow held each piece up to 20 s before
-    // the next was asked, and a picture of several pieces took minutes.
-    const linkedNow = () => new Set(this.node.getConnectedPeers());
-    const race = (ids: string[]): Promise<Uint8Array | null> => new Promise((resolve) => {
-      if (!ids.length) { resolve(null); return; }
-      let open = ids.length, done = false;
-      const finish = (bytes: Uint8Array | null) => { if (!done && (bytes || --open === 0)) { done = true; resolve(bytes); } };
-      for (const id of ids) {
-        if (!linkedNow().has(id)) this.node.connectToPeer(id);
-        void (async () => {
-          // A server not linked yet is asked the moment it is (a while at most), not after the others.
-          for (const until = Date.now() + 6_000; !linkedNow().has(id) && Date.now() < until && !done;) {
-            await new Promise((r) => setTimeout(r, 100));
-          }
-          if (done || !linkedNow().has(id)) return finish(null);
-          const bytes = await tryOn(id).catch(() => null);
-          if (bytes) this.heldBy(id);
-          finish(bytes);
-        })();
+    const fromPeers = this.swarmPeers().map((peer) => () => this.askPeer(peer, address).then(open(null)));
+    const fromServers = async (): Promise<Uint8Array | null> => {
+      // A page just opened may not know the servers yet: give it a moment to hear of them.
+      for (const until = Date.now() + 4_000; !(await this.knownServers()).length && Date.now() < until && !stop.done;) {
+        await new Promise((r) => setTimeout(r, 200));
       }
-    });
-    const known = await this.knownServers();
-    const first = [...new Set([...this.blobHolders.filter((id) => linkedNow().has(id)), ...closestIds(address, known, this.hashed)])];
-    const found = await race(first);
-    if (found) return found;
-    // Not on those (this page may know other servers than the writer did, or they have not been given
-    // it yet): every other known server.
-    return race((await this.knownServers()).filter((id) => !asked.has(id) && !first.includes(id)));
+      const linkedNow = new Set(this.node.getConnectedPeers());
+      const known = await this.knownServers();
+      // The servers that had this page's last blobs (a file's pieces are kept together) and the closest
+      // ones; if none of those has it, every other known server (this page may know other servers than
+      // the writer did, or they have not been given it yet).
+      const first = [...new Set([...this.blobHolders.filter((id) => linkedNow.has(id)), ...closestIds(address, known, this.hashed)])];
+      const found = await race(first.map((id) => () => this.blobFrom(id, address, stop).then(open(id))), stop);
+      if (found || stop.done) return found;
+      const rest = (await this.knownServers()).filter((id) => !first.includes(id));
+      return race(rest.map((id) => () => this.blobFrom(id, address, stop).then(open(id))), stop);
+    };
+    return race([...fromPeers, fromServers], stop);
+  }
+
+  // ---------- the swarm: pages that have had a blob give it to their neighbours
+
+  private swarmHost: SwarmHost | null = null;
+  /** Where this page keeps the blobs it has had (sealed, as the servers keep them). */
+  cache: BlobCache = defaultBlobCache();
+
+  /**
+   * Share blobs with the neighbours on the app's own mesh (`host`: the app's node): this page answers
+   * their asks for blobs it has had, and asks them as it asks the servers. A blob is sealed by its hash
+   * and checked against it on arrival, so a neighbour can neither read one it was not given the hash of
+   * nor pass off anything else.
+   */
+  swarm(host: SwarmHost): void {
+    this.swarmHost = host;
+    host.onMessage((from, data) => void this.onSwarm(from, data));
+    host.onPeerGone((peerId) => this.failPending(peerId));
+  }
+
+  /** The neighbours to ask, a few at most. */
+  private swarmPeers(): string[] {
+    return (this.swarmHost?.getConnectedPeers() ?? []).slice(0, SWARM_PEERS);
+  }
+
+  private askPeer(peer: string, address: string): Promise<Uint8Array | null> {
+    const host = this.swarmHost;
+    if (!host) return Promise.resolve(null);
+    const req = newReq();
+    return new Promise<Msg | null>((resolve) => {
+      const timer = setTimeout(() => { this.pending.delete(req); resolve(null); }, SWARM_ASK_MS);
+      this.pending.set(req, { resolve, timer, from: `swarm:${peer}` });
+      if (!host.sendDirect(peer, { __ppType: BLOB_SWARM_TYPE, t: 'sget', req, addr: address, bin: 1 })) {
+        clearTimeout(timer); this.pending.delete(req); resolve(null);
+      }
+    }).then((a) => (a?.t !== 'bgot' ? null : a.bytes instanceof Uint8Array ? a.bytes : typeof a.d === 'string' ? fromB64(a.d) : null));
+  }
+
+  private async onSwarm(from: string, data: Record<string, unknown>): Promise<void> {
+    const host = this.swarmHost;
+    if (!host || typeof data.req !== 'string' || data.req.length > 64) return;
+    if (data.t === 'sget') {
+      // Only to a neighbour linked now (never routed on through others).
+      if (!validId(data.addr) || !host.getConnectedPeers().includes(from)) return;
+      const sealed = await this.cache.get(data.addr).catch(() => null);
+      const meta = { __ppType: BLOB_SWARM_TYPE, t: 'shave', req: data.req };
+      if (sealed && data.bin && await sendBytesSoon(host as unknown as PeerPigeonNode, from, meta, sealed)) return;
+      try { host.sendDirect(from, { ...meta, d: sealed ? toB64(sealed) : null }); } catch { /* gone */ }
+      return;
+    }
+    if (data.t === 'shave') {
+      const p = this.pending.get(data.req);
+      if (!p || p.from !== `swarm:${from}`) return;
+      clearTimeout(p.timer);
+      this.pending.delete(data.req);
+      p.resolve({ pp: PP, t: 'bgot', req: data.req, ...(data.bytes instanceof Uint8Array ? { bytes: data.bytes } : { d: typeof data.d === 'string' ? data.d : null }) });
+    }
   }
 
   /** Every record the room's servers hold (of one space, with `tag`), the newest copy of each. */

@@ -26,8 +26,8 @@ import type {
 } from './gossip.js';
 import { PeerPigeonStorage } from './storage.js';
 import { subtle } from './subtle.js';
-import { StorageServerLink, StorageServer, STORAGE_SERVER_NETWORK, STORAGE_SERVER_ROOM, STORAGE_SERVER_ROLE } from './storage-servers.js';
-export { StorageServerLink, StorageServer, MemoryServerRecordStore, STORAGE_SERVER_NETWORK, STORAGE_SERVER_ROOM, STORAGE_SERVER_ROLE, STORAGE_REPLICAS, MAX_BLOB_BYTES, sealBlob, openBlob, blobAddress, ownedRoomOf, validRoom, statsText, grantText, revokeText, visitorOf } from './storage-servers.js';
+import { StorageServerLink, StorageServer, STORAGE_SERVER_NETWORK, STORAGE_SERVER_ROOM, STORAGE_SERVER_ROLE, BLOB_SWARM_TYPE, type SwarmHost } from './storage-servers.js';
+export { StorageServerLink, StorageServer, MemoryServerRecordStore, MemoryBlobCache, IndexedDbBlobCache, BLOB_SWARM_TYPE, STORAGE_SERVER_NETWORK, STORAGE_SERVER_ROOM, STORAGE_SERVER_ROLE, STORAGE_REPLICAS, MAX_BLOB_BYTES, sealBlob, openBlob, blobAddress, ownedRoomOf, validRoom, statsText, grantText, revokeText, visitorOf } from './storage-servers.js';
 export type { ServerRecord, ServerRecordStore, StorageServerStats, StorageServerOptions, StatsPass, RoomNow } from './storage-servers.js';
 export { RoomStats, MemoryRoomStatsStore, packPoints, unpackPoints } from './room-stats.js';
 export type { RoomStatsStore, RoomHistory, RoomStatsPoint, MinuteSample, HourSummary, DaySummary } from './room-stats.js';
@@ -4269,6 +4269,20 @@ export class PeerPigeonNode {
     }
   }
 
+  /** Swarm messages (BLOB_SWARM_TYPE) go here, not to the app's 'message' listeners. */
+  private swarmHandler: ((from: string, data: Record<string, unknown>) => void) | null = null;
+
+  /** This node as the storage link's swarm uses it: reserved direct messages to linked neighbours only. */
+  private swarmHost(): SwarmHost {
+    return {
+      getConnectedPeers: () => this.mesh.getConnectedPeers(),
+      sendDirect: (peerId, data) => { try { return this.gossip.sendDirect(peerId, data, { connectedOnly: true }) !== null; } catch { return false; } },
+      sendBytes: (peerId, meta, bytes) => this.mesh.sendBytes(peerId, meta, bytes),
+      onMessage: (handler) => { this.swarmHandler = handler; },
+      onPeerGone: (handler) => { this.mesh.on('peer:disconnected', handler); },
+    };
+  }
+
   private async linkServers(): Promise<void> {
     const until = Date.now() + 20_000;
     while (!this.currentRelay() && Date.now() < until && this.storage) await new Promise((r) => setTimeout(r, 200));
@@ -4280,6 +4294,8 @@ export class PeerPigeonNode {
     this.serverLink = new StorageServerLink(PeerPigeonNode.serverScopeNode(signaling, { dialRoles: [] }));
     const role = this.getConfig().role;
     this.serverLink.role = typeof role === 'string' && role ? role : null;
+    // Blobs this page has had go to its neighbours on the app's own mesh too, not only to the servers.
+    this.serverLink.swarm(this.swarmHost());
     await this.storage.attachServers(this.serverLink);
     await this.serverLink.start();
   }
@@ -4562,6 +4578,10 @@ export class PeerPigeonNode {
         if (Array.isArray(relayScores.scores)) this.mesh.getRelayScores().mergeShared(message.from, relayScores.scores);
         return;
       }
+      if ((message.data as { __ppType?: unknown } | null)?.__ppType === BLOB_SWARM_TYPE) {
+        this.swarmHandler?.(message.from, message.data as Record<string, unknown>);
+        return;
+      }
       if (this.isReservedPayload(message.data)) return;
       this.emit('message', {
         kind: 'direct',
@@ -4576,6 +4596,7 @@ export class PeerPigeonNode {
     });
     // Bytes from a neighbour (sendBytes): a direct message whose data carries them.
     this.mesh.on('peer:bytes', ({ peerId, meta, bytes }) => {
+      if (meta?.__ppType === BLOB_SWARM_TYPE) { this.swarmHandler?.(peerId, { ...meta, bytes }); return; }
       this.emit('message', { kind: 'direct', data: { ...meta, bytes }, encrypted: false, local: false, fromPeerId: peerId, messageId: '', hops: 0, message: null as never });
     });
     this.gossip.on('deliveryProgress', (status) => this.emit('deliveryProgress', status));
@@ -4617,7 +4638,7 @@ export class PeerPigeonNode {
     if (PeerPigeonCryptoProtocol.isProtocolPayload(data)) return true;
     if (!data || typeof data !== 'object') return false;
     const type = (data as { __ppType?: unknown }).__ppType;
-    return typeof type === 'string' && (type.startsWith('pp-storage-') || type.startsWith('pp-signal-') || type.startsWith('pp-relay-') || type.startsWith('pp-media-') || type.startsWith('pp-files-'));
+    return typeof type === 'string' && (type.startsWith('pp-storage-') || type.startsWith('pp-signal-') || type.startsWith('pp-relay-') || type.startsWith('pp-media-') || type.startsWith('pp-files-') || type.startsWith('pp-blob-'));
   }
 
   private emitError(error: unknown): void {

@@ -188,6 +188,8 @@ test('blobs go as bytes between nodes that read them (no base64), and as base64 
   await settle();
   const srvNode = srv.node, aNode = a.link.node;
   srvNode.bytesOk = true; aNode.bytesOk = true;
+  // The transport itself: nothing kept on the page, so every read goes to the server.
+  a.link.cache = { get: async () => null, put: async () => {} };
   const bytes = new Uint8Array(131072).map((_, i) => (i * 13) & 255);
   const { createHash } = await import('node:crypto');
   const hash = createHash('sha256').update(bytes).digest('hex');
@@ -289,6 +291,65 @@ test('a blob on a server the reader is slow to reach is found in about one link\
   assert.ok(firstMs < 3_000, `first piece in ${firstMs} ms`);
   assert.ok(secondMs < 300, `second piece in ${secondMs} ms (straight to the server that had the first)`);
   await link.close();
+});
+
+/** Two apps' nodes linked as neighbours, as PeerPigeonNode's swarmHost gives them to a link. */
+function swarmPair() {
+  const side = (id) => ({ id, handler: null, gone: null, other: null, asked: 0, host: null });
+  const a = side('pa'), b = side('pb');
+  a.other = b; b.other = a;
+  for (const s of [a, b]) {
+    s.host = {
+      getConnectedPeers: () => [s.other.id],
+      sendDirect: (to, data) => { if (data.t === 'sget') s.other.asked++; const copy = JSON.parse(JSON.stringify(data)); queueMicrotask(() => s.other.handler?.(s.id, copy)); return true; },
+      sendBytes: (to, meta, bytes) => { const copy = { ...meta, bytes: bytes.slice() }; queueMicrotask(() => s.other.handler?.(s.id, copy)); return true; },
+      onMessage: (h) => { s.handler = h; },
+      onPeerGone: (h) => { s.gone = h; },
+    };
+  }
+  return [a, b];
+}
+
+test('a page that has had a blob gives it to a neighbour that asks, with no server holding it', async () => {
+  const scope = makeScope();
+  const a = await peer(scope, 'a');
+  const b = await peer(scope, 'b');
+  const [pa, pb] = swarmPair();
+  a.link.swarm(pa.host); b.link.swarm(pb.host);
+  await settle();
+  const { sealBlob } = await import('../dist/index.js');
+  const bytes = new TextEncoder().encode('a picture a neighbour already has');
+  const { hash, address, sealed } = await sealBlob(bytes);
+  await a.link.cache.put(address, sealed); // a had it (no server is up at all)
+  const t = Date.now();
+  assert.equal(new TextDecoder().decode(await b.link.getBlob(hash)), 'a picture a neighbour already has');
+  assert.ok(Date.now() - t < 1_000, `from the neighbour in ${Date.now() - t} ms`);
+  // Now b has it too: read again from its own copy, nobody asked.
+  const before = pa.asked;
+  assert.equal(new TextDecoder().decode(await b.link.getBlob(hash)), 'a picture a neighbour already has');
+  assert.equal(pa.asked, before);
+  // Something else under that address is not taken from a neighbour.
+  const other = await sealBlob(new TextEncoder().encode('not it'));
+  await a.link.cache.put(other.address, sealed);
+  assert.equal(await b.link.getBlob(other.hash), null);
+  await a.link.close(); await b.link.close();
+});
+
+test('a put resolves soon after one server took it, not after one that never answers', async () => {
+  const scope = makeScope();
+  const s1 = await server(scope, '1');
+  const s2 = await server(scope, '2');
+  const a = await peer(scope, 'a');
+  await settle();
+  // Server 2's link stays up but nothing it is sent arrives (a frame lost, a link that only looks alive).
+  const n2 = s2.node;
+  n2.emit = ((emit) => (event, data) => { if (event === 'message') return; emit(event, data); })(n2.emit.bind(n2));
+  void s1;
+  const t = Date.now();
+  assert.equal(await a.link.putBlob(new TextEncoder().encode('a piece of a picture')), 1);
+  const ms = Date.now() - t;
+  assert.ok(ms < 3_000, `resolved in ${ms} ms`);
+  await a.link.close();
 });
 
 test('a list that waits for the servers includes a record that arrived while it waited', async () => {
