@@ -3989,33 +3989,20 @@ var StorageServerLink = class {
       return sealed ? await openBlob(hash, sealed) : null;
     };
     const linkedNow = () => new Set(this.node.getConnectedPeers());
-    for (const id of [...this.blobHolders].filter((id2) => linkedNow().has(id2))) {
-      const bytes = await tryOn(id);
-      if (bytes) {
-        this.heldBy(id);
-        return bytes;
+    const race = (ids) => new Promise((resolve) => {
+      if (!ids.length) {
+        resolve(null);
+        return;
       }
-    }
-    for (const id of await this.serversForBlob(address)) {
-      if (asked.has(id)) continue;
-      const bytes = await tryOn(id);
-      if (bytes) {
-        this.heldBy(id);
-        return bytes;
-      }
-    }
-    const rest = (await this.knownServers()).filter((id) => !asked.has(id));
-    if (!rest.length) return null;
-    for (const id of rest) if (!linkedNow().has(id)) this.node.connectToPeer(id);
-    return await new Promise((resolve) => {
-      let open = rest.length, done = false;
+      let open = ids.length, done = false;
       const finish = (bytes) => {
         if (!done && (bytes || --open === 0)) {
           done = true;
           resolve(bytes);
         }
       };
-      for (const id of rest) {
+      for (const id of ids) {
+        if (!linkedNow().has(id)) this.node.connectToPeer(id);
         void (async () => {
           for (const until = Date.now() + 6e3; !linkedNow().has(id) && Date.now() < until && !done; ) {
             await new Promise((r) => setTimeout(r, 100));
@@ -4027,6 +4014,11 @@ var StorageServerLink = class {
         })();
       }
     });
+    const known = await this.knownServers();
+    const first = [.../* @__PURE__ */ new Set([...this.blobHolders.filter((id) => linkedNow().has(id)), ...closestIds(address, known, this.hashed)])];
+    const found = await race(first);
+    if (found) return found;
+    return race((await this.knownServers()).filter((id) => !asked.has(id) && !first.includes(id)));
   }
   /** Every record the room's servers hold (of one space, with `tag`), the newest copy of each. */
   async list(room, tag) {
