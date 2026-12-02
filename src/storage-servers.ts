@@ -701,29 +701,19 @@ export class StorageServerLink {
       const sealed = a?.t !== 'bgot' ? null : a.bytes instanceof Uint8Array ? a.bytes : typeof a.d === 'string' ? fromB64(a.d) : null;
       return sealed ? await openBlob(hash, sealed) : null;
     };
-    // The servers that had this page's last blobs first (a file's pieces were kept together), then
-    // the closest ones linked.
+    // Asked all at once, the first that has it wins: the servers that had this page's last blobs (a
+    // file's pieces were kept together) and the closest ones, then, if none of those has it, every other
+    // known server. One at a time, a server that is linked but slow held each piece up to 20 s before
+    // the next was asked, and a picture of several pieces took minutes.
     const linkedNow = () => new Set(this.node.getConnectedPeers());
-    for (const id of [...this.blobHolders].filter((id) => linkedNow().has(id))) {
-      const bytes = await tryOn(id);
-      if (bytes) { this.heldBy(id); return bytes; }
-    }
-    for (const id of await this.serversForBlob(address)) {
-      if (asked.has(id)) continue;
-      const bytes = await tryOn(id);
-      if (bytes) { this.heldBy(id); return bytes; }
-    }
-    // Not on those (this page may know other servers than the writer did, or they have not been
-    // given it yet): every other known server at once, each asked as soon as it is linked; the
-    // first that has it answers.
-    const rest = (await this.knownServers()).filter((id) => !asked.has(id));
-    if (!rest.length) return null;
-    for (const id of rest) if (!linkedNow().has(id)) this.node.connectToPeer(id);
-    return await new Promise<Uint8Array | null>((resolve) => {
-      let open = rest.length, done = false;
+    const race = (ids: string[]): Promise<Uint8Array | null> => new Promise((resolve) => {
+      if (!ids.length) { resolve(null); return; }
+      let open = ids.length, done = false;
       const finish = (bytes: Uint8Array | null) => { if (!done && (bytes || --open === 0)) { done = true; resolve(bytes); } };
-      for (const id of rest) {
+      for (const id of ids) {
+        if (!linkedNow().has(id)) this.node.connectToPeer(id);
         void (async () => {
+          // A server not linked yet is asked the moment it is (a while at most), not after the others.
           for (const until = Date.now() + 6_000; !linkedNow().has(id) && Date.now() < until && !done;) {
             await new Promise((r) => setTimeout(r, 100));
           }
@@ -734,6 +724,13 @@ export class StorageServerLink {
         })();
       }
     });
+    const known = await this.knownServers();
+    const first = [...new Set([...this.blobHolders.filter((id) => linkedNow().has(id)), ...closestIds(address, known, this.hashed)])];
+    const found = await race(first);
+    if (found) return found;
+    // Not on those (this page may know other servers than the writer did, or they have not been given
+    // it yet): every other known server.
+    return race((await this.knownServers()).filter((id) => !asked.has(id) && !first.includes(id)));
   }
 
   /** Every record the room's servers hold (of one space, with `tag`), the newest copy of each. */
