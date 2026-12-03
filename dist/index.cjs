@@ -6985,6 +6985,76 @@ function loadWorklets(context) {
   }
   return ready;
 }
+var SP_SIZE = 1024;
+async function captureNode(context, channels, take) {
+  try {
+    await loadWorklets(context);
+    const node = new AudioWorkletNode(context, "pp-capture", { numberOfInputs: 1, numberOfOutputs: 1, channelCount: channels, channelCountMode: "explicit" });
+    node.port.onmessage = (event) => take(event.data);
+    return node;
+  } catch {
+    const node = context.createScriptProcessor(SP_SIZE, channels, channels);
+    node.onaudioprocess = (e) => {
+      const planes = [];
+      for (let c = 0; c < e.inputBuffer.numberOfChannels; c++) planes.push(e.inputBuffer.getChannelData(c).slice());
+      for (let c = 0; c < e.outputBuffer.numberOfChannels; c++) e.outputBuffer.getChannelData(c).fill(0);
+      take(planes);
+    };
+    return node;
+  }
+}
+async function playNode(context) {
+  try {
+    await loadWorklets(context);
+    const node = new AudioWorkletNode(context, "pp-play", { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
+    return { node, play: (planes) => node.port.postMessage(planes, planes.map((pl) => pl.buffer)) };
+  } catch {
+    const rate = context.sampleRate;
+    const q = [];
+    let off = 0;
+    let started = false;
+    const queued = () => {
+      let t = -off;
+      for (const b of q) t += b[0].length;
+      return t;
+    };
+    const node = context.createScriptProcessor(SP_SIZE, 1, 2);
+    node.onaudioprocess = (e) => {
+      const out = [];
+      for (let c = 0; c < e.outputBuffer.numberOfChannels; c++) out.push(e.outputBuffer.getChannelData(c));
+      const n = out[0].length;
+      if (!started && queued() < rate * 0.06) {
+        for (const c of out) c.fill(0);
+        return;
+      }
+      started = queued() > 0;
+      let w = 0;
+      while (w < n && q.length) {
+        const b = q[0];
+        const take = Math.min(n - w, b[0].length - off);
+        for (let c = 0; c < out.length; c++) out[c].set(b[Math.min(c, b.length - 1)].subarray(off, off + take), w);
+        w += take;
+        off += take;
+        if (off >= b[0].length) {
+          q.shift();
+          off = 0;
+        }
+      }
+      for (const c of out) c.fill(0, w);
+      if (w < n) started = false;
+    };
+    const play = (planes) => {
+      q.push(planes);
+      let total = queued();
+      while (total > rate * 0.25 && q.length > 1) {
+        total -= q[0][0].length - off;
+        q.shift();
+        off = 0;
+      }
+    };
+    return { node, play };
+  }
+}
 var MediaStreams = class _MediaStreams {
   constructor(host) {
     this.host = host;
@@ -7305,7 +7375,6 @@ var MediaStreams = class _MediaStreams {
   }
   async startAudioSend(p, source) {
     const context = new AudioContext({ sampleRate: AUDIO_RATE, latencyHint: "interactive" });
-    await loadWorklets(context);
     if (context.state === "suspended") await context.resume().catch(() => {
     });
     let sourceNode;
@@ -7319,7 +7388,9 @@ var MediaStreams = class _MediaStreams {
       sourceNode.connect(context.destination);
       channels = 2;
     }
-    const node = new AudioWorkletNode(context, "pp-capture", { numberOfInputs: 1, numberOfOutputs: 1, channelCount: channels, channelCountMode: "explicit" });
+    let onPlanes = () => {
+    };
+    const node = await captureNode(context, channels, (planes) => onPlanes(planes));
     sourceNode.connect(node);
     const sink = context.createGain();
     sink.gain.value = 0;
@@ -7342,12 +7413,11 @@ var MediaStreams = class _MediaStreams {
     const AD = globalThis.AudioData;
     const frame = new Float32Array(AUDIO_FRAME * channels);
     let fill = 0;
-    node.port.onmessage = (event) => {
+    onPlanes = (planes) => {
       if (!p.children.size) {
         fill = 0;
         return;
       }
-      const planes = event.data;
       const n = planes[0]?.length ?? 0;
       let read = 0;
       while (read < n) {
@@ -7597,10 +7667,11 @@ var MediaStreams = class _MediaStreams {
     const gain = context.createGain();
     gain.gain.value = w.muted ? 0 : 1;
     gain.connect(context.destination);
-    const audio = { context, node: null, gain, decoder: null, lastFrame: -1, ready: Promise.resolve() };
-    audio.ready = loadWorklets(context).then(() => {
-      audio.node = new AudioWorkletNode(context, "pp-play", { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
-      audio.node.connect(gain);
+    const audio = { context, node: null, play: null, gain, decoder: null, lastFrame: -1, ready: Promise.resolve() };
+    audio.ready = playNode(context).then(({ node, play }) => {
+      audio.node = node;
+      audio.play = play;
+      node.connect(gain);
     }).catch(() => {
     });
     void context.resume().catch(() => {
@@ -7614,14 +7685,14 @@ var MediaStreams = class _MediaStreams {
           w.lostAt = null;
         }
         try {
-          if (!audio.node) return;
+          if (!audio.play) return;
           const planes = [];
           for (let c = 0; c < data.numberOfChannels; c++) {
             const plane = new Float32Array(data.numberOfFrames);
             data.copyTo(plane, { planeIndex: c, format: "f32-planar" });
             planes.push(plane);
           }
-          audio.node.port.postMessage(planes, planes.map((pl) => pl.buffer));
+          audio.play(planes);
         } finally {
           data.close();
         }
@@ -7818,7 +7889,7 @@ var MediaStreams = class _MediaStreams {
   onAudioFragment(w, count, ts, capturedAt, part, size, frameNo) {
     w.audioStats.bytes += size;
     const audio = w.audio;
-    if (!audio || count !== 1 || !audio.node) return;
+    if (!audio || count !== 1 || !audio.play) return;
     if (frameNo <= audio.lastFrame && audio.lastFrame - frameNo < 1e3) return;
     audio.lastFrame = frameNo;
     w.audioStats.frames++;

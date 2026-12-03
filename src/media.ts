@@ -165,7 +165,7 @@ interface Published {
   info: MediaStreamInfo;
 }
 
-interface AudioSend { context: AudioContext; node: AudioWorkletNode; sourceNode: AudioNode; channels: number; encoder: any; samples: number; frame: number; ownElement: boolean }
+interface AudioSend { context: AudioContext; node: AudioNode; sourceNode: AudioNode; channels: number; encoder: any; samples: number; frame: number; ownElement: boolean }
 
 interface LevelRx { frames: Map<number, { got: number; count: number; parts: Uint8Array[]; key: boolean; capturedAt: number; ts: number }>; lastFrame: number; needKey: boolean }
 
@@ -204,7 +204,7 @@ interface Watching {
   stopped: boolean;
 }
 
-interface AudioReceive { context: AudioContext; node: AudioWorkletNode | null; gain: GainNode; decoder: any; lastFrame: number; ready: Promise<void> }
+interface AudioReceive { context: AudioContext; node: AudioNode | null; play: ((planes: Float32Array[]) => void) | null; gain: GainNode; decoder: any; lastFrame: number; ready: Promise<void> }
 
 class Counter {
   frames = 0;
@@ -293,6 +293,72 @@ function loadWorklets(context: AudioContext): Promise<void> {
     workletsLoaded.set(context, ready);
   }
   return ready;
+}
+
+/*
+ * Where the page may not load the worklets (a sandboxed frame with no origin of its own, as an app in Loft
+ * runs: Safari refuses the blob: module as cross-origin), the same capture and playback on the main thread
+ * with ScriptProcessorNode. Older and less smooth under load, but it plays and sends.
+ */
+const SP_SIZE = 1024;
+
+/** The capture of what is connected to it, handed to `take` as planes (one Float32Array a channel). */
+async function captureNode(context: AudioContext, channels: number, take: (planes: Float32Array[]) => void): Promise<AudioNode> {
+  try {
+    await loadWorklets(context);
+    const node = new AudioWorkletNode(context, 'pp-capture', { numberOfInputs: 1, numberOfOutputs: 1, channelCount: channels, channelCountMode: 'explicit' });
+    node.port.onmessage = (event) => take(event.data);
+    return node;
+  } catch {
+    const node = context.createScriptProcessor(SP_SIZE, channels, channels);
+    node.onaudioprocess = (e) => {
+      const planes: Float32Array[] = [];
+      for (let c = 0; c < e.inputBuffer.numberOfChannels; c++) planes.push(e.inputBuffer.getChannelData(c).slice());
+      for (let c = 0; c < e.outputBuffer.numberOfChannels; c++) e.outputBuffer.getChannelData(c).fill(0);
+      take(planes);
+    };
+    return node;
+  }
+}
+
+/** A player of decoded planes (as pp-play): a short queue, played as it comes, with a little held first. */
+async function playNode(context: AudioContext): Promise<{ node: AudioNode; play: (planes: Float32Array[]) => void }> {
+  try {
+    await loadWorklets(context);
+    const node = new AudioWorkletNode(context, 'pp-play', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
+    return { node, play: (planes) => node.port.postMessage(planes, planes.map((pl) => pl.buffer)) };
+  } catch {
+    const rate = context.sampleRate;
+    const q: Float32Array[][] = [];
+    let off = 0;
+    let started = false;
+    const queued = () => { let t = -off; for (const b of q) t += b[0].length; return t; };
+    const node = context.createScriptProcessor(SP_SIZE, 1, 2);
+    node.onaudioprocess = (e) => {
+      const out: Float32Array[] = [];
+      for (let c = 0; c < e.outputBuffer.numberOfChannels; c++) out.push(e.outputBuffer.getChannelData(c));
+      const n = out[0].length;
+      if (!started && queued() < rate * 0.06) { for (const c of out) c.fill(0); return; }
+      started = queued() > 0;
+      let w = 0;
+      while (w < n && q.length) {
+        const b = q[0];
+        const take = Math.min(n - w, b[0].length - off);
+        for (let c = 0; c < out.length; c++) out[c].set(b[Math.min(c, b.length - 1)].subarray(off, off + take), w);
+        w += take; off += take;
+        if (off >= b[0].length) { q.shift(); off = 0; }
+      }
+      for (const c of out) c.fill(0, w);
+      if (w < n) started = false;
+    };
+    const play = (planes: Float32Array[]) => {
+      q.push(planes);
+      let total = queued();
+      // Kept short (a quarter of a second at most): late sound is dropped rather than heard later.
+      while (total > rate * 0.25 && q.length > 1) { total -= q[0][0].length - off; q.shift(); off = 0; }
+    };
+    return { node, play };
+  }
 }
 
 export class MediaStreams {
@@ -527,7 +593,6 @@ export class MediaStreams {
 
   private async startAudioSend(p: Published, source: MediaStreamTrack | HTMLMediaElement): Promise<AudioSend> {
     const context = new AudioContext({ sampleRate: AUDIO_RATE, latencyHint: 'interactive' });
-    await loadWorklets(context);
     if (context.state === 'suspended') await context.resume().catch(() => {});
     let sourceNode: AudioNode;
     let ownElement = true;
@@ -541,7 +606,9 @@ export class MediaStreams {
       sourceNode.connect(context.destination);
       channels = 2;
     }
-    const node = new AudioWorkletNode(context, 'pp-capture', { numberOfInputs: 1, numberOfOutputs: 1, channelCount: channels, channelCountMode: 'explicit' });
+    // What the capture hands over goes to the encoder (made below).
+    let onPlanes: (planes: Float32Array[]) => void = () => {};
+    const node = await captureNode(context, channels, (planes) => onPlanes(planes));
     sourceNode.connect(node);
     // Pulled through a silent gain, so the capture runs without playing the microphone back.
     const sink = context.createGain();
@@ -565,9 +632,8 @@ export class MediaStreams {
     // 20 ms frames, from the graph's 128-sample blocks.
     const frame = new Float32Array(AUDIO_FRAME * channels);
     let fill = 0;
-    node.port.onmessage = (event) => {
+    onPlanes = (planes) => {
       if (!p.children.size) { fill = 0; return; }
-      const planes: Float32Array[] = event.data;
       const n = planes[0]?.length ?? 0;
       let read = 0;
       while (read < n) {
@@ -743,10 +809,11 @@ export class MediaStreams {
     const gain = context.createGain();
     gain.gain.value = w.muted ? 0 : 1;
     gain.connect(context.destination);
-    const audio: AudioReceive = { context, node: null, gain, decoder: null, lastFrame: -1, ready: Promise.resolve() };
-    audio.ready = loadWorklets(context).then(() => {
-      audio.node = new AudioWorkletNode(context, 'pp-play', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
-      audio.node.connect(gain);
+    const audio: AudioReceive = { context, node: null, play: null, gain, decoder: null, lastFrame: -1, ready: Promise.resolve() };
+    audio.ready = playNode(context).then(({ node, play }) => {
+      audio.node = node;
+      audio.play = play;
+      node.connect(gain);
     }).catch(() => {});
     void context.resume().catch(() => {});
     const Decoder = (globalThis as any).AudioDecoder;
@@ -754,14 +821,14 @@ export class MediaStreams {
       output: (data: any) => {
         if (w.lostAt != null && !w.info.video) { w.stats.lastRecoveryMs = now() - w.lostAt; w.stats.recoveries++; w.lostAt = null; }
         try {
-          if (!audio.node) return;
+          if (!audio.play) return;
           const planes: Float32Array[] = [];
           for (let c = 0; c < data.numberOfChannels; c++) {
             const plane = new Float32Array(data.numberOfFrames);
             data.copyTo(plane, { planeIndex: c, format: 'f32-planar' });
             planes.push(plane);
           }
-          audio.node.port.postMessage(planes, planes.map((pl) => pl.buffer));
+          audio.play(planes);
         } finally { data.close(); }
       },
       error: () => { /* the next frames try again */ },
@@ -899,7 +966,7 @@ export class MediaStreams {
   private onAudioFragment(w: Watching, count: number, ts: number, capturedAt: number, part: Uint8Array, size: number, frameNo: number): void {
     w.audioStats.bytes += size;
     const audio = w.audio;
-    if (!audio || count !== 1 || !audio.node) return;
+    if (!audio || count !== 1 || !audio.play) return;
     if (frameNo <= audio.lastFrame && audio.lastFrame - frameNo < 1000) return;
     audio.lastFrame = frameNo;
     w.audioStats.frames++;
