@@ -2953,6 +2953,8 @@ declare class PeerPigeonNode {
     private swarmHandler;
     /** This node as the storage link's swarm uses it: reserved direct messages to linked neighbours only. */
     private swarmHost;
+    /** Whether this node's relay answers now (not only being tried). */
+    private relayAnswers;
     private linkServers;
     getConfig(): Readonly<Required<PartialMeshConfig>>;
     updateConfig(patch: Partial<PartialMeshRuntimeConfig>): Readonly<Required<PartialMeshConfig>>;

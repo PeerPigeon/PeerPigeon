@@ -4286,9 +4286,17 @@ export class PeerPigeonNode {
     };
   }
 
+  /** Whether this node's relay answers now (not only being tried). */
+  private relayAnswers(): boolean {
+    const client = (this.mesh as unknown as { signalingClient?: { isConnected?: () => boolean } }).signalingClient;
+    return !!this.currentRelay() && (client?.isConnected?.() ?? true);
+  }
+
   private async linkServers(): Promise<void> {
-    const until = Date.now() + 20_000;
-    while (!this.currentRelay() && Date.now() < until && this.storage) await new Promise((r) => setTimeout(r, 200));
+    // The relay this page actually reached: the first one tried may not answer, and the storage link
+    // stays on the relay it starts with.
+    const until = Date.now() + 30_000;
+    while (!this.relayAnswers() && Date.now() < until && this.storage) await new Promise((r) => setTimeout(r, 200));
     if (!this.storage || this.serverLink) return;
     const relay = this.currentRelay();
     const signaling = relay

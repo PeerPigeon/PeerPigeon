@@ -12900,9 +12900,14 @@ var PeerPigeonNode = class _PeerPigeonNode {
       }
     };
   }
+  /** Whether this node's relay answers now (not only being tried). */
+  relayAnswers() {
+    const client = this.mesh.signalingClient;
+    return !!this.currentRelay() && (client?.isConnected?.() ?? true);
+  }
   async linkServers() {
-    const until = Date.now() + 2e4;
-    while (!this.currentRelay() && Date.now() < until && this.storage) await new Promise((r) => setTimeout(r, 200));
+    const until = Date.now() + 3e4;
+    while (!this.relayAnswers() && Date.now() < until && this.storage) await new Promise((r) => setTimeout(r, 200));
     if (!this.storage || this.serverLink) return;
     const relay = this.currentRelay();
     const signaling = relay ? { ...this.signalingOptions, signalingServer: relay, signalingServers: [relay], automaticSignalingServer: false } : this.signalingOptions;
