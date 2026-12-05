@@ -65,6 +65,11 @@ export interface ServerRecord {
   wh: string;
   /** Write-once (frozen). */
   once?: boolean;
+  /**
+   * When this server took it (its own clock, ms): a reader that has a room's book asks only for what came
+   * after the book was folded (list `since`), whatever clocks the writers keep.
+   */
+  seen?: number;
   /** A user record's owner (its signing key): only writes it signs replace it. */
   owner?: string;
   /** The owner's signature of ownerText(this record). */
@@ -147,8 +152,8 @@ type Msg =
   | { pp: typeof PP; t: 'ack'; req: string; ok: boolean; at?: number; why?: string }
   | { pp: typeof PP; t: 'get'; req: string; room: string; slot: string }
   | { pp: typeof PP; t: 'got'; req: string; rec: Omit<ServerRecord, 'wh'> | null }
-  | { pp: typeof PP; t: 'list'; req: string; room: string; tag?: string }
-  | { pp: typeof PP; t: 'listed'; req: string; recs: Omit<ServerRecord, 'wh'>[]; more: boolean }
+  | { pp: typeof PP; t: 'list'; req: string; room: string; tag?: string; since?: number }
+  | { pp: typeof PP; t: 'listed'; req: string; recs: Omit<ServerRecord, 'wh'>[]; more: boolean; now?: number }
   // v: who is watching, the same from visit to visit (a hash of their key and the room; see visitorOf).
   // r: its role in its own network (a bot's 'bot'), which the server cannot see from its own scope.
   | { pp: typeof PP; t: 'watch'; room: string; v?: string; r?: string }
@@ -982,6 +987,28 @@ export class StorageServerLink {
     }
   }
 
+  /**
+   * What the room's servers took after the times given (by server: their own clocks, as an earlier answer
+   * gave them), of one space (`tag`), the newest copy of each; and each server's time now. A server not in
+   * `since`, or one from before `since` existed, answers with everything it holds.
+   */
+  async listSince(room: string, tag: string | undefined, since: Record<string, number>): Promise<{ recs: Omit<ServerRecord, 'wh'>[]; now: Record<string, number> }> {
+    const ids = this.serversFor(room);
+    const answers = await Promise.all(ids.map((id) => {
+      const req = newReq();
+      this.listings.set(req, []);
+      return this.ask(id, { pp: PP, t: 'list', req, room, ...(tag ? { tag } : {}), ...(typeof since[id] === 'number' ? { since: since[id] } : {}) });
+    }));
+    const best = new Map<string, Omit<ServerRecord, 'wh'>>();
+    const now: Record<string, number> = {};
+    answers.forEach((a, i) => {
+      if (a?.t !== 'listed') return;
+      if (typeof a.now === 'number') now[ids[i]] = a.now;
+      for (const r of a.recs) if (r.room === room && (!tag || r.tag === tag) && (best.get(r.slot)?.at ?? -1) < r.at) best.set(r.slot, r);
+    });
+    return { recs: [...best.values()], now };
+  }
+
   /** Every record the room's servers hold (of one space, with `tag`), the newest copy of each. */
   async list(room: string, tag?: string): Promise<Omit<ServerRecord, 'wh'>[]> {
     const answers = await Promise.all(this.serversFor(room).map((id) => {
@@ -1291,6 +1318,7 @@ export class StorageServer {
     // Cleared by the owner: a copy as old or older (a peer, or a server, that still had it) is not taken
     // again. Answered ok, so the one sending it does not keep trying.
     if (this.store.clearedAt && rec.at <= await this.store.clearedAt(rec.room, rec.slot)) return { ok: true, why: 'cleared' };
+    rec.seen = Date.now();
     await this.store.put(rec);
     this.onChange?.(rec);
     return { ok: true };
@@ -1339,10 +1367,13 @@ export class StorageServer {
         return;
       }
       case 'list': {
-        const recs = validRoom(data.room) ? (await this.store.list(data.room, typeof data.tag === 'string' ? data.tag : undefined)).map(strip) : [];
+        // since: only what this server took after then (its clock; `now` says what it is at the answer).
+        const now = Date.now();
+        const since = typeof data.since === 'number' && Number.isFinite(data.since) ? data.since : null;
+        const recs = validRoom(data.room) ? (await this.store.list(data.room, typeof data.tag === 'string' ? data.tag : undefined)).filter((r) => since === null || (r.seen ?? 0) > since).map(strip) : [];
         const parts = batches(recs);
         if (!parts.length) parts.push([]);
-        parts.forEach((part, i) => this.send(from, { pp: PP, t: 'listed', req: data.req, recs: part, more: i < parts.length - 1 }));
+        parts.forEach((part, i) => this.send(from, { pp: PP, t: 'listed', req: data.req, recs: part, more: i < parts.length - 1, now }));
         return;
       }
       case 'watch': {

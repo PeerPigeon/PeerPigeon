@@ -107,6 +107,11 @@ interface ServerRecord {
     wh: string;
     /** Write-once (frozen). */
     once?: boolean;
+    /**
+     * When this server took it (its own clock, ms): a reader that has a room's book asks only for what came
+     * after the book was folded (list `since`), whatever clocks the writers keep.
+     */
+    seen?: number;
     /** A user record's owner (its signing key): only writes it signs replace it. */
     owner?: string;
     /** The owner's signature of ownerText(this record). */
@@ -346,6 +351,15 @@ declare class StorageServerLink {
     private swarmPeers;
     private askPeer;
     private onSwarm;
+    /**
+     * What the room's servers took after the times given (by server: their own clocks, as an earlier answer
+     * gave them), of one space (`tag`), the newest copy of each; and each server's time now. A server not in
+     * `since`, or one from before `since` existed, answers with everything it holds.
+     */
+    listSince(room: string, tag: string | undefined, since: Record<string, number>): Promise<{
+        recs: Omit<ServerRecord, 'wh'>[];
+        now: Record<string, number>;
+    }>;
     /** Every record the room's servers hold (of one space, with `tag`), the newest copy of each. */
     list(room: string, tag?: string): Promise<Omit<ServerRecord, 'wh'>[]>;
 }
@@ -1181,6 +1195,17 @@ interface StorageOptions extends StorageSyncOptions {
         pub: string;
         priv: string;
     } | null;
+    /**
+     * With storage servers: the room's records are also kept in a book (src/book.ts, book-storage.md), and a
+     * reader lists the book and only what the servers took after it, not every record. Any peer in the room
+     * folds the records written since into the book now and then (`records` of them, or `everyMs` after the
+     * last fold, whichever first; by default 200 and 5 minutes). Nobody's records are removed from the
+     * servers by a fold. false: this peer never folds (it still reads the book).
+     */
+    fold?: false | {
+        records?: number;
+        everyMs?: number;
+    };
 }
 type StorageEvents = {
     change: (event: {
@@ -1251,6 +1276,17 @@ declare class PeerPigeonStorage {
     private serversWait;
     private serversWaitDone;
     private migrating;
+    /** The room's book (book-storage.md): its records as last folded, and when each server had taken them. */
+    private book;
+    private bookSeen;
+    private bookReadAt;
+    private bookReading;
+    /** What the next root written says each server's time was (set by a fold just before it writes). */
+    private foldSeen;
+    private folding;
+    private foldTimer;
+    private lastFold;
+    private readonly foldOption;
     private readonly onGossipMessageBound;
     private readonly instanceId;
     private crossTabChannel;
@@ -1354,6 +1390,22 @@ declare class PeerPigeonStorage {
     private readFromServers;
     /** The records of a space the room's servers keep, decrypted (not kept here). */
     private listFromServers;
+    /** Where the room's book's root is kept on the servers: a slot and space of its own, apart from records. */
+    private bookSlot;
+    /** The book's root as a record on the servers, sealed for the room like records are. */
+    private bookRoom;
+    /** The room's book as the servers have it now (read again at most every two seconds), or null. */
+    private roomBook;
+    /** Folds now and then while the room's servers are linked (a random wait first, so peers don't all at once). */
+    private scheduleFold;
+    /**
+     * Folds the records the room's servers took since the book was last folded into the book: the newest
+     * change to each key, each kept as it is (with its signature), so the fold can't change anybody's.
+     * Done when there are `records` of them, or `everyMs` after the last fold (force: now). Removes nothing
+     * from the servers. Resolves with how many were folded, or null when there was nothing to do.
+     */
+    fold(force?: boolean): Promise<number | null>;
+    private foldNow;
     /**
      * The room's servers came up: everything kept here (but private) goes to
      * them, and, once they hold it, what this node does not use is dropped here.
@@ -1930,6 +1982,11 @@ interface BookOptions {
     name: string;
     /** Encrypt the book with this passphrase (every device that reads it needs it). */
     passphrase?: string;
+    /**
+     * Or encrypt it with a secret that is already long and random (a storage room's): its key is made from
+     * it at once, without the slow stretching a passphrase needs.
+     */
+    secret?: string;
     /** A page's size, roughly (bytes of JSON): 32 KB by default. */
     pageBytes?: number;
     /** Index text for search: true by default. */
@@ -1975,6 +2032,7 @@ declare class PeerPigeonBook {
     private readonly pageBytes;
     private readonly wantSearch;
     private readonly passphrase;
+    private readonly secret;
     private key;
     private root;
     /** Pages and chunks by hash: they never change, so once read they are kept (a few hundred at most). */

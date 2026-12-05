@@ -1,6 +1,7 @@
 import { signMessage, verifyMessage } from 'unsea';
 import { subtle } from './subtle.js';
 import { clearText, ownedRoomOf, ownerText, sha256Hex, visitorOf, type ServerRecord, type StorageServerLink } from './storage-servers.js';
+import { PeerPigeonBook, type BookRoom } from './book.js';
 
 export type StorageSpace = 'public' | 'user' | 'frozen' | 'private' | 'epublic';
 export type StorageVersion = string | number;
@@ -123,6 +124,14 @@ export interface StorageOptions extends StorageSyncOptions {
    * its signer's key (its ownerId). PeerPigeonNode passes its key pair.
    */
   signingKeys?: { pub: string; priv: string } | null;
+  /**
+   * With storage servers: the room's records are also kept in a book (src/book.ts, book-storage.md), and a
+   * reader lists the book and only what the servers took after it, not every record. Any peer in the room
+   * folds the records written since into the book now and then (`records` of them, or `everyMs` after the
+   * last fold, whichever first; by default 200 and 5 minutes). Nobody's records are removed from the
+   * servers by a fold. false: this peer never folds (it still reads the book).
+   */
+  fold?: false | { records?: number; everyMs?: number };
 }
 
 export type StorageEvents = {
@@ -439,6 +448,17 @@ export class PeerPigeonStorage {
   private serversWait: Promise<void> | null = null;
   private serversWaitDone: (() => void) | null = null;
   private migrating: Promise<void> | null = null;
+  /** The room's book (book-storage.md): its records as last folded, and when each server had taken them. */
+  private book: PeerPigeonBook | null = null;
+  private bookSeen: Record<string, number> = {};
+  private bookReadAt = 0;
+  private bookReading: Promise<PeerPigeonBook | null> | null = null;
+  /** What the next root written says each server's time was (set by a fold just before it writes). */
+  private foldSeen: Record<string, number> = {};
+  private folding: Promise<number | null> | null = null;
+  private foldTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastFold = 0;
+  private readonly foldOption: false | { records: number; everyMs: number };
   private readonly onGossipMessageBound: (data: { message: { data: unknown }; local: boolean; fromPeer?: string }) => void;
   private readonly instanceId = `storage-${Math.random().toString(36).slice(2, 11)}`;
   private crossTabChannel: BroadcastChannel | null = null;
@@ -462,6 +482,10 @@ export class PeerPigeonStorage {
     this.replicate = (Array.isArray(options.replicate) ? options.replicate : []).map((p) => String(p)).filter(Boolean);
     this.moveToServers = options.moveToServers !== false;
     this.serverWaitMs = Math.max(0, Number(options.serverWaitMs ?? 8000));
+    this.foldOption = options.fold === false ? false : {
+      records: Math.max(1, Number(options.fold?.records ?? 200)),
+      everyMs: Math.max(1000, Number(options.fold?.everyMs ?? 5 * 60_000)),
+    };
     this.owner = String(options.owner ?? '').trim() || null;
     this.clearers = new Set((Array.isArray(options.clearers) ? options.clearers : []).map((k) => String(k).trim()).filter(Boolean));
     this.signingKeys = options.signingKeys?.pub && options.signingKeys?.priv ? { pub: options.signingKeys.pub, priv: options.signingKeys.priv } : null;
@@ -779,6 +803,7 @@ export class PeerPigeonStorage {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    if (this.foldTimer) { clearTimeout(this.foldTimer); this.foldTimer = null; }
     this.servers = null;
     this.serversReady = false;
     this.serversWaitDone?.();
@@ -860,6 +885,7 @@ export class PeerPigeonStorage {
         if (cameUp) {
           void this.migrateToServers().catch(() => {});
           void this.pullFromServers().catch(() => {});
+          this.scheduleFold();
         }
       } else if (event.type === 'changed' && event.rec.room === room) {
         void this.applyServerRecord(event.rec, false).catch(() => {});
@@ -875,6 +901,7 @@ export class PeerPigeonStorage {
       this.serversWaitDone?.();
       void this.migrateToServers().catch(() => {});
       void this.pullFromServers().catch(() => {});
+      this.scheduleFold();
     }
   }
 
@@ -910,6 +937,7 @@ export class PeerPigeonStorage {
     // An owner's rooms share one room on the servers: this one's records are the ones with its tags.
     const tags = new Set<string>();
     for (const space of ['public', 'user', 'frozen', 'epublic'] as StorageSpace[]) tags.add((await this.slotOf(space, '')).tag);
+    tags.add((await this.bookSlot()).tag);
     let erased = 0, took = false;
     for (const id of this.servers.serversFor(room)) {
       const recs = await this.servers.listAt(id, room, waitMs).catch(() => null);
@@ -1060,17 +1088,150 @@ export class PeerPigeonStorage {
     if (!this.servers || !this.serverIds) return [];
     try {
       const { tag } = await this.slotOf(space, '');
-      const out: PersistedRecord[] = [];
-      for (const rec of await this.servers.list(this.serverIds.room, tag)) {
+      // The room's book (book-storage.md), then only what the servers took after it was folded; the
+      // newest change to each key wins, a delete hiding what it deleted. No book (or one that can't be
+      // read just now): every record the servers hold, as before.
+      const newest = new Map<string, StorageMutation>();
+      const book = await this.roomBook().catch(() => null);
+      let since: Record<string, number> = {};
+      if (book) {
+        try {
+          for await (const [, m] of book.range<StorageMutation>({ prefix: `${space} ` })) if (this.isStorageMutation(m) && m.space === space) newest.set(m.key, m);
+          since = this.bookSeen;
+        } catch { newest.clear(); since = {}; }
+      }
+      const { recs } = await this.servers.listSince(this.serverIds.room, tag, since);
+      for (const rec of recs) {
         const mutation = await this.decryptSyncEnvelope(rec.blob as CipherPayload);
-        if (this.isStorageMutation(mutation) && mutation.op === 'upsert' && mutation.record && mutation.space === space) {
-          out.push({ ...mutation.record, pk: this.makePk(space, mutation.key), updatedAt: mutation.timestamp });
-        }
+        if (!this.isStorageMutation(mutation) || mutation.space !== space) continue;
+        const had = newest.get(mutation.key);
+        if (!had || had.timestamp < mutation.timestamp) newest.set(mutation.key, mutation);
+      }
+      const out: PersistedRecord[] = [];
+      for (const mutation of newest.values()) {
+        if (mutation.op === 'upsert' && mutation.record) out.push({ ...mutation.record, pk: this.makePk(space, mutation.key), updatedAt: mutation.timestamp });
       }
       return out;
     } catch {
       return [];
     }
+  }
+
+  // ---------------------------------------------------------------- the room's book (book-storage.md)
+
+  /** Where the room's book's root is kept on the servers: a slot and space of its own, apart from records. */
+  private async bookSlot(): Promise<{ slot: string; tag: string; write: string }> {
+    const seed = this.serverIds!.seed;
+    const slot = await sha256Hex(`${seed}:book-root`);
+    return { slot, tag: (await sha256Hex(`${seed}:book`)).slice(0, 16), write: await sha256Hex(`${seed}:write:${slot}`) };
+  }
+
+  /** The book's root as a record on the servers, sealed for the room like records are. */
+  private bookRoom(): BookRoom {
+    const read = async (): Promise<{ value: unknown } | null> => {
+      if (!this.servers || !this.serverIds) return null;
+      const rec = await this.servers.get(this.serverIds.room, (await this.bookSlot()).slot);
+      if (!rec) return null;
+      const payload = await this.decryptSyncEnvelope(rec.blob as CipherPayload) as { __ppType?: string; root?: unknown; seen?: Record<string, number> } | null;
+      if (!payload || payload.__ppType !== 'pp-storage-book-v1') return null;
+      this.bookSeen = payload.seen && typeof payload.seen === 'object' ? payload.seen : {};
+      return { value: payload.root };
+    };
+    return {
+      get: read,
+      fetch: read,
+      put: async (_space, _key, value) => {
+        if (!this.servers || !this.serverIds) throw new Error('No storage servers');
+        const { slot, tag, write } = await this.bookSlot();
+        const blob = await this.encryptSyncPayload({ __ppType: 'pp-storage-book-v1', root: value, seen: this.foldSeen } as unknown as StorageSyncPayload);
+        const rec: Omit<ServerRecord, 'wh'> = { room: this.serverIds.room, slot, tag, at: Date.now(), blob };
+        if (this.owner) {
+          // An owned room's root, like its records, goes up signed by its owner only.
+          if (!this.signingKeys || this.signingKeys.pub !== this.owner) throw new Error('Only the owner writes an owned room');
+          rec.owner = this.owner;
+          rec.osig = await signMessage(await ownerText(rec), this.signingKeys.priv);
+        }
+        if (!(await this.servers.put(rec, write))) throw new Error('No storage server took the book');
+        this.bookSeen = this.foldSeen;
+      },
+    };
+  }
+
+  /** The room's book as the servers have it now (read again at most every two seconds), or null. */
+  private async roomBook(): Promise<PeerPigeonBook | null> {
+    if (!this.servers || !this.serverIds || !this.serversUp()) return null;
+    if (this.book && Date.now() - this.bookReadAt < 2_000) return this.book;
+    this.bookReading ??= (async () => {
+      const book = this.book ?? new PeerPigeonBook(this.bookRoom(), this.servers!, { name: `peerpigeon-room:${this.serverIds!.room}`, secret: this.serverIds!.seed, search: false });
+      await book.load();
+      this.book = book;
+      this.bookReadAt = Date.now();
+      return book;
+    })().finally(() => { this.bookReading = null; });
+    return await this.bookReading;
+  }
+
+  /** Folds now and then while the room's servers are linked (a random wait first, so peers don't all at once). */
+  private scheduleFold(): void {
+    if (this.foldOption === false || this.foldTimer || this.closed) return;
+    const next = (ms: number) => {
+      this.foldTimer = setTimeout(() => {
+        this.foldTimer = null;
+        if (this.closed) return;
+        void this.fold().catch(() => null).finally(() => { if (!this.closed && this.foldOption) next(this.foldOption.everyMs * (0.75 + Math.random() / 2)); });
+      }, ms);
+      (this.foldTimer as { unref?: () => void }).unref?.();
+    };
+    next(15_000 + Math.random() * 45_000);
+  }
+
+  /**
+   * Folds the records the room's servers took since the book was last folded into the book: the newest
+   * change to each key, each kept as it is (with its signature), so the fold can't change anybody's.
+   * Done when there are `records` of them, or `everyMs` after the last fold (force: now). Removes nothing
+   * from the servers. Resolves with how many were folded, or null when there was nothing to do.
+   */
+  fold(force = false): Promise<number | null> {
+    this.folding ??= this.foldNow(force).finally(() => { this.folding = null; });
+    return this.folding;
+  }
+
+  private async foldNow(force: boolean): Promise<number | null> {
+    if (this.closed || !this.servers || !this.serverIds || !this.serversUp()) return null;
+    if (this.owner && this.signingKeys?.pub !== this.owner) return null;
+    const book = await this.roomBook();
+    if (!book) return null;
+    const since = { ...this.bookSeen };
+    const recent: StorageMutation[] = [];
+    let now: Record<string, number> | null = null;
+    for (const space of ['public', 'user', 'frozen', 'epublic'] as StorageSpace[]) {
+      const { tag } = await this.slotOf(space, '');
+      const got = await this.servers.listSince(this.serverIds.room, tag, since);
+      // Each server's time at its first answer: what arrives after it is read as recent next time.
+      now ??= got.now;
+      for (const rec of got.recs) {
+        const mutation = await this.decryptSyncEnvelope(rec.blob as CipherPayload);
+        if (this.isStorageMutation(mutation) && mutation.space === space) recent.push(mutation);
+      }
+    }
+    const due = force || recent.length >= (this.foldOption ? this.foldOption.records : 200) || (recent.length > 0 && Date.now() - this.lastFold >= (this.foldOption ? this.foldOption.everyMs : 300_000));
+    if (!due) return null;
+    // The newest change to each key, where the book doesn't have it or has an older one. Too big for a
+    // page (about 100 KB): read from its server record, as now.
+    const changes: [string, unknown][] = [];
+    const newest = new Map<string, StorageMutation>();
+    for (const m of recent) { const k = `${m.space} ${m.key}`; const had = newest.get(k); if (!had || had.timestamp < m.timestamp) newest.set(k, m); }
+    for (const [k, m] of newest) {
+      const had = await book.get<StorageMutation>(k).catch(() => undefined);
+      if (had && had.timestamp >= m.timestamp) continue;
+      if (JSON.stringify(m).length > 100_000) continue;
+      changes.push([k, m]);
+    }
+    this.foldSeen = { ...since, ...(now ?? {}) };
+    if (changes.length || Object.keys(now ?? {}).some((id) => since[id] !== now![id])) await book.setMany(changes);
+    this.lastFold = Date.now();
+    this.bookReadAt = Date.now();
+    return changes.length;
   }
 
   /**

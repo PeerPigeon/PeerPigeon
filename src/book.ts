@@ -41,6 +41,11 @@ export interface BookOptions {
   name: string;
   /** Encrypt the book with this passphrase (every device that reads it needs it). */
   passphrase?: string;
+  /**
+   * Or encrypt it with a secret that is already long and random (a storage room's): its key is made from
+   * it at once, without the slow stretching a passphrase needs.
+   */
+  secret?: string;
   /** A page's size, roughly (bytes of JSON): 32 KB by default. */
   pageBytes?: number;
   /** Index text for search: true by default. */
@@ -210,6 +215,7 @@ export class PeerPigeonBook {
   private readonly pageBytes: number;
   private readonly wantSearch: boolean;
   private readonly passphrase: string;
+  private readonly secret: string;
   private key: CryptoKey | null = null;
   private root: Root | null = null;
   /** Pages and chunks by hash: they never change, so once read they are kept (a few hundred at most). */
@@ -225,7 +231,8 @@ export class PeerPigeonBook {
     this.room = room;
     this.blobs = blobs;
     this.passphrase = String(options.passphrase ?? '');
-    this.encrypted = !!this.passphrase;
+    this.secret = String(options.secret ?? '');
+    this.encrypted = !!(this.passphrase || this.secret);
     this.pageBytes = Math.max(4096, Math.min(120_000, Number(options.pageBytes) || DEFAULT_PAGE_BYTES));
     this.wantSearch = options.search !== false;
   }
@@ -234,6 +241,11 @@ export class PeerPigeonBook {
 
   private async cryptoKey(): Promise<CryptoKey> {
     if (this.key) return this.key;
+    if (this.secret) {
+      const raw = await subtle().digest('SHA-256', enc.encode(`peerpigeon-book-key-v1|${this.name}|${this.secret}`) as BufferSource);
+      this.key = await subtle().importKey('raw', raw, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+      return this.key;
+    }
     const base = await subtle().importKey('raw', enc.encode(this.passphrase) as BufferSource, 'PBKDF2', false, ['deriveKey']);
     this.key = await subtle().deriveKey(
       { name: 'PBKDF2', hash: 'SHA-256', salt: enc.encode(`peerpigeon-book-v1|${this.name}`), iterations: 210_000 },
