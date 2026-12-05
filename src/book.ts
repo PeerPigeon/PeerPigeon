@@ -72,6 +72,8 @@ const MAX_TERM = 64;
 const BM25_K1 = 1.2;
 const BM25_B = 0.75;
 const LANES = 6;
+/** Tries to have the storage servers take a page. */
+const PUT_TRIES = 5;
 
 interface PageRef { h: string; first: string; n: number; size: number }
 interface ChunkRef { h: string; first: string; pages: number; n: number }
@@ -247,7 +249,12 @@ export class PeerPigeonBook {
   private async putObject(value: unknown): Promise<string> {
     const bytes = await this.seal(value);
     const h = hex(await subtle().digest('SHA-256', bytes as BufferSource));
-    const took = await this.blobs.putBlob(bytes);
+    // A server that didn't answer in time is asked again (a few times, waiting longer each time).
+    let took = 0;
+    for (let attempt = 0; attempt < PUT_TRIES && !took; attempt++) {
+      if (attempt) await new Promise((r) => setTimeout(r, 1000 * attempt));
+      took = await this.blobs.putBlob(bytes).catch((e) => { if (/at most/.test(String(e?.message))) throw new Error('An entry is too big for a page of the book (about 150 KB at most)'); return 0; });
+    }
     if (!took) throw new Error('No storage server took a page of the book: try again once they are linked');
     this.cache.set(h, value);
     return h;

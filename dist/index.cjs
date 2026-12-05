@@ -8779,6 +8779,7 @@ var MAX_TERM = 64;
 var BM25_K1 = 1.2;
 var BM25_B = 0.75;
 var LANES = 6;
+var PUT_TRIES = 5;
 var emptyRoot = (search) => ({ v: 1, kind: "peerpigeon-book", trees: { d: { chunks: [], n: 0 }, i: { chunks: [], n: 0 } }, docs: 0, words: 0, nextDoc: 0, search, at: 0 });
 var turn = () => new Promise((r) => setTimeout(r, 0));
 var hex = (b) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
@@ -8954,7 +8955,14 @@ var PeerPigeonBook = class {
   async putObject(value) {
     const bytes = await this.seal(value);
     const h = hex(await subtle().digest("SHA-256", bytes));
-    const took = await this.blobs.putBlob(bytes);
+    let took = 0;
+    for (let attempt = 0; attempt < PUT_TRIES && !took; attempt++) {
+      if (attempt) await new Promise((r) => setTimeout(r, 1e3 * attempt));
+      took = await this.blobs.putBlob(bytes).catch((e) => {
+        if (/at most/.test(String(e?.message))) throw new Error("An entry is too big for a page of the book (about 150 KB at most)");
+        return 0;
+      });
+    }
     if (!took) throw new Error("No storage server took a page of the book: try again once they are linked");
     this.cache.set(h, value);
     return h;
