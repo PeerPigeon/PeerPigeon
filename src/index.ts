@@ -4212,7 +4212,7 @@ export class PeerPigeonNode {
    * writes here must then be signed by it.
    * Close it with storage.close() when done (the node closes those still open when it stops).
    */
-  async openStorage(sessionId: string, options: { signingKeys?: { pub: string; priv: string } | null; owner?: string } = {}): Promise<PeerPigeonStorage> {
+  async openStorage(sessionId: string, options: { signingKeys?: { pub: string; priv: string } | null; owner?: string; search?: boolean } = {}): Promise<PeerPigeonStorage> {
     if (this.storageOptions === false || !this.storage) throw new Error('Storage is off, or the node has not started');
     const name = String(sessionId ?? '').trim();
     if (!name) throw new Error('openStorage needs a room name');
@@ -4226,6 +4226,7 @@ export class PeerPigeonNode {
       dbName: `${String(dbName ?? 'peerpigeon-storage-v1')}:${name}`,
       signingKeys: options.signingKeys !== undefined ? options.signingKeys : own,
       ...(options.owner ? { owner: options.owner } : {}),
+      ...(options.search !== undefined ? { search: options.search } : {}),
     });
     await storage.init();
     this.openedStorages.add(storage);
@@ -4696,6 +4697,7 @@ export type {
   StorageChangeOrigin,
   StorageUnsubscribe,
   StorageEvents,
+  StorageSearchHit,
 } from './storage.js';
 export { PeerPigeonCryptoProtocol };
 export type {

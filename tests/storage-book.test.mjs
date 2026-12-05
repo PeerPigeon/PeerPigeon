@@ -223,3 +223,68 @@ test("a folder that cheats: nobody's record forged, a write-once claim never in 
   assert.deepEqual((await r2.storage.list('frozen')).map((x) => x.value), [{ owner: 'alice' }]);
   for (const p of [a, m, r, r2]) { await p.storage.close(); await p.link.close(); }
 });
+
+test('a page at a time, in key order, from the book and what came after it', async () => {
+  const scope = makeScope();
+  await server(scope, '1');
+  const a = await peer(scope, 'a');
+  await settle();
+  for (let i = 0; i < 120; i++) await a.storage.put('public', `k/${String(i).padStart(3, '0')}`, i);
+  await settle(100);
+  await a.storage.fold(true);
+  await settle(50);
+  await a.storage.put('public', 'k/050', 'changed');
+  await a.storage.put('public', 'k/050a', 'new');
+  await settle(5);
+  await a.storage.delete('public', 'k/051');
+  await settle(100);
+  const b = await peer(scope, 'b');
+  await settle();
+  const keys = [];
+  let after;
+  let pages = 0;
+  for (;;) {
+    const page = await b.storage.listPage('public', { after, limit: 25 });
+    pages++;
+    keys.push(...page.records.map((r) => r.key));
+    if (page.records.find((r) => r.key === 'k/050')) assert.equal(page.records.find((r) => r.key === 'k/050').value, 'changed');
+    if (!page.next) break;
+    after = page.next;
+  }
+  const want = (await b.storage.list('public')).map((r) => r.key);
+  assert.deepEqual(keys, want, 'every key once, in order, as list() has them');
+  assert.ok(keys.includes('k/050a') && !keys.includes('k/051'));
+  assert.equal(pages, 5);
+  for (const p of [a, b]) { await p.storage.close(); await p.link.close(); }
+});
+
+test("search a room's values: from its book's index and what came after it, or reading it all without one", async () => {
+  for (const indexed of [true, false]) {
+    const scope = makeScope();
+    await server(scope, '1');
+    const a = await peer(scope, 'a', { search: indexed });
+    await settle();
+    const words = ['pigeon', 'falcon', 'sparrow', 'raven'];
+    for (let i = 0; i < 80; i++) await a.storage.put('public', `n/${i}`, { title: `note ${i}`, text: `a ${words[i % 4]} flew by`, tags: [words[(i + 1) % 4]] });
+    await settle(100);
+    await a.storage.fold(true);
+    await settle(50);
+    await a.storage.put('public', 'n/0', { text: 'changed: an eagle now' });
+    await a.storage.put('public', 'n/new', { text: 'a pigeon and an eagle' });
+    await settle(100);
+    const b = await peer(scope, 'b', { search: indexed });
+    await settle();
+    const stats = await (await b.storage['roomBook']()).stats();
+    assert.equal(stats.search, indexed, `the book is ${indexed ? '' : 'not '}indexed`);
+    const eagle = await b.storage.search('public', 'eagle');
+    assert.deepEqual(eagle.map((h) => h.key).sort(), ['n/0', 'n/new'], 'after the fold too');
+    const pigeon = await b.storage.search('public', 'pigeon', { limit: 100 });
+    // n/0 had "pigeon" before it changed: not any more.
+    assert.equal(pigeon.length, 19 + 20 + 1, 'every value with the word (in its text or its tags)');
+    assert.ok(!pigeon.some((h) => h.key === 'n/0'));
+    assert.deepEqual((await b.storage.search('public', '"pigeon and"')).map((h) => h.key), ['n/new'], 'a phrase');
+    assert.equal((await b.storage.search('public', 'spar*', { limit: 5 })).length, 5, 'a word’s start, and the limit');
+    assert.ok(eagle.every((h) => typeof h.score === 'number' && h.value));
+    for (const p of [a, b]) { await p.storage.close(); await p.link.close(); }
+  }
+});

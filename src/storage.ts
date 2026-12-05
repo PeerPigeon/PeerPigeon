@@ -132,7 +132,15 @@ export interface StorageOptions extends StorageSyncOptions {
    * servers by a fold. false: this peer never folds (it still reads the book).
    */
   fold?: false | { records?: number; everyMs?: number };
+  /**
+   * With storage servers: index the room's book for search (search()) when this peer starts it. The
+   * first book of a room decides; a room without an indexed book is searched by reading it all, as list().
+   */
+  search?: boolean;
 }
+
+/** A record found by search(): how well it matched (BM25; higher is better). */
+export type StorageSearchHit<T = unknown> = StorageRecord<T> & { score: number };
 
 export type StorageEvents = {
   change: (event: {
@@ -460,6 +468,7 @@ export class PeerPigeonStorage {
   /** Book entries already checked: whether each may be read. */
   private readonly checkedEntries = new Map<string, boolean>();
   /** How much older than the book a record must be to count as left out of it (clocks differ). */
+  private readonly searchOption: boolean;
   private healMarginMs = 60_000;
   private healEveryMs = 3_600_000;
   private lastHeal = 0;
@@ -490,6 +499,7 @@ export class PeerPigeonStorage {
     this.replicate = (Array.isArray(options.replicate) ? options.replicate : []).map((p) => String(p)).filter(Boolean);
     this.moveToServers = options.moveToServers !== false;
     this.serverWaitMs = Math.max(0, Number(options.serverWaitMs ?? 8000));
+    this.searchOption = options.search === true;
     this.foldOption = options.fold === false ? false : {
       records: Math.max(1, Number(options.fold?.records ?? 200)),
       everyMs: Math.max(1000, Number(options.fold?.everyMs ?? 5 * 60_000)),
@@ -806,6 +816,129 @@ export class PeerPigeonStorage {
 
     out.sort((a, b) => a.key.localeCompare(b.key));
     return out;
+  }
+
+  /**
+   * A space's records a page at a time, in key order: those after `after` (a key), at most `limit`.
+   * With the room's book (book-storage.md) only that page's book pages are read, plus what the servers
+   * took after the book; without one, the whole space is read, as list() does. next: the key to ask
+   * after for the following page, or null at the end.
+   */
+  async listPage(space: StorageSpace, options: { after?: string; limit?: number } = {}): Promise<{ records: StorageRecord[]; next: string | null }> {
+    const limit = Math.max(1, Math.min(1000, Math.floor(Number(options.limit) || 50)));
+    const after = typeof options.after === 'string' ? options.after : null;
+    const book = BOOK_SPACES.includes(space) && space !== 'private' && await this.serversLinked() ? await this.roomBook().catch(() => null) : null;
+    if (!book) {
+      const all = (await this.list(space)).filter((r) => after === null || r.key > after);
+      return { records: all.slice(0, limit), next: all.length > limit ? all[limit - 1].key : null };
+    }
+    const recent = await this.recentOf(space);
+    const persisted = new Map<string, PersistedRecord | null>();
+    let more = false;
+    try {
+      const prefix = `${space} `;
+      let n = 0;
+      for await (const [, m] of book.range<StorageMutation>({ prefix, ...(after !== null ? { gt: prefix + after } : {}), limit: limit + recent.size + 1 })) {
+        if (++n > limit + recent.size) { more = true; break; }
+        if (this.isStorageMutation(m) && m.space === space && !recent.has(m.key) && await this.bookEntryOk(m)) persisted.set(m.key, m.op === 'upsert' && m.record ? { ...m.record, pk: this.makePk(space, m.key), updatedAt: m.timestamp } : null);
+      }
+    } catch {
+      const all = (await this.list(space)).filter((r) => after === null || r.key > after);
+      return { records: all.slice(0, limit), next: all.length > limit ? all[limit - 1].key : null };
+    }
+    for (const [key, m] of recent) if (after === null || key > after) persisted.set(key, m.op === 'upsert' && m.record ? { ...m.record, pk: this.makePk(space, key), updatedAt: m.timestamp } : null);
+    // What is kept here and newer (a change of this peer's not on the servers yet).
+    const driver = this.requireDriver();
+    const keys = [...persisted.keys()].sort();
+    const records: StorageRecord[] = [];
+    for (const key of keys) {
+      if (records.length === limit) { more = true; break; }
+      const here = await driver.get(this.makePk(space, key));
+      const p = here && (!persisted.get(key) || here.updatedAt >= persisted.get(key)!.updatedAt) ? here : persisted.get(key);
+      if (!p) continue;
+      const r = await this.recordOf(p).catch(() => null);
+      if (r) records.push(r);
+    }
+    return { records, next: more && records.length ? records[records.length - 1].key : null };
+  }
+
+  /**
+   * Full text search over a space's values: words in any order, "a phrase", a word's start (lov*). Best
+   * first. Uses the room's book's index where the room has one (search: true), and reads the rest:
+   * what the servers took after the book, and, for a room without an indexed book, everything.
+   */
+  async search<T = unknown>(space: StorageSpace, query: string, options: { limit?: number } = {}): Promise<StorageSearchHit<T>[]> {
+    const limit = Math.max(1, Math.min(1000, Math.floor(Number(options.limit) || 20)));
+    const book = BOOK_SPACES.includes(space) && await this.serversLinked() ? await this.roomBook().catch(() => null) : null;
+    const indexed = book ? ((await book.stats().catch(() => null))?.search ?? false) : false;
+    const hits: StorageSearchHit<T>[] = [];
+    const taken = new Set<string>();
+    // What isn't in the book's index (or everything, without one): searched here, in a book in memory.
+    let rest: StorageRecord[];
+    if (book && indexed) {
+      const recent = await this.recentOf(space);
+      try {
+        const found = await book.search<StorageMutation>(query, { limit: limit + recent.size, values: true });
+        for (const h of found.hits) {
+          const m = h.value;
+          if (!m || !this.isStorageMutation(m) || m.space !== space || recent.has(m.key) || m.op !== 'upsert' || !m.record || !(await this.bookEntryOk(m))) continue;
+          const r = await this.recordOf({ ...m.record, pk: this.makePk(space, m.key), updatedAt: m.timestamp }).catch(() => null);
+          if (r) { hits.push({ ...(r as StorageRecord<T>), score: h.score }); taken.add(r.key); }
+        }
+        rest = [];
+        for (const m of recent.values()) {
+          if (m.op !== 'upsert' || !m.record) continue;
+          const r = await this.recordOf({ ...m.record, pk: this.makePk(space, m.key), updatedAt: m.timestamp }).catch(() => null);
+          if (r) rest.push(r);
+        }
+      } catch { rest = await this.list(space); hits.length = 0; taken.clear(); }
+    } else {
+      rest = await this.list(space);
+    }
+    if (rest.length) {
+      const pages = new Map<string, Uint8Array>();
+      const roots = new Map<string, unknown>();
+      const memory = new PeerPigeonBook(
+        { put: async (_s, k, v) => { roots.set(k, v); }, get: async (_s, k) => (roots.has(k) ? { value: roots.get(k) } : null) },
+        { putBlob: async (b) => { pages.set([...new Uint8Array(await subtle().digest('SHA-256', b as BufferSource))].map((x) => x.toString(16).padStart(2, '0')).join(''), b); return 1; }, getBlob: async (h) => pages.get(h) ?? null },
+        { name: 'search', search: true },
+      );
+      await memory.setMany(rest.filter((r) => !taken.has(r.key)).map((r) => [r.key, r.value] as [string, unknown]));
+      const found = await memory.search(query, { limit });
+      const byKey = new Map(rest.map((r) => [r.key, r]));
+      for (const h of found.hits) { const r = byKey.get(h.key); if (r) hits.push({ ...(r as StorageRecord<T>), score: h.score }); }
+    }
+    return hits.sort((a, b) => b.score - a.score).slice(0, limit);
+  }
+
+  /** The newest change to each of a space's keys that the servers took after the room's book. */
+  private async recentOf(space: StorageSpace): Promise<Map<string, StorageMutation>> {
+    const out = new Map<string, StorageMutation>();
+    if (!this.servers || !this.serverIds) return out;
+    const { tag } = await this.slotOf(space, '');
+    const { recs } = await this.servers.listSince(this.serverIds.room, tag, this.bookSeen);
+    for (const rec of recs) {
+      const m = await this.decryptSyncEnvelope(rec.blob as CipherPayload);
+      if (!this.isStorageMutation(m) || m.space !== space) continue;
+      const had = out.get(m.key);
+      if (!had || had.timestamp < m.timestamp) out.set(m.key, m);
+    }
+    return out;
+  }
+
+  /** A record as list() gives it. */
+  private async recordOf(record: PersistedRecord): Promise<StorageRecord> {
+    return {
+      space: record.space,
+      key: record.key,
+      value: await this.decodeValueForRead(record, this.userId),
+      ownerId: record.ownerId,
+      modifiedBy: record.modifiedBy ?? null,
+      signer: record.signer ?? null,
+      createdAt: record.createdAt,
+      updatedAt: record.updatedAt,
+      version: this.normalizeStorageVersion(record.version, this.versionSourceToken(record.ownerId ?? this.userId)),
+    };
   }
 
   async close(): Promise<void> {
@@ -1175,7 +1308,13 @@ export class PeerPigeonStorage {
     if (!this.servers || !this.serverIds || !this.serversUp()) return null;
     if (this.book && Date.now() - this.bookReadAt < 2_000) return this.book;
     this.bookReading ??= (async () => {
-      const book = this.book ?? new PeerPigeonBook(this.bookRoom(), this.servers!, { name: `peerpigeon-room:${this.serverIds!.room}`, secret: this.serverIds!.seed, search: false });
+      const book = this.book ?? new PeerPigeonBook(this.bookRoom(), this.servers!, {
+        name: `peerpigeon-room:${this.serverIds!.room}`,
+        secret: this.serverIds!.seed,
+        search: this.searchOption,
+        // Only a record's value is searched (not who signed it, or when).
+        text: (_key, m) => (this.isStorageMutation(m) && m.op === 'upsert' && m.record ? m.record.value : null),
+      });
       await book.load();
       this.book = book;
       this.bookReadAt = Date.now();

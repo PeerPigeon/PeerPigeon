@@ -50,6 +50,8 @@ export interface BookOptions {
   pageBytes?: number;
   /** Index text for search: true by default. */
   search?: boolean;
+  /** What of an entry is indexed for search (by default, the whole value): its text is found anywhere in it. */
+  text?: (key: string, value: unknown) => unknown;
 }
 export interface BookRange {
   /** Keys from this one (included) ... */
@@ -223,6 +225,7 @@ export class PeerPigeonBook {
   /** Pages being read now: asked for twice, read once. */
   private readonly reading = new Map<string, Promise<unknown>>();
   private writing: Promise<unknown> = Promise.resolve();
+  private readonly textOf: (key: string, value: unknown) => unknown;
 
   constructor(room: BookRoom, blobs: BookBlobs, options: BookOptions) {
     const name = String(options?.name ?? '').trim();
@@ -235,6 +238,7 @@ export class PeerPigeonBook {
     this.encrypted = !!(this.passphrase || this.secret);
     this.pageBytes = Math.max(4096, Math.min(120_000, Number(options.pageBytes) || DEFAULT_PAGE_BYTES));
     this.wantSearch = options.search !== false;
+    this.textOf = typeof options.text === 'function' ? options.text : (_key, value) => value;
   }
 
   // ---------------------------------------------------------------- sealing
@@ -510,7 +514,7 @@ export class PeerPigeonBook {
             const had = await this.treeGet(root.trees.d, key);
             doc = had === undefined ? undefined : (await this.treeGet(root.trees.i, keyKey(key))) as string | undefined;
             if (had !== undefined && doc) {
-              const { terms, length } = wordsOf(had);
+              const { terms, length } = wordsOf(this.textOf(key, had));
               for (const t of terms.keys()) index.push([postingKey(t, doc), undefined]);
               root.docs--; root.words -= length;
               if (value === undefined) { index.push([docKey(doc), undefined], [keyKey(key), undefined]); }
@@ -518,7 +522,7 @@ export class PeerPigeonBook {
           }
           if (value !== undefined) {
             doc ??= (root.nextDoc++).toString(36);
-            const { terms, length } = wordsOf(value);
+            const { terms, length } = wordsOf(this.textOf(key, value));
             for (const [t, at] of terms) index.push([postingKey(t, doc), [length, ...at]]);
             index.push([docKey(doc), [key, length]], [keyKey(key), doc]);
             root.docs++; root.words += length;

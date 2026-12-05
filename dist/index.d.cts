@@ -1206,7 +1206,16 @@ interface StorageOptions extends StorageSyncOptions {
         records?: number;
         everyMs?: number;
     };
+    /**
+     * With storage servers: index the room's book for search (search()) when this peer starts it. The
+     * first book of a room decides; a room without an indexed book is searched by reading it all, as list().
+     */
+    search?: boolean;
 }
+/** A record found by search(): how well it matched (BM25; higher is better). */
+type StorageSearchHit<T = unknown> = StorageRecord<T> & {
+    score: number;
+};
 type StorageEvents = {
     change: (event: {
         origin: StorageChangeOrigin;
@@ -1286,6 +1295,7 @@ declare class PeerPigeonStorage {
     /** Book entries already checked: whether each may be read. */
     private readonly checkedEntries;
     /** How much older than the book a record must be to count as left out of it (clocks differ). */
+    private readonly searchOption;
     private healMarginMs;
     private healEveryMs;
     private lastHeal;
@@ -1328,6 +1338,31 @@ declare class PeerPigeonStorage {
     delete(space: StorageSpace, key: string): Promise<boolean>;
     deleteSystem(space: StorageSpace, key: string): Promise<boolean>;
     list(space: StorageSpace): Promise<StorageRecord[]>;
+    /**
+     * A space's records a page at a time, in key order: those after `after` (a key), at most `limit`.
+     * With the room's book (book-storage.md) only that page's book pages are read, plus what the servers
+     * took after the book; without one, the whole space is read, as list() does. next: the key to ask
+     * after for the following page, or null at the end.
+     */
+    listPage(space: StorageSpace, options?: {
+        after?: string;
+        limit?: number;
+    }): Promise<{
+        records: StorageRecord[];
+        next: string | null;
+    }>;
+    /**
+     * Full text search over a space's values: words in any order, "a phrase", a word's start (lov*). Best
+     * first. Uses the room's book's index where the room has one (search: true), and reads the rest:
+     * what the servers took after the book, and, for a room without an indexed book, everything.
+     */
+    search<T = unknown>(space: StorageSpace, query: string, options?: {
+        limit?: number;
+    }): Promise<StorageSearchHit<T>[]>;
+    /** The newest change to each of a space's keys that the servers took after the room's book. */
+    private recentOf;
+    /** A record as list() gives it. */
+    private recordOf;
     close(): Promise<void>;
     /** Who this node acts as in a space: its signing key when it signs (a user record's owner), else its user id. */
     private actorFor;
@@ -2012,6 +2047,8 @@ interface BookOptions {
     pageBytes?: number;
     /** Index text for search: true by default. */
     search?: boolean;
+    /** What of an entry is indexed for search (by default, the whole value): its text is found anywhere in it. */
+    text?: (key: string, value: unknown) => unknown;
 }
 interface BookRange {
     /** Keys from this one (included) ... */
@@ -2061,6 +2098,7 @@ declare class PeerPigeonBook {
     /** Pages being read now: asked for twice, read once. */
     private readonly reading;
     private writing;
+    private readonly textOf;
     constructor(room: BookRoom, blobs: BookBlobs, options: BookOptions);
     private cryptoKey;
     /** What leaves this device: the JSON, or (with a passphrase) its ciphertext with its IV in front. */
@@ -2845,6 +2883,7 @@ declare class PeerPigeonNode {
             priv: string;
         } | null;
         owner?: string;
+        search?: boolean;
     }): Promise<PeerPigeonStorage>;
     /**
      * List this app in the mesh's directory (APPS_ROOM), so consoles find it: one record a month per network and
@@ -2951,4 +2990,4 @@ declare class PeerPigeonNode {
     private emit;
 }
 
-export { APPS_ROOM, BLOB_SWARM_TYPE, type BookBlobs, type BookHit, type BookOptions, type BookProgress, type BookRange, type BookRoom, type BookSearchResult, type CecrConfigSnapshot, type CecrMembershipRecordSnapshot, type CecrOverlaySnapshot, type CecrStateSnapshot, DEFAULT_CLOSE_SIGNALING_RELAY_COUNT, DEFAULT_SIGNALING_SERVERS, type DaySummary, type EncryptedBroadcastPayload, type EncryptedDirectPayload, type FileDownload, FileShares, type GossipAggregateDeliveryStatus, type GossipBroadcastOptions, type GossipDeliveryStatus, type GossipMessage, GossipProtocol, type GossipProtocolOptions, type GossipStats, type HourSummary, IndexedDbBlobCache, MAX_BLOB_BYTES, MESH_SIGNAL_PAYLOAD_TYPE, type MediaPublishOptions, type MediaStats, type MediaStreamInfo, MediaStreams, MemoryBlobCache, MemoryRoomStatsStore, MemoryServerRecordStore, type MinuteSample, NEGOTIATION_ACTIVE_ICE_DEADLINE_MS, NEGOTIATION_DEAD_TRANSPORT_DEADLINE_MS, NEGOTIATION_OFFER_DEADLINE_MS, PartialMesh, type PartialMeshConfig, type PartialMeshEvents, type PartialMeshRuntimeConfig, type PeerCapacityAdvertisement, type PeerCapacitySnapshot, type PeerConnection, type PeerGraphEdge, type PeerGraphNode, type PeerGraphSnapshot, PeerPigeonBook, type PeerPigeonCryptoEvents, type PeerPigeonCryptoOptions, PeerPigeonCryptoProtocol, type PeerPigeonKeyPair, PeerPigeonNode, type PeerPigeonNodeEvents, type PeerPigeonNodeMessage, type PeerPigeonNodeOptions, type PeerPigeonNodeStorageOptions, PeerPigeonStorage, type PeerPublicKey, RELAY_CANDIDATES, RELAY_SCORE_STORAGE_KEY, RELAY_SWITCH_MARGIN, RELAY_VIRTUAL_IDS, type RelayInfo, type RelayKind, type RelayMeasurement, RelayScoreBook, type RoomCipher, type RoomHistory, type RoomNow, RoomStats, type RoomStatsPoint, type RoomStatsStore, STORAGE_REPLICAS, STORAGE_SERVER_NETWORK, STORAGE_SERVER_ROLE, STORAGE_SERVER_ROOM, type ServerRecord, type ServerRecordStore, type SharedFileInfo, type SharedRelayScore, type SignalingRelayCandidate, type StatsPass, type StorageChangeOrigin, type StorageEvents, type StorageOptions, type StoragePutOptions, type StorageRecord, type StorageRetrieveOptions, StorageServer, StorageServerLink, type StorageServerOptions, type StorageServerStats, type StorageSpace, type StorageSyncFilterContext, type StorageSyncOptions, type StorageUnsubscribe, blobAddress, bookTerm, bookWords, chooseRelays, PartialMesh as default, directRelaySupported, discoverClosestSignalingServer, discoverClosestSignalingServers, discoverSignalingRelays, grantText, isHealthy, isMeshSignalPayload, openBlob, ownedRoomOf, packPoints, rankSignalingServersByDistance, reachableFromThisPage, relayDisplayName, relayNameOf, relayScore, revokeText, roomRoutingKey, sealBlob, selectClosestSignalingServer, sha1Hex, statsText, unpackPoints, validRoom, visitorOf };
+export { APPS_ROOM, BLOB_SWARM_TYPE, type BookBlobs, type BookHit, type BookOptions, type BookProgress, type BookRange, type BookRoom, type BookSearchResult, type CecrConfigSnapshot, type CecrMembershipRecordSnapshot, type CecrOverlaySnapshot, type CecrStateSnapshot, DEFAULT_CLOSE_SIGNALING_RELAY_COUNT, DEFAULT_SIGNALING_SERVERS, type DaySummary, type EncryptedBroadcastPayload, type EncryptedDirectPayload, type FileDownload, FileShares, type GossipAggregateDeliveryStatus, type GossipBroadcastOptions, type GossipDeliveryStatus, type GossipMessage, GossipProtocol, type GossipProtocolOptions, type GossipStats, type HourSummary, IndexedDbBlobCache, MAX_BLOB_BYTES, MESH_SIGNAL_PAYLOAD_TYPE, type MediaPublishOptions, type MediaStats, type MediaStreamInfo, MediaStreams, MemoryBlobCache, MemoryRoomStatsStore, MemoryServerRecordStore, type MinuteSample, NEGOTIATION_ACTIVE_ICE_DEADLINE_MS, NEGOTIATION_DEAD_TRANSPORT_DEADLINE_MS, NEGOTIATION_OFFER_DEADLINE_MS, PartialMesh, type PartialMeshConfig, type PartialMeshEvents, type PartialMeshRuntimeConfig, type PeerCapacityAdvertisement, type PeerCapacitySnapshot, type PeerConnection, type PeerGraphEdge, type PeerGraphNode, type PeerGraphSnapshot, PeerPigeonBook, type PeerPigeonCryptoEvents, type PeerPigeonCryptoOptions, PeerPigeonCryptoProtocol, type PeerPigeonKeyPair, PeerPigeonNode, type PeerPigeonNodeEvents, type PeerPigeonNodeMessage, type PeerPigeonNodeOptions, type PeerPigeonNodeStorageOptions, PeerPigeonStorage, type PeerPublicKey, RELAY_CANDIDATES, RELAY_SCORE_STORAGE_KEY, RELAY_SWITCH_MARGIN, RELAY_VIRTUAL_IDS, type RelayInfo, type RelayKind, type RelayMeasurement, RelayScoreBook, type RoomCipher, type RoomHistory, type RoomNow, RoomStats, type RoomStatsPoint, type RoomStatsStore, STORAGE_REPLICAS, STORAGE_SERVER_NETWORK, STORAGE_SERVER_ROLE, STORAGE_SERVER_ROOM, type ServerRecord, type ServerRecordStore, type SharedFileInfo, type SharedRelayScore, type SignalingRelayCandidate, type StatsPass, type StorageChangeOrigin, type StorageEvents, type StorageOptions, type StoragePutOptions, type StorageRecord, type StorageRetrieveOptions, type StorageSearchHit, StorageServer, StorageServerLink, type StorageServerOptions, type StorageServerStats, type StorageSpace, type StorageSyncFilterContext, type StorageSyncOptions, type StorageUnsubscribe, blobAddress, bookTerm, bookWords, chooseRelays, PartialMesh as default, directRelaySupported, discoverClosestSignalingServer, discoverClosestSignalingServers, discoverSignalingRelays, grantText, isHealthy, isMeshSignalPayload, openBlob, ownedRoomOf, packPoints, rankSignalingServersByDistance, reachableFromThisPage, relayDisplayName, relayNameOf, relayScore, revokeText, roomRoutingKey, sealBlob, selectClosestSignalingServer, sha1Hex, statsText, unpackPoints, validRoom, visitorOf };
