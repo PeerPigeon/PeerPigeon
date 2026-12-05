@@ -8694,8 +8694,21 @@ var MAX_TERM = 64;
 var BM25_K1 = 1.2;
 var BM25_B = 0.75;
 var LANES = 6;
+var READ_LANES = 16;
+var READ_AHEAD = 4;
+async function inLanes(items, n, f) {
+  const out = new Array(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await f(items[i]);
+    }
+  }));
+  return out;
+}
 var PUT_TRIES = 5;
-var emptyRoot = (search) => ({ v: 1, kind: "peerpigeon-book", trees: { d: { chunks: [], n: 0 }, i: { chunks: [], n: 0 } }, docs: 0, words: 0, nextDoc: 0, search, at: 0 });
+var emptyRoot = (search) => ({ v: 1, kind: "peerpigeon-book", trees: { d: { chunks: [], n: 0 }, i: { chunks: [], n: 0 } }, docs: 0, words: 0, nextDoc: 0, search, index: 2, at: 0 });
 var turn = () => new Promise((r) => setTimeout(r, 0));
 var hex = (b) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
 var enc = new TextEncoder();
@@ -8821,6 +8834,8 @@ var PeerPigeonBook = class {
     this.root = null;
     /** Pages and chunks by hash: they never change, so once read they are kept (a few hundred at most). */
     this.cache = /* @__PURE__ */ new Map();
+    /** Pages being read now: asked for twice, read once. */
+    this.reading = /* @__PURE__ */ new Map();
     this.writing = Promise.resolve();
     const name = String(options?.name ?? "").trim();
     if (!name) throw new Error("A book needs a name");
@@ -8889,12 +8904,24 @@ var PeerPigeonBook = class {
       this.cache.set(h, kept);
       return kept;
     }
-    const bytes = await this.blobs.getBlob(h);
-    if (!bytes) throw new Error("A page of the book could not be found on the mesh just now");
-    const value = await this.open(bytes);
-    this.cache.set(h, value);
-    if (this.cache.size > 512) this.cache.delete(this.cache.keys().next().value);
-    return value;
+    let read = this.reading.get(h);
+    if (!read) {
+      read = (async () => {
+        const bytes = await this.blobs.getBlob(h);
+        if (!bytes) throw new Error("A page of the book could not be found on the mesh just now");
+        const value = await this.open(bytes);
+        this.cache.set(h, value);
+        if (this.cache.size > 1024) this.cache.delete(this.cache.keys().next().value);
+        return value;
+      })().finally(() => this.reading.delete(h));
+      this.reading.set(h, read);
+    }
+    return await read;
+  }
+  /** Pages wanted soon, asked for now (in the background): the read waits on them only if it gets there first. */
+  readAhead(hashes) {
+    for (const h of hashes) if (!this.cache.has(h) && !this.reading.has(h)) void this.getObject(h).catch(() => {
+    });
   }
   /** The book's root, as the storage servers have it now (a new book: an empty one). */
   async load() {
@@ -8949,6 +8976,7 @@ var PeerPigeonBook = class {
     for (let c = spot(tree.chunks, from, (x) => x.first); c < tree.chunks.length; c++) {
       const pages = (await this.getObject(tree.chunks[c].h)).pages;
       for (let p = c === spot(tree.chunks, from, (x) => x.first) ? spot(pages, from, (x) => x.first) : 0; p < pages.length; p++) {
+        this.readAhead(pages.slice(p + 1, p + 1 + READ_AHEAD).map((x) => x.h));
         const e = (await this.getObject(pages[p].h)).e;
         let i = 0;
         if (from) {
@@ -9079,6 +9107,10 @@ var PeerPigeonBook = class {
   async *range(range = {}) {
     for await (const e of this.treeScan((await this.rootNow()).trees.d, range)) yield e;
   }
+  /** Several entries' values at once (their pages read side by side), in the order asked. */
+  async getMany(keys) {
+    return inLanes(keys.map(String), READ_LANES, (k) => this.get(k));
+  }
   async set(key, value) {
     await this.setMany([[key, value]]);
   }
@@ -9099,6 +9131,7 @@ var PeerPigeonBook = class {
       }
       const changes = await sortChanges(list);
       const root = JSON.parse(JSON.stringify(await this.rootNow()));
+      if (root.search && root.trees.d.n && root.index !== 2) throw new Error("This book was made by an earlier version: import it again under a new name");
       const total = changes.length;
       let pagesWritten = 0;
       const index = [];
@@ -9123,7 +9156,7 @@ var PeerPigeonBook = class {
           if (value !== void 0) {
             doc ?? (doc = (root.nextDoc++).toString(36));
             const { terms, length } = wordsOf(value);
-            for (const [t, at] of terms) index.push([postingKey(t, doc), at]);
+            for (const [t, at] of terms) index.push([postingKey(t, doc), [length, ...at]]);
             index.push([docKey(doc), [key, length]], [keyKey(key), doc]);
             root.docs++;
             root.words += length;
@@ -9172,13 +9205,20 @@ var PeerPigeonBook = class {
     }
     if (!clauses.length) return { hits: [], total: 0, ms: Date.now() - started };
     const tree = root.trees.i;
+    const withLength = root.index === 2;
+    const lengths = /* @__PURE__ */ new Map();
     const postings = async (term, prefix) => {
       const out = /* @__PURE__ */ new Map();
       for await (const [k, v] of this.treeScan(tree, { prefix: prefix ? `t ${term}` : `t ${term} ` })) {
         const doc = k.slice(k.lastIndexOf(" ") + 1);
+        let at = v;
+        if (withLength) {
+          lengths.set(doc, at[0]);
+          at = at.slice(1);
+        }
         const had = out.get(doc);
-        if (had) had.push(...v);
-        else out.set(doc, [...v]);
+        if (had) had.push(...at);
+        else out.set(doc, [...at]);
       }
       return out;
     };
@@ -9208,25 +9248,35 @@ var PeerPigeonBook = class {
     for (const doc of found) scored.push({ doc, tf: perClause.map((x) => x.tf.get(doc) ?? 0), df: perClause.map((x) => x.df) });
     const N = Math.max(1, root.docs);
     const avg = root.words / N || 1;
-    const results = [];
+    if (!withLength) {
+      const ds = await inLanes(scored, READ_LANES, (x) => this.treeGet(tree, docKey(x.doc)));
+      scored.forEach((x, i) => {
+        if (ds[i]) lengths.set(x.doc, ds[i][1]);
+      });
+    }
+    const ranked = [];
     for (let i = 0; i < scored.length; i++) {
       const s = scored[i];
-      const d = await this.treeGet(tree, docKey(s.doc));
-      if (!d) continue;
-      const len = d[1] || 1;
+      const len = lengths.get(s.doc) || 1;
       let score = 0;
       for (let j = 0; j < s.tf.length; j++) {
         const idf = Math.log(1 + (N - s.df[j] + 0.5) / (s.df[j] + 0.5));
         score += idf * (s.tf[j] * (BM25_K1 + 1)) / (s.tf[j] + BM25_K1 * (1 - BM25_B + BM25_B * len / avg));
       }
-      results.push({ key: d[0], score });
-      if (i % 1e3 === 0) await turn();
+      ranked.push({ doc: s.doc, score });
+      if (i % 5e3 === 0) await turn();
     }
-    results.sort((a, b) => b.score - a.score || (a.key < b.key ? -1 : 1));
-    const top = results.slice(0, limit);
-    const hits = [];
-    for (const r of top) hits.push(options.values === false ? r : { ...r, value: await this.get(r.key) });
-    return { hits, total: results.length, ms: Date.now() - started };
+    ranked.sort((a, b) => b.score - a.score || parseInt(a.doc, 36) - parseInt(b.doc, 36));
+    const top = ranked.slice(0, limit);
+    const keys = await inLanes(top, READ_LANES, async (r) => (await this.treeGet(tree, docKey(r.doc)))?.[0]);
+    const hits = top.map((r, i) => ({ key: keys[i], score: r.score })).filter((h) => typeof h.key === "string");
+    if (options.values !== false) {
+      const values = await inLanes(hits, READ_LANES, (h) => this.get(h.key));
+      hits.forEach((h, i) => {
+        h.value = values[i];
+      });
+    }
+    return { hits, total: ranked.length, ms: Date.now() - started };
   }
 };
 

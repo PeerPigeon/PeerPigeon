@@ -72,18 +72,32 @@ const MAX_TERM = 64;
 const BM25_K1 = 1.2;
 const BM25_B = 0.75;
 const LANES = 6;
+/** Pages read at once (a search's results, the pages after the one a scan is on). */
+const READ_LANES = 16;
+const READ_AHEAD = 4;
+/** Each item through f, `n` at a time; the results in order. */
+async function inLanes<T, R>(items: T[], n: number, f: (x: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = new Array(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => { while (next < items.length) { const i = next++; out[i] = await f(items[i]); } }));
+  return out;
+}
 /** Tries to have the storage servers take a page. */
 const PUT_TRIES = 5;
 
 interface PageRef { h: string; first: string; n: number; size: number }
 interface ChunkRef { h: string; first: string; pages: number; n: number }
 interface Tree { chunks: ChunkRef[]; n: number }
-interface Root { v: 1; kind: 'peerpigeon-book'; trees: { d: Tree; i: Tree }; docs: number; words: number; nextDoc: number; search: boolean; at: number }
+/**
+ * index: how the search index is written. 2: each of a word's entries holds its document's length first,
+ * then where the word is in it, so ranking needs nothing else. (1, the first books: positions only.)
+ */
+interface Root { v: 1; kind: 'peerpigeon-book'; trees: { d: Tree; i: Tree }; docs: number; words: number; nextDoc: number; search: boolean; index?: 1 | 2; at: number }
 type Entry = [string, unknown];
 /** A change to a tree: undefined deletes the key. */
 type Change = [string, unknown | undefined];
 
-const emptyRoot = (search: boolean): Root => ({ v: 1, kind: 'peerpigeon-book', trees: { d: { chunks: [], n: 0 }, i: { chunks: [], n: 0 } }, docs: 0, words: 0, nextDoc: 0, search, at: 0 });
+const emptyRoot = (search: boolean): Root => ({ v: 1, kind: 'peerpigeon-book', trees: { d: { chunks: [], n: 0 }, i: { chunks: [], n: 0 } }, docs: 0, words: 0, nextDoc: 0, search, index: 2, at: 0 });
 const turn = () => new Promise<void>((r) => setTimeout(r, 0));
 const hex = (b: ArrayBuffer | Uint8Array) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, '0')).join('');
 const enc = new TextEncoder();
@@ -200,6 +214,8 @@ export class PeerPigeonBook {
   private root: Root | null = null;
   /** Pages and chunks by hash: they never change, so once read they are kept (a few hundred at most). */
   private readonly cache = new Map<string, unknown>();
+  /** Pages being read now: asked for twice, read once. */
+  private readonly reading = new Map<string, Promise<unknown>>();
   private writing: Promise<unknown> = Promise.resolve();
 
   constructor(room: BookRoom, blobs: BookBlobs, options: BookOptions) {
@@ -262,12 +278,23 @@ export class PeerPigeonBook {
   private async getObject<T>(h: string): Promise<T> {
     const kept = this.cache.get(h);
     if (kept !== undefined) { this.cache.delete(h); this.cache.set(h, kept); return kept as T; }
-    const bytes = await this.blobs.getBlob(h);
-    if (!bytes) throw new Error('A page of the book could not be found on the mesh just now');
-    const value = await this.open(bytes);
-    this.cache.set(h, value);
-    if (this.cache.size > 512) this.cache.delete(this.cache.keys().next().value as string);
-    return value as T;
+    let read = this.reading.get(h);
+    if (!read) {
+      read = (async () => {
+        const bytes = await this.blobs.getBlob(h);
+        if (!bytes) throw new Error('A page of the book could not be found on the mesh just now');
+        const value = await this.open(bytes);
+        this.cache.set(h, value);
+        if (this.cache.size > 1024) this.cache.delete(this.cache.keys().next().value as string);
+        return value;
+      })().finally(() => this.reading.delete(h));
+      this.reading.set(h, read);
+    }
+    return (await read) as T;
+  }
+  /** Pages wanted soon, asked for now (in the background): the read waits on them only if it gets there first. */
+  private readAhead(hashes: string[]): void {
+    for (const h of hashes) if (!this.cache.has(h) && !this.reading.has(h)) void this.getObject(h).catch(() => {});
   }
 
   /** The book's root, as the storage servers have it now (a new book: an empty one). */
@@ -319,6 +346,7 @@ export class PeerPigeonBook {
     for (let c = spot(tree.chunks, from, (x) => x.first); c < tree.chunks.length; c++) {
       const pages = (await this.getObject<{ pages: PageRef[] }>(tree.chunks[c].h)).pages;
       for (let p = c === spot(tree.chunks, from, (x) => x.first) ? spot(pages, from, (x) => x.first) : 0; p < pages.length; p++) {
+        this.readAhead(pages.slice(p + 1, p + 1 + READ_AHEAD).map((x) => x.h));
         const e = (await this.getObject<{ e: Entry[] }>(pages[p].h)).e;
         let i = 0;
         if (from) { const at = find(e, from); i = at >= 0 ? at : -at - 1; }
@@ -433,6 +461,11 @@ export class PeerPigeonBook {
     for await (const e of this.treeScan((await this.rootNow()).trees.d, range)) yield e as [string, T];
   }
 
+  /** Several entries' values at once (their pages read side by side), in the order asked. */
+  async getMany<T = unknown>(keys: string[]): Promise<(T | undefined)[]> {
+    return inLanes(keys.map(String), READ_LANES, (k) => this.get<T>(k));
+  }
+
   async set(key: string, value: unknown): Promise<void> { await this.setMany([[key, value]]); }
   async delete(key: string): Promise<void> { await this.setMany([[key, undefined]]); }
 
@@ -451,6 +484,7 @@ export class PeerPigeonBook {
       // Sorted, the last change to a key winning.
       const changes = await sortChanges(list);
       const root: Root = JSON.parse(JSON.stringify(await this.rootNow()));
+      if (root.search && root.trees.d.n && root.index !== 2) throw new Error('This book was made by an earlier version: import it again under a new name');
       const total = changes.length;
       let pagesWritten = 0;
       const index: Change[] = [];
@@ -473,7 +507,7 @@ export class PeerPigeonBook {
           if (value !== undefined) {
             doc ??= (root.nextDoc++).toString(36);
             const { terms, length } = wordsOf(value);
-            for (const [t, at] of terms) index.push([postingKey(t, doc), at]);
+            for (const [t, at] of terms) index.push([postingKey(t, doc), [length, ...at]]);
             index.push([docKey(doc), [key, length]], [keyKey(key), doc]);
             root.docs++; root.words += length;
           }
@@ -516,12 +550,17 @@ export class PeerPigeonBook {
 
     const tree = root.trees.i;
     /** A word's documents and where in each it is (a word's start: every word starting with it). */
+    const withLength = root.index === 2;
+    /** Each document's length, as its entries in the index give it (index 2). */
+    const lengths = new Map<string, number>();
     const postings = async (term: string, prefix: boolean): Promise<Map<string, number[]>> => {
       const out = new Map<string, number[]>();
       for await (const [k, v] of this.treeScan(tree, { prefix: prefix ? `t ${term}` : `t ${term} ` })) {
         const doc = k.slice(k.lastIndexOf(' ') + 1);
+        let at = v as number[];
+        if (withLength) { lengths.set(doc, at[0]); at = at.slice(1); }
         const had = out.get(doc);
-        if (had) had.push(...(v as number[])); else out.set(doc, [...(v as number[])]);
+        if (had) had.push(...at); else out.set(doc, [...at]);
       }
       return out;
     };
@@ -551,24 +590,33 @@ export class PeerPigeonBook {
     for (const doc of found) scored.push({ doc, tf: perClause.map((x) => x.tf.get(doc) ?? 0), df: perClause.map((x) => x.df) });
     const N = Math.max(1, root.docs);
     const avg = root.words / N || 1;
-    const results: { key: string; score: number }[] = [];
+    // An earlier book's index has no lengths: each document's, read (several pages at once).
+    if (!withLength) {
+      const ds = await inLanes(scored, READ_LANES, (x) => this.treeGet(tree, docKey(x.doc)) as Promise<[string, number] | undefined>);
+      scored.forEach((x, i) => { if (ds[i]) lengths.set(x.doc, ds[i]![1]); });
+    }
+    const ranked: { doc: string; score: number }[] = [];
     for (let i = 0; i < scored.length; i++) {
       const s = scored[i];
-      const d = (await this.treeGet(tree, docKey(s.doc))) as [string, number] | undefined;
-      if (!d) continue;
-      const len = d[1] || 1;
+      const len = lengths.get(s.doc) || 1;
       let score = 0;
       for (let j = 0; j < s.tf.length; j++) {
         const idf = Math.log(1 + (N - s.df[j] + 0.5) / (s.df[j] + 0.5));
         score += idf * (s.tf[j] * (BM25_K1 + 1)) / (s.tf[j] + BM25_K1 * (1 - BM25_B + BM25_B * len / avg));
       }
-      results.push({ key: d[0], score });
-      if (i % 1000 === 0) await turn();
+      ranked.push({ doc: s.doc, score });
+      if (i % 5000 === 0) await turn();
     }
-    results.sort((a, b) => b.score - a.score || (a.key < b.key ? -1 : 1));
-    const top = results.slice(0, limit);
-    const hits: BookHit<T>[] = [];
-    for (const r of top) hits.push(options.values === false ? r : { ...r, value: (await this.get<T>(r.key)) });
-    return { hits, total: results.length, ms: Date.now() - started };
+    // Best first; among equals, the document written first.
+    ranked.sort((a, b) => b.score - a.score || parseInt(a.doc, 36) - parseInt(b.doc, 36));
+    const top = ranked.slice(0, limit);
+    // Only the ones shown need their keys (and values): read several pages at once.
+    const keys = await inLanes(top, READ_LANES, async (r) => ((await this.treeGet(tree, docKey(r.doc))) as [string, number] | undefined)?.[0]);
+    const hits: BookHit<T>[] = top.map((r, i) => ({ key: keys[i] as string, score: r.score })).filter((h) => typeof h.key === 'string');
+    if (options.values !== false) {
+      const values = await inLanes(hits, READ_LANES, (h) => this.get<T>(h.key));
+      hits.forEach((h, i) => { h.value = values[i]; });
+    }
+    return { hits, total: ranked.length, ms: Date.now() - started };
   }
 }

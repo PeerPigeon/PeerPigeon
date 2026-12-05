@@ -1979,6 +1979,8 @@ declare class PeerPigeonBook {
     private root;
     /** Pages and chunks by hash: they never change, so once read they are kept (a few hundred at most). */
     private readonly cache;
+    /** Pages being read now: asked for twice, read once. */
+    private readonly reading;
     private writing;
     constructor(room: BookRoom, blobs: BookBlobs, options: BookOptions);
     private cryptoKey;
@@ -1987,6 +1989,8 @@ declare class PeerPigeonBook {
     private open;
     private putObject;
     private getObject;
+    /** Pages wanted soon, asked for now (in the background): the read waits on them only if it gets there first. */
+    private readAhead;
     /** The book's root, as the storage servers have it now (a new book: an empty one). */
     load(): Promise<this>;
     private rootNow;
@@ -2018,6 +2022,8 @@ declare class PeerPigeonBook {
     get<T = unknown>(key: string): Promise<T | undefined>;
     /** Entries in key order: between keys, or starting with a prefix. */
     range<T = unknown>(range?: BookRange): AsyncGenerator<[string, T]>;
+    /** Several entries' values at once (their pages read side by side), in the order asked. */
+    getMany<T = unknown>(keys: string[]): Promise<(T | undefined)[]>;
     set(key: string, value: unknown): Promise<void>;
     delete(key: string): Promise<void>;
     /**

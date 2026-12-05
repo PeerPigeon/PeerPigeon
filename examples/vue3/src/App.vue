@@ -2854,9 +2854,16 @@ export default {
       if (!this.book || !this.bookQuery.trim()) return;
       this.bookBusy = true; this.bookError = '';
       try {
-        const r = await this.book.search(this.bookQuery, { limit: 50 });
-        this.bookHits = r.hits;
+        // The keys first, best first; each one's text as its page arrives.
+        const book = this.book;
+        const r = await book.search(this.bookQuery, { limit: 50, values: false });
+        this.bookHits = r.hits.map((h) => ({ ...h, value: '…' }));
         this.bookResultNote = r.total ? `${r.total.toLocaleString()} found in ${r.ms} ms${r.total > r.hits.length ? `, the best ${r.hits.length} shown` : ''}.` : `Nothing found (${r.ms} ms).`;
+        const shown = this.bookHits;
+        await Promise.all(shown.map(async (h, i) => {
+          const value = await book.get(h.key).catch(() => undefined);
+          if (this.bookHits === shown) this.bookHits.splice(i, 1, { ...h, value });
+        }));
       } catch (e) { this.bookError = e?.message || String(e); } finally { this.bookBusy = false; }
     },
 
