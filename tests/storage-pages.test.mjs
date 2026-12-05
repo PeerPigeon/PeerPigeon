@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { PeerPigeonStorage, StorageServerLink, StorageServer, STORAGE_SERVER_ROLE } from '../dist/index.js';
 
-// A room's records kept in a book on the storage servers (book-storage.md): folded by any peer, listed
-// from the book plus only what the servers took after it, nobody's records removed, every rule as before.
+// A room's records kept in a pages store on the storage servers (pages-storage.md): folded by any peer, listed
+// from the pages store plus only what the servers took after it, nobody's records removed, every rule as before.
 
 function makeScope() {
   const nodes = new Map();
@@ -62,7 +62,7 @@ async function server(scope, id) {
 }
 const keys = (list) => list.map((r) => r.key).sort();
 
-test('a folded room lists the same, from its book and only what came after', async () => {
+test('a folded room lists the same, from its pages store and only what came after', async () => {
   const scope = makeScope();
   await server(scope, '1');
   const a = await peer(scope, 'a');
@@ -70,7 +70,7 @@ test('a folded room lists the same, from its book and only what came after', asy
   await settle();
   for (let i = 0; i < 300; i++) await a.storage.put('public', `n/${String(i).padStart(3, '0')}`, { i, text: `note ${i}` });
   await a.storage.put('public', 'gone', 'soon deleted');
-  // (A delete in the same millisecond as the put is missed by a peer that has the put: as before books.)
+  // (A delete in the same millisecond as the put is missed by a peer that has the put: as before the pages store.)
   await settle(5);
   await a.storage.delete('public', 'gone');
   await settle(100);
@@ -80,7 +80,7 @@ test('a folded room lists the same, from its book and only what came after', asy
 
   assert.equal(await a.storage.fold(true), 301, 'every key folded: 300 records and the delete that is all "gone" has now');
   await settle(50);
-  // Written after the fold: read as recent, along with the book.
+  // Written after the fold: read as recent, along with the pages store.
   await a.storage.put('public', 'n/000', { i: 0, text: 'changed after the fold' });
   await a.storage.put('public', 'n/new', { text: 'new after the fold' });
   await a.storage.delete('public', 'n/001');
@@ -131,7 +131,7 @@ test('two peers folding at once lose nothing, and user and frozen records keep t
   for (const p of [a, b, c]) { await p.storage.close(); await p.link.close(); }
 });
 
-test('an owned room: only its owner folds, readers list from its book, and erasing takes the book too', async () => {
+test('an owned room: only its owner folds, readers list from its pages store, and erasing takes it too', async () => {
   const { generateRandomPair } = await import('unsea');
   const owner = await generateRandomPair();
   const scope = makeScope();
@@ -149,16 +149,16 @@ test('an owned room: only its owner folds, readers list from its book, and erasi
   await settle();
   r2.link.listed = 0;
   assert.equal((await r2.storage.list('public')).length, 20);
-  assert.equal(r2.link.listed, 0, 'all of it from the book');
+  assert.equal(r2.link.listed, 0, 'all of it from the pages store');
   const room = a.storage['serverIds'].room;
-  assert.ok(await a.storage.eraseFromServers() >= 21, 'the records and the book\'s root');
+  assert.ok(await a.storage.eraseFromServers() >= 21, 'the records and the pages store\'s root');
   await settle(100);
   assert.equal((await a.link.listAt(hex('1'), room)).length, 0);
   for (const p of [a, reader, r2]) { await p.storage.close(); await p.link.close(); }
   await s.close();
 });
 
-test('a server from before (no `since`) still lists correctly: everything, merged with the book', async () => {
+test('a server from before (no `since`) still lists correctly: everything, merged with the pages store', async () => {
   const scope = makeScope();
   const s = await server(scope, '1');
   const a = await peer(scope, 'a');
@@ -179,7 +179,7 @@ test('a server from before (no `since`) still lists correctly: everything, merge
   for (const p of [a, b]) { await p.storage.close(); await p.link.close(); }
 });
 
-test("a folder that cheats: nobody's record forged, a write-once claim never in the book, a left-out record put back by its writer", async () => {
+test("a folder that cheats: nobody's record forged, a write-once claim never in the pages store, a left-out record put back by its writer", async () => {
   const { generateRandomPair } = await import('unsea');
   const alice = await generateRandomPair();
   const mallory = await generateRandomPair();
@@ -193,9 +193,9 @@ test("a folder that cheats: nobody's record forged, a write-once claim never in 
   await a.storage.put('public', 'note', 'by alice');
   await settle(100);
   // Mallory folds, but leaves Alice's profile out, signs a profile of her own as Alice's, and claims the name.
-  const book = await m.storage['roomBook']();
-  const setMany = book.setMany.bind(book);
-  book.setMany = async (changes) => {
+  const pages = await m.storage['roomPages']();
+  const setMany = pages.setMany.bind(pages);
+  pages.setMany = async (changes) => {
     const kept = changes.filter(([k]) => k !== 'user profile/alice');
     const forged = JSON.parse(JSON.stringify(changes.find(([k]) => k === 'public note')[1]));
     forged.space = 'user'; forged.key = 'profile/alice';
@@ -210,10 +210,10 @@ test("a folder that cheats: nobody's record forged, a write-once claim never in 
   await settle();
   assert.deepEqual((await r.storage.list('frozen')).map((x) => x.value), [{ owner: 'alice' }], 'the name is still Alice\'s');
   assert.equal((await r.storage.list('user')).find((x) => x.key === 'profile/alice')?.value?.who, undefined, 'no forged profile (and Alice\'s is hidden for now)');
-  // Alice's next round notices her profile isn't in the book as she has it, and writes it again.
+  // Alice's next round notices her profile isn't in the pages store as she has it, and writes it again.
   a.storage['healMarginMs'] = 0;
   a.storage['lastHeal'] = 0;
-  a.storage['bookReadAt'] = 0;
+  a.storage['pagesReadAt'] = 0;
   await settle(5);
   await a.storage.fold(false);
   await settle(100);
@@ -224,7 +224,7 @@ test("a folder that cheats: nobody's record forged, a write-once claim never in 
   for (const p of [a, m, r, r2]) { await p.storage.close(); await p.link.close(); }
 });
 
-test('a page at a time, in key order, from the book and what came after it', async () => {
+test('a page at a time, in key order, from the pages store and what came after it', async () => {
   const scope = makeScope();
   await server(scope, '1');
   const a = await peer(scope, 'a');
@@ -258,7 +258,7 @@ test('a page at a time, in key order, from the book and what came after it', asy
   for (const p of [a, b]) { await p.storage.close(); await p.link.close(); }
 });
 
-test("search a room's values: from its book's index and what came after it, or reading it all without one", async () => {
+test("search a room's values: from its pages store's index and what came after it, or reading it all without one", async () => {
   for (const indexed of [true, false]) {
     const scope = makeScope();
     await server(scope, '1');
@@ -274,8 +274,8 @@ test("search a room's values: from its book's index and what came after it, or r
     await settle(100);
     const b = await peer(scope, 'b', { search: indexed });
     await settle();
-    const stats = await (await b.storage['roomBook']()).stats();
-    assert.equal(stats.search, indexed, `the book is ${indexed ? '' : 'not '}indexed`);
+    const stats = await (await b.storage['roomPages']()).stats();
+    assert.equal(stats.search, indexed, `the pages store is ${indexed ? '' : 'not '}indexed`);
     const eagle = await b.storage.search('public', 'eagle');
     assert.deepEqual(eagle.map((h) => h.key).sort(), ['n/0', 'n/new'], 'after the fold too');
     const pigeon = await b.storage.search('public', 'pigeon', { limit: 100 });
@@ -289,7 +289,7 @@ test("search a room's values: from its book's index and what came after it, or r
   }
 });
 
-test("a room book's pages expire unless renewed; files never do; a room whose book went reads its records and folds anew", async () => {
+test("a room pages store's pages expire unless renewed; files never do; a room whose pages store went reads its records and folds anew", async () => {
   const scope = makeScope();
   const s = new StorageServer(scope.node(hex('1'), STORAGE_SERVER_ROLE), undefined, { pageDays: 7 });
   await s.start();
@@ -303,32 +303,32 @@ test("a room book's pages expire unless renewed; files never do; a room whose bo
   const file = new TextEncoder().encode('a file chunk, not a page');
   assert.ok(await a.link.putBlob(file) > 0);
   const day = 24 * 60 * 60 * 1000;
-  const pages = (await s['store'].blobs()).length;
-  assert.ok(pages >= 3, 'the book has pages and a file chunk');
+  const blobCount = (await s['store'].blobs()).length;
+  assert.ok(blobCount >= 3, 'the pages store has pages and a file chunk');
   assert.equal(await s.dropOldPages(Date.now() + 6 * day), 0, 'not yet');
   // Renewed (a reader opened the room): their time starts again.
-  await (await a.storage['roomBook']()).renew();
+  await (await a.storage['roomPages']()).renew();
   await settle(50);
   assert.equal(await s.dropOldPages(Date.now() + 6 * day), 0);
   // Nobody renews them for longer than pageDays: the pages go, the file's chunk stays.
   const dropped = await s.dropOldPages(Date.now() + 8 * day);
-  assert.equal(dropped, pages - 1);
+  assert.equal(dropped, blobCount - 1);
   assert.equal((await s['store'].blobs()).length, 1);
   assert.ok(await a.link.getBlob((await import('node:crypto')).createHash('sha256').update(file).digest('hex')));
-  // A new device lists the room from its records; the book noticed gone starts over and is folded anew.
+  // A new device lists the room from its records; the pages store, noticed gone, starts over and is folded anew.
   const b = await peer(scope, 'b');
   await settle();
-  b.storage['bookReadAt'] = 0;
+  b.storage['pagesReadAt'] = 0;
   assert.equal((await b.storage.list('public')).length, 40, 'every record, read from the servers');
-  const book = await b.storage['roomBook']();
-  await b.storage['renewBook'](book, true);
+  const pages = await b.storage['roomPages']();
+  await b.storage['renewPages'](pages, true);
   assert.equal(await b.storage.fold(true), 40, 'folded anew, all of it');
   await settle(100);
   const c = await peer(scope, 'c');
   await settle();
   c.link.listed = 0;
   assert.equal((await c.storage.list('public')).length, 40);
-  assert.equal(c.link.listed, 0, 'from the new book');
+  assert.equal(c.link.listed, 0, 'from the new pages store');
   for (const p of [a, b, c]) { await p.storage.close(); await p.link.close(); }
   await s.close();
 });

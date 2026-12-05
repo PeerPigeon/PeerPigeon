@@ -66,8 +66,8 @@ export interface ServerRecord {
   /** Write-once (frozen). */
   once?: boolean;
   /**
-   * When this server took it (its own clock, ms): a reader that has a room's book asks only for what came
-   * after the book was folded (list `since`), whatever clocks the writers keep.
+   * When this server took it (its own clock, ms): a reader that has a room's pages store asks only for what came
+   * after the pages store was folded (list `since`), whatever clocks the writers keep.
    */
   seen?: number;
   /** A user record's owner (its signing key): only writes it signs replace it. */
@@ -160,9 +160,9 @@ type Msg =
   | { pp: typeof PP; t: 'changed'; rec: Omit<ServerRecord, 'wh'> }
   | { pp: typeof PP; t: 'sync'; recs: ServerRecord[] }
   // A blob goes as base64 ('d'), or as bytes ('bytes': sent by sendBytes, to one that reads them).
-  // lease: a room book's page (book-storage.md): dropped when nobody renews it for the server's pageDays.
+  // lease: a room pages store's page (pages-storage.md): dropped when nobody renews it for the server's pageDays.
   | { pp: typeof PP; t: 'bput'; req?: string; addr: string; d?: string; bytes?: Uint8Array; lease?: 1 }
-  // Pages still in use (a room's book was read or folded): their time starts again.
+  // Pages still in use (a room's pages store was read or folded): their time starts again.
   | { pp: typeof PP; t: 'renew'; addrs: string[] }
   | { pp: typeof PP; t: 'back'; req: string; ok: boolean; bytes?: Uint8Array }
   // bin: the asker reads bytes (the answer may come as bytes).
@@ -839,7 +839,7 @@ export class StorageServerLink {
   }
 
   /**
-   * Room book pages still in use (by their content hash, as getBlob takes them): each of their servers
+   * Room pages-store pages still in use (by their content hash, as getBlob takes them): each of their servers
    * starts their time again. Pages put without a lease aren't affected.
    */
   async renewBlobs(hashes: string[]): Promise<void> {
@@ -1058,7 +1058,7 @@ export interface ServerRecordStore {
   blobs?(): Promise<string[]>;
   blobUsage?(): Promise<{ count: number; bytes: number }>;
   /**
-   * Blobs that expire (a room book's pages): `at` is when each was put or last renewed. A blob put once
+   * Blobs that expire (a room pages store's pages): `at` is when each was put or last renewed. A blob put once
    * without a lease is kept for good (another use of the same bytes). A store without these keeps every
    * blob for good.
    */
@@ -1156,9 +1156,9 @@ export interface StatsPass { by: string; until: number; gsig: string }
 
 export interface StorageServerOptions {
   /**
-   * How many days a room book's page is kept after it was last put or renewed (7 by default). Readers and
-   * folders renew the pages of the books they use; a room whose book went is read from its records, and
-   * its next fold makes a new book. Other blobs (files, media) are kept for good.
+   * How many days a room pages store's page is kept after it was last put or renewed (7 by default). Readers and
+   * folders renew the pages of the pages stores they use; a room whose pages store went is read from its records, and
+   * its next fold makes a new pages store. Other blobs (files, media) are kept for good.
    */
   pageDays?: number;
   /**
@@ -1252,7 +1252,7 @@ export class StorageServer {
     (this.sweeper as { unref?: () => void }).unref?.();
   }
 
-  /** Room book pages nobody renewed for pageDays: dropped. Resolves with how many. */
+  /** Room pages-store pages nobody renewed for pageDays: dropped. Resolves with how many. */
   async dropOldPages(now = Date.now()): Promise<number> {
     if (!this.store.dropExpiredBlobs) return 0;
     const days = Number(this.options.pageDays ?? 7);

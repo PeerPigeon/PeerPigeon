@@ -3,7 +3,7 @@ import test from 'node:test';
 import { createHash } from 'node:crypto';
 import { readFileSync, existsSync } from 'node:fs';
 
-import { PeerPigeonBook, bookWords } from '../dist/index.js';
+import { PeerPigeonPages, pagesWords } from '../dist/index.js';
 
 /** Blobs as the storage servers keep them (by SHA-256 of the bytes), and one room's records. */
 function mesh() {
@@ -23,8 +23,8 @@ function mesh() {
     records,
   };
 }
-/** The same book as another device opens it: nothing shared but what is on the mesh. */
-const reopen = (m, options) => new PeerPigeonBook(m.room, m.blobs, options).load();
+/** The same pages store as another device opens it: nothing shared but what is on the mesh. */
+const reopen = (m, options) => new PeerPigeonPages(m.room, m.blobs, options).load();
 
 const odd = [
   '', ' ', ':', '|', '"', '\\', 'a:b|c"d', 'line\nbreak', 'tab\there', '🐦 pigeon', '中文 键', 'café', 'café',
@@ -35,14 +35,14 @@ const values = [null, true, false, 0, -1.5, 1e21, '', 'text | with : seps "quote
 test('any key and any value come back, on another device, plain and encrypted', async () => {
   for (const passphrase of ['', 'correct horse']) {
     const m = mesh();
-    const book = await reopen(m, { name: 'odd', passphrase, pageBytes: 4096 });
+    const pages = await reopen(m, { name: 'odd', passphrase, pageBytes: 4096 });
     const want = new Map();
     for (let i = 0; i < 3000; i++) {
       const key = i < odd.length ? odd[i] : `${odd[i % odd.length]}#${i}|${String.fromCodePoint(0x4e00 + (i % 200))}:${i % 7}`;
       const value = values[i % values.length];
       want.set(key, value);
     }
-    await book.setMany([...want]);
+    await pages.setMany([...want]);
     const other = await reopen(m, { name: 'odd', passphrase });
     for (const [k, v] of want) assert.deepEqual(await other.get(k), v, `key ${JSON.stringify(k)}`);
     assert.equal(await other.get('not there'), undefined);
@@ -63,7 +63,7 @@ test('any key and any value come back, on another device, plain and encrypted', 
     if (passphrase) {
       // Nothing readable leaves the device: no key or value text in any blob or in the root.
       const all = [...m.stored.values()].map((b) => Buffer.from(b).toString('latin1')).join('') + JSON.stringify([...m.records.values()]);
-      for (const t of ['John 3:16', 'quoted', 'deep', 'pigeon', 'peerpigeon-book']) assert.ok(!all.includes(t), `"${t}" is not in what is stored`);
+      for (const t of ['John 3:16', 'quoted', 'deep', 'pigeon', 'peerpigeon-pages']) assert.ok(!all.includes(t), `"${t}" is not in what is stored`);
       await assert.rejects(reopen(m, { name: 'odd', passphrase: 'wrong' }).then((b) => b.get('John 3:16')), /passphrase/);
       await assert.rejects(reopen(m, { name: 'odd' }), /encrypted/);
     }
@@ -72,27 +72,27 @@ test('any key and any value come back, on another device, plain and encrypted', 
 
 test('changes and deletes, and search follows them', async () => {
   const m = mesh();
-  const book = await reopen(m, { name: 'notes', pageBytes: 4096 });
-  await book.setMany({ a: 'The quick brown fox', b: { title: 'Lazy dog', body: ['jumps', 'over'] }, c: 'Café au lait, crème brûlée', d: '东京 是 日本 的 首都' });
-  assert.deepEqual((await book.search('fox')).hits.map((h) => h.key), ['a']);
-  assert.deepEqual((await book.search('dog jumps')).hits.map((h) => h.key), ['b']);
-  assert.deepEqual((await book.search('cafe creme')).hits.map((h) => h.key), ['c'], 'accents do not matter');
-  assert.deepEqual((await book.search('CAFÉ')).hits.map((h) => h.key), ['c'], 'nor case');
-  assert.deepEqual((await book.search('东京')).hits.map((h) => h.key), ['d']);
-  assert.deepEqual((await book.search('qu*')).hits.map((h) => h.key), ['a'], 'a word’s start');
-  assert.deepEqual((await book.search('"brown fox"')).hits.map((h) => h.key), ['a']);
-  assert.deepEqual((await book.search('"fox brown"')).hits.map((h) => h.key), [], 'a phrase in its order');
-  assert.deepEqual((await book.search('"dog jumps"')).hits.map((h) => h.key), [], 'not across two pieces of text');
-  await book.set('a', 'A slow red fox');
-  assert.deepEqual((await book.search('quick')).hits.map((h) => h.key), [], 'the old words are gone');
-  assert.deepEqual((await book.search('slow fox')).hits.map((h) => h.key), ['a']);
-  await book.delete('b');
-  assert.equal(await book.get('b'), undefined);
-  assert.deepEqual((await book.search('dog')).hits, []);
+  const pages = await reopen(m, { name: 'notes', pageBytes: 4096 });
+  await pages.setMany({ a: 'The quick brown fox', b: { title: 'Lazy dog', body: ['jumps', 'over'] }, c: 'Café au lait, crème brûlée', d: '东京 是 日本 的 首都' });
+  assert.deepEqual((await pages.search('fox')).hits.map((h) => h.key), ['a']);
+  assert.deepEqual((await pages.search('dog jumps')).hits.map((h) => h.key), ['b']);
+  assert.deepEqual((await pages.search('cafe creme')).hits.map((h) => h.key), ['c'], 'accents do not matter');
+  assert.deepEqual((await pages.search('CAFÉ')).hits.map((h) => h.key), ['c'], 'nor case');
+  assert.deepEqual((await pages.search('东京')).hits.map((h) => h.key), ['d']);
+  assert.deepEqual((await pages.search('qu*')).hits.map((h) => h.key), ['a'], 'a word’s start');
+  assert.deepEqual((await pages.search('"brown fox"')).hits.map((h) => h.key), ['a']);
+  assert.deepEqual((await pages.search('"fox brown"')).hits.map((h) => h.key), [], 'a phrase in its order');
+  assert.deepEqual((await pages.search('"dog jumps"')).hits.map((h) => h.key), [], 'not across two pieces of text');
+  await pages.set('a', 'A slow red fox');
+  assert.deepEqual((await pages.search('quick')).hits.map((h) => h.key), [], 'the old words are gone');
+  assert.deepEqual((await pages.search('slow fox')).hits.map((h) => h.key), ['a']);
+  await pages.delete('b');
+  assert.equal(await pages.get('b'), undefined);
+  assert.deepEqual((await pages.search('dog')).hits, []);
   const other = await reopen(m, { name: 'notes' });
   assert.deepEqual((await other.search('fox')).hits.map((h) => [h.key, h.value]), [['a', 'A slow red fox']]);
   assert.equal((await other.stats()).entries, 3);
-  assert.deepEqual(bookWords('Don’t STOP, naïve café!'), ['don’t', 'stop', 'naive', 'cafe']);
+  assert.deepEqual(pagesWords('Don’t STOP, naïve café!'), ['don’t', 'stop', 'naive', 'cafe']);
 });
 
 // The KJV as one JSON file (KJV_JSON=…): a large real book to import and search; skipped without it.
@@ -103,15 +103,15 @@ test('the whole KJV: import without blocking, then look up and search', { skip: 
   for (const b of kjv.books) for (const c of b.chapters) for (const v of c.verses) entries.push([`${b.book} ${c.chapter}:${v.verse}`, v.text]);
   for (const passphrase of ['', 'kjv secret']) {
     const m = mesh();
-    const book = await reopen(m, { name: 'kjv', passphrase });
+    const pages = await reopen(m, { name: 'kjv', passphrase });
     // The longest time the event loop was held while importing.
     let last = Date.now(), worst = 0;
     const tick = setInterval(() => { const now = Date.now(); worst = Math.max(worst, now - last); last = now; }, 5);
     const t0 = Date.now();
-    await book.setMany(entries);
+    await pages.setMany(entries);
     clearInterval(tick);
     const took = Date.now() - t0;
-    const s = await book.stats();
+    const s = await pages.stats();
     console.log(`  ${passphrase ? 'encrypted' : 'plain'}: ${entries.length} verses in ${took} ms; ${s.pages} pages, ${s.indexEntries} index entries in ${s.indexPages} pages; longest hold ${worst} ms`);
     assert.equal(s.entries, 31102);
     assert.ok(worst < 100, `the page is never held long (${worst} ms)`);

@@ -108,8 +108,8 @@ interface ServerRecord {
     /** Write-once (frozen). */
     once?: boolean;
     /**
-     * When this server took it (its own clock, ms): a reader that has a room's book asks only for what came
-     * after the book was folded (list `since`), whatever clocks the writers keep.
+     * When this server took it (its own clock, ms): a reader that has a room's pages store asks only for what came
+     * after the pages store was folded (list `since`), whatever clocks the writers keep.
      */
     seen?: number;
     /** A user record's owner (its signing key): only writes it signs replace it. */
@@ -318,7 +318,7 @@ declare class StorageServerLink {
         lease?: boolean;
     }): Promise<number>;
     /**
-     * Room book pages still in use (by their content hash, as getBlob takes them): each of their servers
+     * Room pages-store pages still in use (by their content hash, as getBlob takes them): each of their servers
      * starts their time again. Pages put without a lease aren't affected.
      */
     renewBlobs(hashes: string[]): Promise<void>;
@@ -385,7 +385,7 @@ interface ServerRecordStore {
         bytes: number;
     }>;
     /**
-     * Blobs that expire (a room book's pages): `at` is when each was put or last renewed. A blob put once
+     * Blobs that expire (a room pages store's pages): `at` is when each was put or last renewed. A blob put once
      * without a lease is kept for good (another use of the same bytes). A store without these keeps every
      * blob for good.
      */
@@ -457,9 +457,9 @@ interface StatsPass {
 }
 interface StorageServerOptions {
     /**
-     * How many days a room book's page is kept after it was last put or renewed (7 by default). Readers and
-     * folders renew the pages of the books they use; a room whose book went is read from its records, and
-     * its next fold makes a new book. Other blobs (files, media) are kept for good.
+     * How many days a room pages store's page is kept after it was last put or renewed (7 by default). Readers and
+     * folders renew the pages of the pages stores they use; a room whose pages store went is read from its records, and
+     * its next fold makes a new pages store. Other blobs (files, media) are kept for good.
      */
     pageDays?: number;
     /**
@@ -531,7 +531,7 @@ declare class StorageServer {
     /** Called with each record this server takes (a write, or one handed to it). */
     onRecord(listener: (rec: ServerRecord) => void): void;
     start(): Promise<void>;
-    /** Room book pages nobody renewed for pageDays: dropped. Resolves with how many. */
+    /** Room pages-store pages nobody renewed for pageDays: dropped. Resolves with how many. */
     dropOldPages(now?: number): Promise<number>;
     /** The server's numbers to those following them, when they changed. */
     private sendStats;
@@ -1228,19 +1228,19 @@ interface StorageOptions extends StorageSyncOptions {
         priv: string;
     } | null;
     /**
-     * With storage servers: the room's records are also kept in a book (src/book.ts, book-storage.md), and a
-     * reader lists the book and only what the servers took after it, not every record. Any peer in the room
-     * folds the records written since into the book now and then (`records` of them, or `everyMs` after the
+     * With storage servers: the room's records are also kept in a pages store (src/pages.ts, pages-storage.md), and a
+     * reader lists the pages store and only what the servers took after it, not every record. Any peer in the room
+     * folds the records written since into the pages store now and then (`records` of them, or `everyMs` after the
      * last fold, whichever first; by default 200 and 5 minutes). Nobody's records are removed from the
-     * servers by a fold. false: this peer never folds (it still reads the book).
+     * servers by a fold. false: this peer never folds (it still reads the pages store).
      */
     fold?: false | {
         records?: number;
         everyMs?: number;
     };
     /**
-     * With storage servers: index the room's book for search (search()) when this peer starts it. The
-     * first book of a room decides; a room without an indexed book is searched by reading it all, as list().
+     * With storage servers: index the room's pages store for search (search()) when this peer starts it. The
+     * first pages store of a room decides; a room without an indexed pages store is searched by reading it all, as list().
      */
     search?: boolean;
 }
@@ -1317,16 +1317,16 @@ declare class PeerPigeonStorage {
     private serversWait;
     private serversWaitDone;
     private migrating;
-    /** The room's book (book-storage.md): its records as last folded, and when each server had taken them. */
-    private book;
-    private bookSeen;
-    private bookReadAt;
-    private bookReading;
+    /** The room's pages store (pages-storage.md): its records as last folded, and when each server had taken them. */
+    private pages;
+    private pagesSeen;
+    private pagesReadAt;
+    private pagesReading;
     /** What the next root written says each server's time was (set by a fold just before it writes). */
     private foldSeen;
-    /** Book entries already checked: whether each may be read. */
+    /** Pages store entries already checked: whether each may be read. */
     private readonly checkedEntries;
-    /** How much older than the book a record must be to count as left out of it (clocks differ). */
+    /** How much older than the pages store a record must be to count as left out of it (clocks differ). */
     private readonly searchOption;
     private healMarginMs;
     private healEveryMs;
@@ -1373,8 +1373,8 @@ declare class PeerPigeonStorage {
     list(space: StorageSpace): Promise<StorageRecord[]>;
     /**
      * A space's records a page at a time, in key order: those after `after` (a key), at most `limit`.
-     * With the room's book (book-storage.md) only that page's book pages are read, plus what the servers
-     * took after the book; without one, the whole space is read, as list() does. next: the key to ask
+     * With the room's pages store (pages-storage.md) only the pages-store pages that page needs are read, plus what the servers
+     * took after the pages store; without one, the whole space is read, as list() does. next: the key to ask
      * after for the following page, or null at the end.
      */
     listPage(space: StorageSpace, options?: {
@@ -1386,13 +1386,13 @@ declare class PeerPigeonStorage {
     }>;
     /**
      * Full text search over a space's values: words in any order, "a phrase", a word's start (lov*). Best
-     * first. Uses the room's book's index where the room has one (search: true), and reads the rest:
-     * what the servers took after the book, and, for a room without an indexed book, everything.
+     * first. Uses the room's pages store's index where the room has one (search: true), and reads the rest:
+     * what the servers took after the pages store, and, for a room without an indexed pages store, everything.
      */
     search<T = unknown>(space: StorageSpace, query: string, options?: {
         limit?: number;
     }): Promise<StorageSearchHit<T>[]>;
-    /** The newest change to each of a space's keys that the servers took after the room's book. */
+    /** The newest change to each of a space's keys that the servers took after the room's pages store. */
     private recentOf;
     /** A record as list() gives it. */
     private recordOf;
@@ -1464,41 +1464,41 @@ declare class PeerPigeonStorage {
     private readFromServers;
     /** The records of a space the room's servers keep, decrypted (not kept here). */
     private listFromServers;
-    /** Where the room's book's root is kept on the servers: a slot and space of its own, apart from records. */
-    private bookSlot;
-    /** The book's root as a record on the servers, sealed for the room like records are. */
-    private bookRoom;
-    /** The room's book as the servers have it now (read again at most every two seconds), or null. */
-    private roomBook;
+    /** Where the room's pages store's root is kept on the servers: a slot and space of its own, apart from records. */
+    private pagesSlot;
+    /** The pages store's root as a record on the servers, sealed for the room like records are. */
+    private pagesRoom;
+    /** The room's pages store as the servers have it now (read again at most every two seconds), or null. */
+    private roomPages;
     /**
-     * Once a day from here: the book's pages renewed on the servers (they drop pages nobody renews). A book
+     * Once a day from here: the pages store's pages renewed on the servers (they drop pages nobody renews). A pages store
      * whose pages are gone starts again: read from the records until the next fold, which makes it anew.
      */
-    private renewBook;
+    private renewPages;
     /** Folds now and then while the room's servers are linked (a random wait first, so peers don't all at once). */
     private scheduleFold;
     /**
-     * Folds the records the room's servers took since the book was last folded into the book: the newest
+     * Folds the records the room's servers took since the pages store was last folded into it: the newest
      * change to each key, each kept as it is (with its signature), so the fold can't change anybody's.
      * Done when there are `records` of them, or `everyMs` after the last fold (force: now). Removes nothing
      * from the servers. Resolves with how many were folded, or null when there was nothing to do.
      */
     fold(force?: boolean): Promise<number | null>;
     /**
-     * Whether a book entry may be read as a record: signed by whoever may write it (its owner for a user
+     * Whether a pages store entry may be read as a record: signed by whoever may write it (its owner for a user
      * record, the room's owner in an owned room), as a change from a peer must be. A signed room takes no
      * unsigned entry. Checked once for each signature.
      */
-    private bookEntryOk;
+    private pagesEntryOk;
     /**
      * A fold by someone else may have left out a record this node wrote, or put an older one in its place:
-     * readers would then not see it (they ask the servers only for what came after the book). Once an hour
+     * readers would then not see it (they ask the servers only for what came after the pages store). Once an hour
      * (and on the first fold here), every record of the room's servers that this node signed, and that the
-     * book doesn't have as it is, is written again, so the servers take it as new and every reader lists it.
+     * pages store doesn't have as it is, is written again, so the servers take it as new and every reader lists it.
      */
     private healOwn;
-    /** Whether the book was folded after this time (a record written before it should be in it). */
-    private bookHasPassed;
+    /** Whether the pages store was folded after this time (a record written before it should be in it). */
+    private pagesHasPassed;
     private foldNow;
     /**
      * The room's servers came up: everything kept here (but private) goes to
@@ -2054,8 +2054,8 @@ declare class FileShares {
     private emit;
 }
 
-/** Where a book's pages live (StorageServerLink): blobs named by their SHA-256. */
-interface BookBlobs {
+/** Where a pages store's pages live (StorageServerLink): blobs named by their SHA-256. */
+interface PagesBlobs {
     putBlob(bytes: Uint8Array, options?: {
         lease?: boolean;
     }): Promise<number>;
@@ -2063,8 +2063,8 @@ interface BookBlobs {
     /** Pages put with a lease, still in use: the servers start their time again. */
     renewBlobs?(hashes: string[]): Promise<void>;
 }
-/** Where a book's root lives (a PeerPigeonStorage room). */
-interface BookRoom {
+/** Where a pages store's root lives (a PeerPigeonStorage room). */
+interface PagesRoom {
     put(space: 'public', key: string, value: unknown, options?: {
         waitForServers?: boolean;
     }): Promise<unknown>;
@@ -2075,10 +2075,10 @@ interface BookRoom {
         value: unknown;
     } | null>;
 }
-interface BookOptions {
-    /** The book's name (with the passphrase, it makes the key). */
+interface PagesOptions {
+    /** The pages store's name (with the passphrase, it makes the key). */
     name: string;
-    /** Encrypt the book with this passphrase (every device that reads it needs it). */
+    /** Encrypt the pages store with this passphrase (every device that reads it needs it). */
     passphrase?: string;
     /**
      * Or encrypt it with a secret that is already long and random (a storage room's): its key is made from
@@ -2090,14 +2090,14 @@ interface BookOptions {
     /** Index text for search: true by default. */
     search?: boolean;
     /**
-     * Pages that expire on the servers unless renewed (renew()): for a book whose entries are kept apart
-     * too, as a storage room's are. A book that is its entries' only copy keeps its pages for good.
+     * Pages that expire on the servers unless renewed (renew()): for a pages store whose entries are kept apart
+     * too, as a storage room's are. A pages store that is its entries' only copy keeps its pages for good.
      */
     lease?: boolean;
     /** What of an entry is indexed for search (by default, the whole value): its text is found anywhere in it. */
     text?: (key: string, value: unknown) => unknown;
 }
-interface BookRange {
+interface PagesRange {
     /** Keys from this one (included) ... */
     gte?: string;
     /** ... or after this one. */
@@ -2110,26 +2110,26 @@ interface BookRange {
     prefix?: string;
     limit?: number;
 }
-interface BookHit<T = unknown> {
+interface PagesHit<T = unknown> {
     key: string;
     score: number;
     value?: T;
 }
-interface BookSearchResult<T = unknown> {
-    hits: BookHit<T>[];
+interface PagesSearchResult<T = unknown> {
+    hits: PagesHit<T>[];
     total: number;
     ms: number;
 }
-interface BookProgress {
+interface PagesProgress {
     done: number;
     total: number;
     stage: 'reading' | 'indexing' | 'writing';
 }
 /** A word as it is indexed and searched: lower case, no accents, compatible forms folded (ﬁ: fi). */
-declare function bookTerm(word: string): string;
+declare function pagesTerm(word: string): string;
 /** The words of a text, as indexed. */
-declare function bookWords(text: string): string[];
-declare class PeerPigeonBook {
+declare function pagesWords(text: string): string[];
+declare class PeerPigeonPages {
     readonly name: string;
     readonly encrypted: boolean;
     private readonly room;
@@ -2147,7 +2147,7 @@ declare class PeerPigeonBook {
     private writing;
     private readonly textOf;
     private readonly lease;
-    constructor(room: BookRoom, blobs: BookBlobs, options: BookOptions);
+    constructor(room: PagesRoom, blobs: PagesBlobs, options: PagesOptions);
     private cryptoKey;
     /** What leaves this device: the JSON, or (with a passphrase) its ciphertext with its IV in front. */
     private seal;
@@ -2156,17 +2156,17 @@ declare class PeerPigeonBook {
     private getObject;
     /** Pages wanted soon, asked for now (in the background): the read waits on them only if it gets there first. */
     private readAhead;
-    /** The book's root, as the storage servers have it now (a new book: an empty one). */
+    /** The pages store's root, as the storage servers have it now (a new pages store: an empty one). */
     load(): Promise<this>;
     /**
-     * Every page and chunk the book's root names, renewed on the servers (a book with a lease): resolves
+     * Every page and chunk the pages store's root names, renewed on the servers (a pages store with a lease): resolves
      * with how many. Whether they could all be read is checked too: false when one is gone.
      */
     renew(): Promise<{
         renewed: number;
         whole: boolean;
     }>;
-    /** Starts the book again, empty (its pages gone from the servers): written by the next change. */
+    /** Starts the pages store again, empty (its pages gone from the servers): written by the next change. */
     startOver(): void;
     private rootNow;
     private saveRoot;
@@ -2183,7 +2183,7 @@ declare class PeerPigeonBook {
     private treeApply;
     /** One write at a time: each starts from the root the last one left. */
     private serial;
-    /** How big the book is. */
+    /** How big the pages store is. */
     stats(): Promise<{
         entries: number;
         pages: number;
@@ -2196,7 +2196,7 @@ declare class PeerPigeonBook {
     /** One entry's value (undefined: no such key). */
     get<T = unknown>(key: string): Promise<T | undefined>;
     /** Entries in key order: between keys, or starting with a prefix. */
-    range<T = unknown>(range?: BookRange): AsyncGenerator<[string, T]>;
+    range<T = unknown>(range?: PagesRange): AsyncGenerator<[string, T]>;
     /** Several entries' values at once (their pages read side by side), in the order asked. */
     getMany<T = unknown>(keys: string[]): Promise<(T | undefined)[]>;
     set(key: string, value: unknown): Promise<void>;
@@ -2205,7 +2205,7 @@ declare class PeerPigeonBook {
      * Many entries at once (an import): [key, value] pairs, or an object of them; a value of undefined
      * deletes its key. Much faster than one at a time: each page is written once.
      */
-    setMany(entries: Iterable<[string, unknown]> | Record<string, unknown>, onProgress?: (p: BookProgress) => void): Promise<{
+    setMany(entries: Iterable<[string, unknown]> | Record<string, unknown>, onProgress?: (p: PagesProgress) => void): Promise<{
         written: number;
         pages: number;
     }>;
@@ -2216,7 +2216,7 @@ declare class PeerPigeonBook {
     search<T = unknown>(query: string, options?: {
         limit?: number;
         values?: boolean;
-    }): Promise<BookSearchResult<T>>;
+    }): Promise<PagesSearchResult<T>>;
 }
 
 /** Payload type of a signaling envelope carried inside a gossip direct frame. */
@@ -3031,11 +3031,11 @@ declare class PeerPigeonNode {
     /** This node's link to the storage servers (null with storage off, or storage.servers false). */
     get storageServers(): StorageServerLink | null;
     /**
-     * A book (src/book.ts): a sorted key/value store of any size with full text search, its pages kept on
-     * the storage servers. name: which book (every device that opens the name opens the same book);
+     * A pages store (src/pages.ts): a sorted key/value store of any size with full text search, its pages kept on
+     * the storage servers. name: which pages store (every device that opens the name opens the same one);
      * passphrase: encrypt it on this device (readers need the same one). Needs storage servers.
      */
-    openBook(name: string, options?: Omit<BookOptions, 'name'>): Promise<PeerPigeonBook>;
+    openPages(name: string, options?: Omit<PagesOptions, 'name'>): Promise<PeerPigeonPages>;
     /**
      * A node in the storage servers' scope, on the same relays as this one: for
      * a server (role 'storage', dialing other servers) or a peer's link to them.
@@ -3050,4 +3050,4 @@ declare class PeerPigeonNode {
     private emit;
 }
 
-export { APPS_ROOM, BLOB_SWARM_TYPE, type BookBlobs, type BookHit, type BookOptions, type BookProgress, type BookRange, type BookRoom, type BookSearchResult, type CecrConfigSnapshot, type CecrMembershipRecordSnapshot, type CecrOverlaySnapshot, type CecrStateSnapshot, DEFAULT_CLOSE_SIGNALING_RELAY_COUNT, DEFAULT_SIGNALING_SERVERS, type DaySummary, type EncryptedBroadcastPayload, type EncryptedDirectPayload, type FileDownload, FileShares, type GossipAggregateDeliveryStatus, type GossipBroadcastOptions, type GossipDeliveryStatus, type GossipMessage, GossipProtocol, type GossipProtocolOptions, type GossipStats, type HourSummary, IndexedDbBlobCache, MAX_BLOB_BYTES, MESH_SIGNAL_PAYLOAD_TYPE, type MediaPublishOptions, type MediaStats, type MediaStreamInfo, MediaStreams, MemoryBlobCache, MemoryRoomStatsStore, MemoryServerRecordStore, type MinuteSample, NEGOTIATION_ACTIVE_ICE_DEADLINE_MS, NEGOTIATION_DEAD_TRANSPORT_DEADLINE_MS, NEGOTIATION_OFFER_DEADLINE_MS, PartialMesh, type PartialMeshConfig, type PartialMeshEvents, type PartialMeshRuntimeConfig, type PeerCapacityAdvertisement, type PeerCapacitySnapshot, type PeerConnection, type PeerGraphEdge, type PeerGraphNode, type PeerGraphSnapshot, PeerPigeonBook, type PeerPigeonCryptoEvents, type PeerPigeonCryptoOptions, PeerPigeonCryptoProtocol, type PeerPigeonKeyPair, PeerPigeonNode, type PeerPigeonNodeEvents, type PeerPigeonNodeMessage, type PeerPigeonNodeOptions, type PeerPigeonNodeStorageOptions, PeerPigeonStorage, type PeerPublicKey, RELAY_CANDIDATES, RELAY_SCORE_STORAGE_KEY, RELAY_SWITCH_MARGIN, RELAY_VIRTUAL_IDS, type RelayInfo, type RelayKind, type RelayMeasurement, RelayScoreBook, type RoomCipher, type RoomHistory, type RoomNow, RoomStats, type RoomStatsPoint, type RoomStatsStore, STORAGE_REPLICAS, STORAGE_SERVER_NETWORK, STORAGE_SERVER_ROLE, STORAGE_SERVER_ROOM, type ServerRecord, type ServerRecordStore, type SharedFileInfo, type SharedRelayScore, type SignalingRelayCandidate, type StatsPass, type StorageChangeOrigin, type StorageEvents, type StorageOptions, type StoragePutOptions, type StorageRecord, type StorageRetrieveOptions, type StorageSearchHit, StorageServer, StorageServerLink, type StorageServerOptions, type StorageServerStats, type StorageSpace, type StorageSyncFilterContext, type StorageSyncOptions, type StorageUnsubscribe, blobAddress, bookTerm, bookWords, chooseRelays, PartialMesh as default, directRelaySupported, discoverClosestSignalingServer, discoverClosestSignalingServers, discoverSignalingRelays, grantText, isHealthy, isMeshSignalPayload, openBlob, ownedRoomOf, packPoints, rankSignalingServersByDistance, reachableFromThisPage, relayDisplayName, relayNameOf, relayScore, revokeText, roomRoutingKey, sealBlob, selectClosestSignalingServer, sha1Hex, statsText, unpackPoints, validRoom, visitorOf };
+export { APPS_ROOM, BLOB_SWARM_TYPE, type CecrConfigSnapshot, type CecrMembershipRecordSnapshot, type CecrOverlaySnapshot, type CecrStateSnapshot, DEFAULT_CLOSE_SIGNALING_RELAY_COUNT, DEFAULT_SIGNALING_SERVERS, type DaySummary, type EncryptedBroadcastPayload, type EncryptedDirectPayload, type FileDownload, FileShares, type GossipAggregateDeliveryStatus, type GossipBroadcastOptions, type GossipDeliveryStatus, type GossipMessage, GossipProtocol, type GossipProtocolOptions, type GossipStats, type HourSummary, IndexedDbBlobCache, MAX_BLOB_BYTES, MESH_SIGNAL_PAYLOAD_TYPE, type MediaPublishOptions, type MediaStats, type MediaStreamInfo, MediaStreams, MemoryBlobCache, MemoryRoomStatsStore, MemoryServerRecordStore, type MinuteSample, NEGOTIATION_ACTIVE_ICE_DEADLINE_MS, NEGOTIATION_DEAD_TRANSPORT_DEADLINE_MS, NEGOTIATION_OFFER_DEADLINE_MS, type PagesBlobs, type PagesHit, type PagesOptions, type PagesProgress, type PagesRange, type PagesRoom, type PagesSearchResult, PartialMesh, type PartialMeshConfig, type PartialMeshEvents, type PartialMeshRuntimeConfig, type PeerCapacityAdvertisement, type PeerCapacitySnapshot, type PeerConnection, type PeerGraphEdge, type PeerGraphNode, type PeerGraphSnapshot, type PeerPigeonCryptoEvents, type PeerPigeonCryptoOptions, PeerPigeonCryptoProtocol, type PeerPigeonKeyPair, PeerPigeonNode, type PeerPigeonNodeEvents, type PeerPigeonNodeMessage, type PeerPigeonNodeOptions, type PeerPigeonNodeStorageOptions, PeerPigeonPages, PeerPigeonStorage, type PeerPublicKey, RELAY_CANDIDATES, RELAY_SCORE_STORAGE_KEY, RELAY_SWITCH_MARGIN, RELAY_VIRTUAL_IDS, type RelayInfo, type RelayKind, type RelayMeasurement, RelayScoreBook, type RoomCipher, type RoomHistory, type RoomNow, RoomStats, type RoomStatsPoint, type RoomStatsStore, STORAGE_REPLICAS, STORAGE_SERVER_NETWORK, STORAGE_SERVER_ROLE, STORAGE_SERVER_ROOM, type ServerRecord, type ServerRecordStore, type SharedFileInfo, type SharedRelayScore, type SignalingRelayCandidate, type StatsPass, type StorageChangeOrigin, type StorageEvents, type StorageOptions, type StoragePutOptions, type StorageRecord, type StorageRetrieveOptions, type StorageSearchHit, StorageServer, StorageServerLink, type StorageServerOptions, type StorageServerStats, type StorageSpace, type StorageSyncFilterContext, type StorageSyncOptions, type StorageUnsubscribe, blobAddress, chooseRelays, PartialMesh as default, directRelaySupported, discoverClosestSignalingServer, discoverClosestSignalingServers, discoverSignalingRelays, grantText, isHealthy, isMeshSignalPayload, openBlob, ownedRoomOf, packPoints, pagesTerm, pagesWords, rankSignalingServersByDistance, reachableFromThisPage, relayDisplayName, relayNameOf, relayScore, revokeText, roomRoutingKey, sealBlob, selectClosestSignalingServer, sha1Hex, statsText, unpackPoints, validRoom, visitorOf };

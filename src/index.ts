@@ -37,8 +37,8 @@ export { sha1Hex } from './sha1.js';
 export { MediaStreams, type MediaPublishOptions, type MediaStreamInfo, type MediaStats } from './media.js';
 import { MediaStreams } from './media.js';
 export { FileShares, type SharedFileInfo, type FileDownload } from './files.js';
-export { PeerPigeonBook, bookWords, bookTerm, type BookOptions, type BookRange, type BookHit, type BookSearchResult, type BookProgress, type BookBlobs, type BookRoom } from './book.js';
-import { PeerPigeonBook, type BookOptions } from './book.js';
+export { PeerPigeonPages, pagesWords, pagesTerm, type PagesOptions, type PagesRange, type PagesHit, type PagesSearchResult, type PagesProgress, type PagesBlobs, type PagesRoom } from './pages.js';
+import { PeerPigeonPages, type PagesOptions } from './pages.js';
 import { FileShares } from './files.js';
 import type {
   PeerPigeonCryptoOptions,
@@ -4484,16 +4484,16 @@ export class PeerPigeonNode {
   get storageServers(): StorageServerLink | null { return this.serverLink; }
 
   /**
-   * A book (src/book.ts): a sorted key/value store of any size with full text search, its pages kept on
-   * the storage servers. name: which book (every device that opens the name opens the same book);
+   * A pages store (src/pages.ts): a sorted key/value store of any size with full text search, its pages kept on
+   * the storage servers. name: which pages store (every device that opens the name opens the same one);
    * passphrase: encrypt it on this device (readers need the same one). Needs storage servers.
    */
-  async openBook(name: string, options: Omit<BookOptions, 'name'> = {}): Promise<PeerPigeonBook> {
-    const room = await this.openStorage(`book:${String(name ?? '').trim()}`);
+  async openPages(name: string, options: Omit<PagesOptions, 'name'> = {}): Promise<PeerPigeonPages> {
+    const room = await this.openStorage(`pages:${String(name ?? '').trim()}`);
     const until = Date.now() + 20_000;
     while (!this.serverLink && Date.now() < until) await new Promise((r) => setTimeout(r, 200));
-    if (!this.serverLink) throw new Error('A book needs storage servers, and none are linked');
-    return new PeerPigeonBook(room, this.serverLink, { ...options, name }).load();
+    if (!this.serverLink) throw new Error('A pages store needs storage servers, and none are linked');
+    return new PeerPigeonPages(room, this.serverLink, { ...options, name }).load();
   }
 
   /**

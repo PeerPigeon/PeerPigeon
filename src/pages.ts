@@ -1,13 +1,13 @@
 /**
- * A book: a sorted key/value store of any size kept on the mesh, with full text search.
+ * Pages: a sorted key/value store of any size kept on the mesh, with full text search.
  *
  * Any key (a string: colons, pipes, quotes, newlines, emoji, empty) and any JSON value. Entries are kept
  * in pages, sorted by key (JavaScript's string order, the same everywhere), each page a few tens of KB.
  * A lookup reads only the pages it needs: a binary search over the pages' first keys, then over the
  * entries of one page. Pages never change once written (a change writes a new page): each is a blob on
  * the storage servers, named by its hash (StorageServerLink.putBlob), so it is cached and shared between
- * pages as files are, and a page read once never has to be read again. The book's one changing record is
- * its root ('book' in a storage room): which pages it has, how many entries, the search statistics.
+ * pages as files are, and a page read once never has to be read again. The pages store's one changing record is
+ * its root ('pages' in a storage room): which pages it has, how many entries, the search statistics.
  *
  * Full text search: every piece of text in a value (strings anywhere in it, nested too) is split into
  * words (Intl.Segmenter, so languages written without spaces split too), lower-cased and with accents
@@ -16,32 +16,32 @@
  * words. Results are ranked by BM25.
  *
  * Plain or encrypted: with a passphrase, the root and every page are encrypted on this device (AES-GCM,
- * a key made from the passphrase and the book's name) before they leave it; the storage servers, and
+ * a key made from the passphrase and the pages store's name) before they leave it; the storage servers, and
  * anyone without the passphrase, get only ciphertext. Searching works the same: it happens here, after
  * decrypting. What still shows: how many pages there are and their sizes, and which pages are read.
  *
  * Nothing here blocks the page for long: work over many entries hands control back now and then.
- * One writer at a time: two devices changing one book at the same moment keep the last root written.
+ * One writer at a time: two devices changing one pages store at the same moment keep the last root written.
  */
 import { subtle } from './subtle.js';
 
-/** Where a book's pages live (StorageServerLink): blobs named by their SHA-256. */
-export interface BookBlobs {
+/** Where a pages store's pages live (StorageServerLink): blobs named by their SHA-256. */
+export interface PagesBlobs {
   putBlob(bytes: Uint8Array, options?: { lease?: boolean }): Promise<number>;
   getBlob(hash: string): Promise<Uint8Array | null>;
   /** Pages put with a lease, still in use: the servers start their time again. */
   renewBlobs?(hashes: string[]): Promise<void>;
 }
-/** Where a book's root lives (a PeerPigeonStorage room). */
-export interface BookRoom {
+/** Where a pages store's root lives (a PeerPigeonStorage room). */
+export interface PagesRoom {
   put(space: 'public', key: string, value: unknown, options?: { waitForServers?: boolean }): Promise<unknown>;
   fetch?(space: 'public', key: string): Promise<{ value: unknown } | null>;
   get(space: 'public', key: string): Promise<{ value: unknown } | null>;
 }
-export interface BookOptions {
-  /** The book's name (with the passphrase, it makes the key). */
+export interface PagesOptions {
+  /** The pages store's name (with the passphrase, it makes the key). */
   name: string;
-  /** Encrypt the book with this passphrase (every device that reads it needs it). */
+  /** Encrypt the pages store with this passphrase (every device that reads it needs it). */
   passphrase?: string;
   /**
    * Or encrypt it with a secret that is already long and random (a storage room's): its key is made from
@@ -53,14 +53,14 @@ export interface BookOptions {
   /** Index text for search: true by default. */
   search?: boolean;
   /**
-   * Pages that expire on the servers unless renewed (renew()): for a book whose entries are kept apart
-   * too, as a storage room's are. A book that is its entries' only copy keeps its pages for good.
+   * Pages that expire on the servers unless renewed (renew()): for a pages store whose entries are kept apart
+   * too, as a storage room's are. A pages store that is its entries' only copy keeps its pages for good.
    */
   lease?: boolean;
   /** What of an entry is indexed for search (by default, the whole value): its text is found anywhere in it. */
   text?: (key: string, value: unknown) => unknown;
 }
-export interface BookRange {
+export interface PagesRange {
   /** Keys from this one (included) ... */
   gte?: string;
   /** ... or after this one. */
@@ -73,11 +73,11 @@ export interface BookRange {
   prefix?: string;
   limit?: number;
 }
-export interface BookHit<T = unknown> { key: string; score: number; value?: T }
-export interface BookSearchResult<T = unknown> { hits: BookHit<T>[]; total: number; ms: number }
-export interface BookProgress { done: number; total: number; stage: 'reading' | 'indexing' | 'writing' }
+export interface PagesHit<T = unknown> { key: string; score: number; value?: T }
+export interface PagesSearchResult<T = unknown> { hits: PagesHit<T>[]; total: number; ms: number }
+export interface PagesProgress { done: number; total: number; stage: 'reading' | 'indexing' | 'writing' }
 
-const ROOT_KEY = 'book';
+const ROOT_KEY = 'pages';
 const DEFAULT_PAGE_BYTES = 32 * 1024;
 const PAGES_PER_CHUNK = 256;
 /** Between two separate pieces of text in a value: a phrase never runs from one into the next. */
@@ -104,14 +104,14 @@ interface ChunkRef { h: string; first: string; pages: number; n: number }
 interface Tree { chunks: ChunkRef[]; n: number }
 /**
  * index: how the search index is written. 2: each of a word's entries holds its document's length first,
- * then where the word is in it, so ranking needs nothing else. (1, the first books: positions only.)
+ * then where the word is in it, so ranking needs nothing else. (1, the first pages stores: positions only.)
  */
-interface Root { v: 1; kind: 'peerpigeon-book'; trees: { d: Tree; i: Tree }; docs: number; words: number; nextDoc: number; search: boolean; index?: 1 | 2; at: number }
+interface Root { v: 1; kind: 'peerpigeon-pages'; trees: { d: Tree; i: Tree }; docs: number; words: number; nextDoc: number; search: boolean; index?: 1 | 2; at: number }
 type Entry = [string, unknown];
 /** A change to a tree: undefined deletes the key. */
 type Change = [string, unknown | undefined];
 
-const emptyRoot = (search: boolean): Root => ({ v: 1, kind: 'peerpigeon-book', trees: { d: { chunks: [], n: 0 }, i: { chunks: [], n: 0 } }, docs: 0, words: 0, nextDoc: 0, search, index: 2, at: 0 });
+const emptyRoot = (search: boolean): Root => ({ v: 1, kind: 'peerpigeon-pages', trees: { d: { chunks: [], n: 0 }, i: { chunks: [], n: 0 } }, docs: 0, words: 0, nextDoc: 0, search, index: 2, at: 0 });
 const turn = () => new Promise<void>((r) => setTimeout(r, 0));
 const hex = (b: ArrayBuffer | Uint8Array) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, '0')).join('');
 const enc = new TextEncoder();
@@ -179,16 +179,16 @@ async function sortChanges(list: Change[]): Promise<Change[]> {
 
 const segmenter = (() => { try { return typeof Intl !== 'undefined' && 'Segmenter' in Intl ? new (Intl as unknown as { Segmenter: new (l?: string, o?: object) => { segment(t: string): Iterable<{ segment: string; isWordLike?: boolean }> } }).Segmenter(undefined, { granularity: 'word' }) : null; } catch { return null; } })();
 /** A word as it is indexed and searched: lower case, no accents, compatible forms folded (ﬁ: fi). */
-export function bookTerm(word: string): string {
+export function pagesTerm(word: string): string {
   return word.normalize('NFKD').replace(/\p{M}+/gu, '').toLowerCase().normalize('NFC').slice(0, MAX_TERM);
 }
 /** The words of a text, as indexed. */
-export function bookWords(text: string): string[] {
+export function pagesWords(text: string): string[] {
   const out: string[] = [];
   if (segmenter) {
-    for (const s of segmenter.segment(text)) if (s.isWordLike) { const t = bookTerm(s.segment); if (t && !/\s/.test(t)) out.push(t); }
+    for (const s of segmenter.segment(text)) if (s.isWordLike) { const t = pagesTerm(s.segment); if (t && !/\s/.test(t)) out.push(t); }
   } else {
-    for (const m of text.matchAll(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu)) { const t = bookTerm(m[0]); if (t) out.push(t); }
+    for (const m of text.matchAll(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu)) { const t = pagesTerm(m[0]); if (t) out.push(t); }
   }
   return out;
 }
@@ -199,7 +199,7 @@ function wordsOf(value: unknown): { terms: Map<string, number[]>; length: number
   const walk = (v: unknown, depth: number): void => {
     if (depth > 64 || v === null || v === undefined) return;
     if (typeof v === 'string') {
-      for (const t of bookWords(v)) { let l = terms.get(t); if (!l) terms.set(t, l = []); l.push(pos++); length++; }
+      for (const t of pagesWords(v)) { let l = terms.get(t); if (!l) terms.set(t, l = []); l.push(pos++); length++; }
       pos += PIECE_GAP;
     } else if (Array.isArray(v)) for (const x of v) walk(x, depth + 1);
     else if (typeof v === 'object') for (const k of Object.keys(v as object).sort()) walk((v as Record<string, unknown>)[k], depth + 1);
@@ -214,13 +214,13 @@ const postingKey = (term: string, doc: string) => `t ${term} ${doc}`;
 const docKey = (doc: string) => `d ${doc}`;
 const keyKey = (key: string) => `k ${key}`;
 
-// ------------------------------------------------------------------ the book
+// ------------------------------------------------------------------ the pages store
 
-export class PeerPigeonBook {
+export class PeerPigeonPages {
   readonly name: string;
   readonly encrypted: boolean;
-  private readonly room: BookRoom;
-  private readonly blobs: BookBlobs;
+  private readonly room: PagesRoom;
+  private readonly blobs: PagesBlobs;
   private readonly pageBytes: number;
   private readonly wantSearch: boolean;
   private readonly passphrase: string;
@@ -235,9 +235,9 @@ export class PeerPigeonBook {
   private readonly textOf: (key: string, value: unknown) => unknown;
   private readonly lease: boolean;
 
-  constructor(room: BookRoom, blobs: BookBlobs, options: BookOptions) {
+  constructor(room: PagesRoom, blobs: PagesBlobs, options: PagesOptions) {
     const name = String(options?.name ?? '').trim();
-    if (!name) throw new Error('A book needs a name');
+    if (!name) throw new Error('A pages store needs a name');
     this.name = name;
     this.room = room;
     this.blobs = blobs;
@@ -255,13 +255,13 @@ export class PeerPigeonBook {
   private async cryptoKey(): Promise<CryptoKey> {
     if (this.key) return this.key;
     if (this.secret) {
-      const raw = await subtle().digest('SHA-256', enc.encode(`peerpigeon-book-key-v1|${this.name}|${this.secret}`) as BufferSource);
+      const raw = await subtle().digest('SHA-256', enc.encode(`peerpigeon-pages-key-v1|${this.name}|${this.secret}`) as BufferSource);
       this.key = await subtle().importKey('raw', raw, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
       return this.key;
     }
     const base = await subtle().importKey('raw', enc.encode(this.passphrase) as BufferSource, 'PBKDF2', false, ['deriveKey']);
     this.key = await subtle().deriveKey(
-      { name: 'PBKDF2', hash: 'SHA-256', salt: enc.encode(`peerpigeon-book-v1|${this.name}`), iterations: 210_000 },
+      { name: 'PBKDF2', hash: 'SHA-256', salt: enc.encode(`peerpigeon-pages-v1|${this.name}`), iterations: 210_000 },
       base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'],
     );
     return this.key;
@@ -278,11 +278,11 @@ export class PeerPigeonBook {
   }
   private async open(bytes: Uint8Array): Promise<unknown> {
     if (!this.encrypted) return JSON.parse(dec.decode(bytes));
-    if (bytes.length < 29) throw new Error('Not this book’s data');
+    if (bytes.length < 29) throw new Error('Not this pages store’s data');
     try {
       const plain = await subtle().decrypt({ name: 'AES-GCM', iv: bytes.subarray(0, 12) as BufferSource }, await this.cryptoKey(), bytes.subarray(12) as BufferSource);
       return JSON.parse(dec.decode(plain));
-    } catch { throw new Error('This book can’t be read with that passphrase'); }
+    } catch { throw new Error('This pages store can’t be read with that passphrase'); }
   }
 
   // ---------------------------------------------------------------- blobs and the root
@@ -294,9 +294,9 @@ export class PeerPigeonBook {
     let took = 0;
     for (let attempt = 0; attempt < PUT_TRIES && !took; attempt++) {
       if (attempt) await new Promise((r) => setTimeout(r, 1000 * attempt));
-      took = await this.blobs.putBlob(bytes, this.lease ? { lease: true } : undefined).catch((e) => { if (/at most/.test(String(e?.message))) throw new Error('An entry is too big for a page of the book (about 150 KB at most)'); return 0; });
+      took = await this.blobs.putBlob(bytes, this.lease ? { lease: true } : undefined).catch((e) => { if (/at most/.test(String(e?.message))) throw new Error('An entry is too big for a page of the pages store (about 150 KB at most)'); return 0; });
     }
-    if (!took) throw new Error('No storage server took a page of the book: try again once they are linked');
+    if (!took) throw new Error('No storage server took a page of the pages store: try again once they are linked');
     this.cache.set(h, value);
     return h;
   }
@@ -307,7 +307,7 @@ export class PeerPigeonBook {
     if (!read) {
       read = (async () => {
         const bytes = await this.blobs.getBlob(h);
-        if (!bytes) throw new Error('A page of the book could not be found on the mesh just now');
+        if (!bytes) throw new Error('A page of the pages could not be found on the mesh just now');
         const value = await this.open(bytes);
         this.cache.set(h, value);
         if (this.cache.size > 1024) this.cache.delete(this.cache.keys().next().value as string);
@@ -322,19 +322,19 @@ export class PeerPigeonBook {
     for (const h of hashes) if (!this.cache.has(h) && !this.reading.has(h)) void this.getObject(h).catch(() => {});
   }
 
-  /** The book's root, as the storage servers have it now (a new book: an empty one). */
+  /** The pages store's root, as the storage servers have it now (a new pages store: an empty one). */
   async load(): Promise<this> {
     const rec = (await this.room.fetch?.('public', ROOT_KEY).catch(() => null)) ?? (await this.room.get('public', ROOT_KEY).catch(() => null));
     const raw = rec?.value as { v?: number; enc?: boolean; d?: string; root?: Root } | undefined;
     if (!raw) { this.root = emptyRoot(this.wantSearch); return this; }
-    if (!!raw.enc !== this.encrypted) throw new Error(raw.enc ? 'This book is encrypted: open it with its passphrase' : 'This book isn’t encrypted: open it without a passphrase');
+    if (!!raw.enc !== this.encrypted) throw new Error(raw.enc ? 'This pages store is encrypted: open it with its passphrase' : 'This pages store isn’t encrypted: open it without a passphrase');
     const root = (raw.enc ? await this.open(unb64(String(raw.d ?? ''))) : raw.root) as Root;
-    if (!root || root.kind !== 'peerpigeon-book' || root.v !== 1) throw new Error('Not a book');
+    if (!root || root.kind !== 'peerpigeon-pages' || root.v !== 1) throw new Error('Not a pages store');
     this.root = root;
     return this;
   }
   /**
-   * Every page and chunk the book's root names, renewed on the servers (a book with a lease): resolves
+   * Every page and chunk the pages store's root names, renewed on the servers (a pages store with a lease): resolves
    * with how many. Whether they could all be read is checked too: false when one is gone.
    */
   async renew(): Promise<{ renewed: number; whole: boolean }> {
@@ -352,7 +352,7 @@ export class PeerPigeonBook {
     return { renewed: hashes.length, whole };
   }
 
-  /** Starts the book again, empty (its pages gone from the servers): written by the next change. */
+  /** Starts the pages store again, empty (its pages gone from the servers): written by the next change. */
   startOver(): void { this.root = emptyRoot(this.wantSearch); this.cache.clear(); }
 
   private async rootNow(): Promise<Root> { if (!this.root) await this.load(); return this.root!; }
@@ -384,7 +384,7 @@ export class PeerPigeonBook {
     return i >= 0 ? e[i][1] : undefined;
   }
   /** Entries in key order from where a range starts, across pages, as long as `go` says so. */
-  private async *treeScan(tree: Tree, range: BookRange): AsyncGenerator<Entry> {
+  private async *treeScan(tree: Tree, range: PagesRange): AsyncGenerator<Entry> {
     if (!tree.chunks.length) return;
     const from = range.gte ?? range.gt ?? range.prefix ?? '';
     const before = (k: string) => (range.gte !== undefined && k < range.gte) || (range.gt !== undefined && k <= range.gt) || (range.prefix !== undefined && k < range.prefix);
@@ -491,7 +491,7 @@ export class PeerPigeonBook {
 
   // ---------------------------------------------------------------- what an app uses
 
-  /** How big the book is. */
+  /** How big the pages store is. */
   async stats(): Promise<{ entries: number; pages: number; indexEntries: number; indexPages: number; encrypted: boolean; search: boolean; updatedAt: number }> {
     const r = await this.rootNow();
     const pages = (t: Tree) => t.chunks.reduce((a, c) => a + c.pages, 0);
@@ -504,7 +504,7 @@ export class PeerPigeonBook {
   }
 
   /** Entries in key order: between keys, or starting with a prefix. */
-  async *range<T = unknown>(range: BookRange = {}): AsyncGenerator<[string, T]> {
+  async *range<T = unknown>(range: PagesRange = {}): AsyncGenerator<[string, T]> {
     for await (const e of this.treeScan((await this.rootNow()).trees.d, range)) yield e as [string, T];
   }
 
@@ -520,7 +520,7 @@ export class PeerPigeonBook {
    * Many entries at once (an import): [key, value] pairs, or an object of them; a value of undefined
    * deletes its key. Much faster than one at a time: each page is written once.
    */
-  setMany(entries: Iterable<[string, unknown]> | Record<string, unknown>, onProgress?: (p: BookProgress) => void): Promise<{ written: number; pages: number }> {
+  setMany(entries: Iterable<[string, unknown]> | Record<string, unknown>, onProgress?: (p: PagesProgress) => void): Promise<{ written: number; pages: number }> {
     return this.serial(async () => {
       const list: Change[] = [];
       const iter = (typeof (entries as Iterable<unknown>)[Symbol.iterator] === 'function' ? entries : Object.entries(entries as Record<string, unknown>)) as Iterable<[string, unknown]>;
@@ -531,7 +531,7 @@ export class PeerPigeonBook {
       // Sorted, the last change to a key winning.
       const changes = await sortChanges(list);
       const root: Root = JSON.parse(JSON.stringify(await this.rootNow()));
-      if (root.search && root.trees.d.n && root.index !== 2) throw new Error('This book was made by an earlier version: import it again under a new name');
+      if (root.search && root.trees.d.n && root.index !== 2) throw new Error('This pages store was made by an earlier version: import it again under a new name');
       const total = changes.length;
       let pagesWritten = 0;
       const index: Change[] = [];
@@ -578,17 +578,17 @@ export class PeerPigeonBook {
    * Full text search. Words must all be there (in any order); "a phrase" in quotes must be there as
    * written; a word ending in * matches every word starting with it (lov*). Best first (BM25).
    */
-  async search<T = unknown>(query: string, options: { limit?: number; values?: boolean } = {}): Promise<BookSearchResult<T>> {
+  async search<T = unknown>(query: string, options: { limit?: number; values?: boolean } = {}): Promise<PagesSearchResult<T>> {
     const started = Date.now();
     const root = await this.rootNow();
-    if (!root.search) throw new Error('This book isn’t indexed for search');
+    if (!root.search) throw new Error('This pages store isn’t indexed for search');
     const limit = Math.max(1, Math.min(1000, options.limit ?? 20));
     const clauses: { kind: 'word' | 'prefix' | 'phrase'; terms: string[] }[] = [];
     for (const m of String(query ?? '').matchAll(/"([^"]*)"|(\S+)/g)) {
-      if (m[1] !== undefined) { const terms = bookWords(m[1]); if (terms.length) clauses.push({ kind: terms.length > 1 ? 'phrase' : 'word', terms }); continue; }
+      if (m[1] !== undefined) { const terms = pagesWords(m[1]); if (terms.length) clauses.push({ kind: terms.length > 1 ? 'phrase' : 'word', terms }); continue; }
       const raw = m[2];
       const star = raw.endsWith('*');
-      const terms = bookWords(star ? raw.slice(0, -1) : raw);
+      const terms = pagesWords(star ? raw.slice(0, -1) : raw);
       if (!terms.length) continue;
       if (star) { clauses.push(...terms.slice(0, -1).map((t) => ({ kind: 'word' as const, terms: [t] }))); clauses.push({ kind: 'prefix', terms: [terms[terms.length - 1]] }); }
       else clauses.push(...terms.map((t) => ({ kind: 'word' as const, terms: [t] })));
@@ -637,7 +637,7 @@ export class PeerPigeonBook {
     for (const doc of found) scored.push({ doc, tf: perClause.map((x) => x.tf.get(doc) ?? 0), df: perClause.map((x) => x.df) });
     const N = Math.max(1, root.docs);
     const avg = root.words / N || 1;
-    // An earlier book's index has no lengths: each document's, read (several pages at once).
+    // An earlier pages store's index has no lengths: each document's, read (several pages at once).
     if (!withLength) {
       const ds = await inLanes(scored, READ_LANES, (x) => this.treeGet(tree, docKey(x.doc)) as Promise<[string, number] | undefined>);
       scored.forEach((x, i) => { if (ds[i]) lengths.set(x.doc, ds[i]![1]); });
@@ -659,7 +659,7 @@ export class PeerPigeonBook {
     const top = ranked.slice(0, limit);
     // Only the ones shown need their keys (and values): read several pages at once.
     const keys = await inLanes(top, READ_LANES, async (r) => ((await this.treeGet(tree, docKey(r.doc))) as [string, number] | undefined)?.[0]);
-    const hits: BookHit<T>[] = top.map((r, i) => ({ key: keys[i] as string, score: r.score })).filter((h) => typeof h.key === 'string');
+    const hits: PagesHit<T>[] = top.map((r, i) => ({ key: keys[i] as string, score: r.score })).filter((h) => typeof h.key === 'string');
     if (options.values !== false) {
       const values = await inLanes(hits, READ_LANES, (h) => this.get<T>(h.key));
       hits.forEach((h, i) => { h.value = values[i]; });

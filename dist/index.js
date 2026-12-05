@@ -4058,7 +4058,7 @@ var StorageServerLink = class {
     });
   }
   /**
-   * Room book pages still in use (by their content hash, as getBlob takes them): each of their servers
+   * Room pages-store pages still in use (by their content hash, as getBlob takes them): each of their servers
    * starts their time again. Pages put without a lease aren't affected.
    */
   async renewBlobs(hashes) {
@@ -4388,7 +4388,7 @@ var StorageServer = class {
     this.sweeper = setInterval(() => void this.dropOldPages(), 60 * MINUTE_MS);
     this.sweeper.unref?.();
   }
-  /** Room book pages nobody renewed for pageDays: dropped. Resolves with how many. */
+  /** Room pages-store pages nobody renewed for pageDays: dropped. Resolves with how many. */
   async dropOldPages(now3 = Date.now()) {
     if (!this.store.dropExpiredBlobs) return 0;
     const days = Number(this.options.pageDays ?? 7);
@@ -4753,8 +4753,8 @@ var StorageServer = class {
   }
 };
 
-// src/book.ts
-var ROOT_KEY = "book";
+// src/pages.ts
+var ROOT_KEY = "pages";
 var DEFAULT_PAGE_BYTES = 32 * 1024;
 var PAGES_PER_CHUNK = 256;
 var PIECE_GAP = 1e3;
@@ -4776,7 +4776,7 @@ async function inLanes(items, n, f) {
   return out;
 }
 var PUT_TRIES = 5;
-var emptyRoot = (search) => ({ v: 1, kind: "peerpigeon-book", trees: { d: { chunks: [], n: 0 }, i: { chunks: [], n: 0 } }, docs: 0, words: 0, nextDoc: 0, search, index: 2, at: 0 });
+var emptyRoot = (search) => ({ v: 1, kind: "peerpigeon-pages", trees: { d: { chunks: [], n: 0 }, i: { chunks: [], n: 0 } }, docs: 0, words: 0, nextDoc: 0, search, index: 2, at: 0 });
 var turn = () => new Promise((r) => setTimeout(r, 0));
 var hex = (b) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
 var enc = new TextEncoder();
@@ -4856,19 +4856,19 @@ var segmenter = (() => {
     return null;
   }
 })();
-function bookTerm(word) {
+function pagesTerm(word) {
   return word.normalize("NFKD").replace(/\p{M}+/gu, "").toLowerCase().normalize("NFC").slice(0, MAX_TERM);
 }
-function bookWords(text) {
+function pagesWords(text) {
   const out = [];
   if (segmenter) {
     for (const s of segmenter.segment(text)) if (s.isWordLike) {
-      const t = bookTerm(s.segment);
+      const t = pagesTerm(s.segment);
       if (t && !/\s/.test(t)) out.push(t);
     }
   } else {
     for (const m of text.matchAll(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu)) {
-      const t = bookTerm(m[0]);
+      const t = pagesTerm(m[0]);
       if (t) out.push(t);
     }
   }
@@ -4880,7 +4880,7 @@ function wordsOf(value) {
   const walk = (v, depth) => {
     if (depth > 64 || v === null || v === void 0) return;
     if (typeof v === "string") {
-      for (const t of bookWords(v)) {
+      for (const t of pagesWords(v)) {
         let l = terms.get(t);
         if (!l) terms.set(t, l = []);
         l.push(pos++);
@@ -4896,7 +4896,7 @@ function wordsOf(value) {
 var postingKey = (term, doc) => `t ${term} ${doc}`;
 var docKey = (doc) => `d ${doc}`;
 var keyKey = (key) => `k ${key}`;
-var PeerPigeonBook = class {
+var PeerPigeonPages = class {
   constructor(room, blobs, options) {
     this.key = null;
     this.root = null;
@@ -4906,7 +4906,7 @@ var PeerPigeonBook = class {
     this.reading = /* @__PURE__ */ new Map();
     this.writing = Promise.resolve();
     const name = String(options?.name ?? "").trim();
-    if (!name) throw new Error("A book needs a name");
+    if (!name) throw new Error("A pages store needs a name");
     this.name = name;
     this.room = room;
     this.blobs = blobs;
@@ -4922,13 +4922,13 @@ var PeerPigeonBook = class {
   async cryptoKey() {
     if (this.key) return this.key;
     if (this.secret) {
-      const raw = await subtle().digest("SHA-256", enc.encode(`peerpigeon-book-key-v1|${this.name}|${this.secret}`));
+      const raw = await subtle().digest("SHA-256", enc.encode(`peerpigeon-pages-key-v1|${this.name}|${this.secret}`));
       this.key = await subtle().importKey("raw", raw, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
       return this.key;
     }
     const base = await subtle().importKey("raw", enc.encode(this.passphrase), "PBKDF2", false, ["deriveKey"]);
     this.key = await subtle().deriveKey(
-      { name: "PBKDF2", hash: "SHA-256", salt: enc.encode(`peerpigeon-book-v1|${this.name}`), iterations: 21e4 },
+      { name: "PBKDF2", hash: "SHA-256", salt: enc.encode(`peerpigeon-pages-v1|${this.name}`), iterations: 21e4 },
       base,
       { name: "AES-GCM", length: 256 },
       false,
@@ -4949,12 +4949,12 @@ var PeerPigeonBook = class {
   }
   async open(bytes) {
     if (!this.encrypted) return JSON.parse(dec.decode(bytes));
-    if (bytes.length < 29) throw new Error("Not this book\u2019s data");
+    if (bytes.length < 29) throw new Error("Not this pages store\u2019s data");
     try {
       const plain = await subtle().decrypt({ name: "AES-GCM", iv: bytes.subarray(0, 12) }, await this.cryptoKey(), bytes.subarray(12));
       return JSON.parse(dec.decode(plain));
     } catch {
-      throw new Error("This book can\u2019t be read with that passphrase");
+      throw new Error("This pages store can\u2019t be read with that passphrase");
     }
   }
   // ---------------------------------------------------------------- blobs and the root
@@ -4965,11 +4965,11 @@ var PeerPigeonBook = class {
     for (let attempt = 0; attempt < PUT_TRIES && !took; attempt++) {
       if (attempt) await new Promise((r) => setTimeout(r, 1e3 * attempt));
       took = await this.blobs.putBlob(bytes, this.lease ? { lease: true } : void 0).catch((e) => {
-        if (/at most/.test(String(e?.message))) throw new Error("An entry is too big for a page of the book (about 150 KB at most)");
+        if (/at most/.test(String(e?.message))) throw new Error("An entry is too big for a page of the pages store (about 150 KB at most)");
         return 0;
       });
     }
-    if (!took) throw new Error("No storage server took a page of the book: try again once they are linked");
+    if (!took) throw new Error("No storage server took a page of the pages store: try again once they are linked");
     this.cache.set(h, value);
     return h;
   }
@@ -4984,7 +4984,7 @@ var PeerPigeonBook = class {
     if (!read) {
       read = (async () => {
         const bytes = await this.blobs.getBlob(h);
-        if (!bytes) throw new Error("A page of the book could not be found on the mesh just now");
+        if (!bytes) throw new Error("A page of the pages could not be found on the mesh just now");
         const value = await this.open(bytes);
         this.cache.set(h, value);
         if (this.cache.size > 1024) this.cache.delete(this.cache.keys().next().value);
@@ -4999,7 +4999,7 @@ var PeerPigeonBook = class {
     for (const h of hashes) if (!this.cache.has(h) && !this.reading.has(h)) void this.getObject(h).catch(() => {
     });
   }
-  /** The book's root, as the storage servers have it now (a new book: an empty one). */
+  /** The pages store's root, as the storage servers have it now (a new pages store: an empty one). */
   async load() {
     const rec = await this.room.fetch?.("public", ROOT_KEY).catch(() => null) ?? await this.room.get("public", ROOT_KEY).catch(() => null);
     const raw = rec?.value;
@@ -5007,14 +5007,14 @@ var PeerPigeonBook = class {
       this.root = emptyRoot(this.wantSearch);
       return this;
     }
-    if (!!raw.enc !== this.encrypted) throw new Error(raw.enc ? "This book is encrypted: open it with its passphrase" : "This book isn\u2019t encrypted: open it without a passphrase");
+    if (!!raw.enc !== this.encrypted) throw new Error(raw.enc ? "This pages store is encrypted: open it with its passphrase" : "This pages store isn\u2019t encrypted: open it without a passphrase");
     const root = raw.enc ? await this.open(unb64(String(raw.d ?? ""))) : raw.root;
-    if (!root || root.kind !== "peerpigeon-book" || root.v !== 1) throw new Error("Not a book");
+    if (!root || root.kind !== "peerpigeon-pages" || root.v !== 1) throw new Error("Not a pages store");
     this.root = root;
     return this;
   }
   /**
-   * Every page and chunk the book's root names, renewed on the servers (a book with a lease): resolves
+   * Every page and chunk the pages store's root names, renewed on the servers (a pages store with a lease): resolves
    * with how many. Whether they could all be read is checked too: false when one is gone.
    */
   async renew() {
@@ -5035,7 +5035,7 @@ var PeerPigeonBook = class {
     await this.blobs.renewBlobs(hashes);
     return { renewed: hashes.length, whole };
   }
-  /** Starts the book again, empty (its pages gone from the servers): written by the next change. */
+  /** Starts the pages store again, empty (its pages gone from the servers): written by the next change. */
   startOver() {
     this.root = emptyRoot(this.wantSearch);
     this.cache.clear();
@@ -5196,7 +5196,7 @@ var PeerPigeonBook = class {
     return run;
   }
   // ---------------------------------------------------------------- what an app uses
-  /** How big the book is. */
+  /** How big the pages store is. */
   async stats() {
     const r = await this.rootNow();
     const pages = (t) => t.chunks.reduce((a, c) => a + c.pages, 0);
@@ -5234,7 +5234,7 @@ var PeerPigeonBook = class {
       }
       const changes = await sortChanges(list);
       const root = JSON.parse(JSON.stringify(await this.rootNow()));
-      if (root.search && root.trees.d.n && root.index !== 2) throw new Error("This book was made by an earlier version: import it again under a new name");
+      if (root.search && root.trees.d.n && root.index !== 2) throw new Error("This pages store was made by an earlier version: import it again under a new name");
       const total = changes.length;
       let pagesWritten = 0;
       const index = [];
@@ -5288,18 +5288,18 @@ var PeerPigeonBook = class {
   async search(query, options = {}) {
     const started = Date.now();
     const root = await this.rootNow();
-    if (!root.search) throw new Error("This book isn\u2019t indexed for search");
+    if (!root.search) throw new Error("This pages store isn\u2019t indexed for search");
     const limit = Math.max(1, Math.min(1e3, options.limit ?? 20));
     const clauses = [];
     for (const m of String(query ?? "").matchAll(/"([^"]*)"|(\S+)/g)) {
       if (m[1] !== void 0) {
-        const terms2 = bookWords(m[1]);
+        const terms2 = pagesWords(m[1]);
         if (terms2.length) clauses.push({ kind: terms2.length > 1 ? "phrase" : "word", terms: terms2 });
         continue;
       }
       const raw = m[2];
       const star = raw.endsWith("*");
-      const terms = bookWords(star ? raw.slice(0, -1) : raw);
+      const terms = pagesWords(star ? raw.slice(0, -1) : raw);
       if (!terms.length) continue;
       if (star) {
         clauses.push(...terms.slice(0, -1).map((t) => ({ kind: "word", terms: [t] })));
@@ -5385,7 +5385,7 @@ var PeerPigeonBook = class {
 
 // src/storage.ts
 var TOMBSTONE_SPACE = "~deleted";
-var BOOK_SPACES = ["public", "user", "epublic"];
+var PAGES_SPACES = ["public", "user", "epublic"];
 var TOMBSTONE_KEEP_MS = 180 * 24 * 60 * 60 * 1e3;
 var MemoryStorageDriver = class {
   constructor() {
@@ -5501,14 +5501,14 @@ var PeerPigeonStorage = class {
     this.serversWait = null;
     this.serversWaitDone = null;
     this.migrating = null;
-    /** The room's book (book-storage.md): its records as last folded, and when each server had taken them. */
-    this.book = null;
-    this.bookSeen = {};
-    this.bookReadAt = 0;
-    this.bookReading = null;
+    /** The room's pages store (pages-storage.md): its records as last folded, and when each server had taken them. */
+    this.pages = null;
+    this.pagesSeen = {};
+    this.pagesReadAt = 0;
+    this.pagesReading = null;
     /** What the next root written says each server's time was (set by a fold just before it writes). */
     this.foldSeen = {};
-    /** Book entries already checked: whether each may be read. */
+    /** Pages store entries already checked: whether each may be read. */
     this.checkedEntries = /* @__PURE__ */ new Map();
     this.healMarginMs = 6e4;
     this.healEveryMs = 36e5;
@@ -5798,15 +5798,15 @@ var PeerPigeonStorage = class {
   }
   /**
    * A space's records a page at a time, in key order: those after `after` (a key), at most `limit`.
-   * With the room's book (book-storage.md) only that page's book pages are read, plus what the servers
-   * took after the book; without one, the whole space is read, as list() does. next: the key to ask
+   * With the room's pages store (pages-storage.md) only the pages-store pages that page needs are read, plus what the servers
+   * took after the pages store; without one, the whole space is read, as list() does. next: the key to ask
    * after for the following page, or null at the end.
    */
   async listPage(space, options = {}) {
     const limit = Math.max(1, Math.min(1e3, Math.floor(Number(options.limit) || 50)));
     const after = typeof options.after === "string" ? options.after : null;
-    const book = BOOK_SPACES.includes(space) && space !== "private" && await this.serversLinked() ? await this.roomBook().catch(() => null) : null;
-    if (!book) {
+    const pages = PAGES_SPACES.includes(space) && space !== "private" && await this.serversLinked() ? await this.roomPages().catch(() => null) : null;
+    if (!pages) {
       const all = (await this.list(space)).filter((r) => after === null || r.key > after);
       return { records: all.slice(0, limit), next: all.length > limit ? all[limit - 1].key : null };
     }
@@ -5816,12 +5816,12 @@ var PeerPigeonStorage = class {
     try {
       const prefix = `${space} `;
       let n = 0;
-      for await (const [, m] of book.range({ prefix, ...after !== null ? { gt: prefix + after } : {}, limit: limit + recent.size + 1 })) {
+      for await (const [, m] of pages.range({ prefix, ...after !== null ? { gt: prefix + after } : {}, limit: limit + recent.size + 1 })) {
         if (++n > limit + recent.size) {
           more = true;
           break;
         }
-        if (this.isStorageMutation(m) && m.space === space && !recent.has(m.key) && await this.bookEntryOk(m)) persisted.set(m.key, m.op === "upsert" && m.record ? { ...m.record, pk: this.makePk(space, m.key), updatedAt: m.timestamp } : null);
+        if (this.isStorageMutation(m) && m.space === space && !recent.has(m.key) && await this.pagesEntryOk(m)) persisted.set(m.key, m.op === "upsert" && m.record ? { ...m.record, pk: this.makePk(space, m.key), updatedAt: m.timestamp } : null);
       }
     } catch {
       const all = (await this.list(space)).filter((r) => after === null || r.key > after);
@@ -5846,23 +5846,23 @@ var PeerPigeonStorage = class {
   }
   /**
    * Full text search over a space's values: words in any order, "a phrase", a word's start (lov*). Best
-   * first. Uses the room's book's index where the room has one (search: true), and reads the rest:
-   * what the servers took after the book, and, for a room without an indexed book, everything.
+   * first. Uses the room's pages store's index where the room has one (search: true), and reads the rest:
+   * what the servers took after the pages store, and, for a room without an indexed pages store, everything.
    */
   async search(space, query, options = {}) {
     const limit = Math.max(1, Math.min(1e3, Math.floor(Number(options.limit) || 20)));
-    const book = BOOK_SPACES.includes(space) && await this.serversLinked() ? await this.roomBook().catch(() => null) : null;
-    const indexed = book ? (await book.stats().catch(() => null))?.search ?? false : false;
+    const pages = PAGES_SPACES.includes(space) && await this.serversLinked() ? await this.roomPages().catch(() => null) : null;
+    const indexed = pages ? (await pages.stats().catch(() => null))?.search ?? false : false;
     const hits = [];
     const taken = /* @__PURE__ */ new Set();
     let rest;
-    if (book && indexed) {
+    if (pages && indexed) {
       const recent = await this.recentOf(space);
       try {
-        const found = await book.search(query, { limit: limit + recent.size, values: true });
+        const found = await pages.search(query, { limit: limit + recent.size, values: true });
         for (const h of found.hits) {
           const m = h.value;
-          if (!m || !this.isStorageMutation(m) || m.space !== space || recent.has(m.key) || m.op !== "upsert" || !m.record || !await this.bookEntryOk(m)) continue;
+          if (!m || !this.isStorageMutation(m) || m.space !== space || recent.has(m.key) || m.op !== "upsert" || !m.record || !await this.pagesEntryOk(m)) continue;
           const r = await this.recordOf({ ...m.record, pk: this.makePk(space, m.key), updatedAt: m.timestamp }).catch(() => null);
           if (r) {
             hits.push({ ...r, score: h.score });
@@ -5884,16 +5884,16 @@ var PeerPigeonStorage = class {
       rest = await this.list(space);
     }
     if (rest.length) {
-      const pages = /* @__PURE__ */ new Map();
+      const blobs = /* @__PURE__ */ new Map();
       const roots = /* @__PURE__ */ new Map();
-      const memory = new PeerPigeonBook(
+      const memory = new PeerPigeonPages(
         { put: async (_s, k, v) => {
           roots.set(k, v);
         }, get: async (_s, k) => roots.has(k) ? { value: roots.get(k) } : null },
         { putBlob: async (b) => {
-          pages.set([...new Uint8Array(await subtle().digest("SHA-256", b))].map((x) => x.toString(16).padStart(2, "0")).join(""), b);
+          blobs.set([...new Uint8Array(await subtle().digest("SHA-256", b))].map((x) => x.toString(16).padStart(2, "0")).join(""), b);
           return 1;
-        }, getBlob: async (h) => pages.get(h) ?? null },
+        }, getBlob: async (h) => blobs.get(h) ?? null },
         { name: "search", search: true }
       );
       await memory.setMany(rest.filter((r) => !taken.has(r.key)).map((r) => [r.key, r.value]));
@@ -5906,12 +5906,12 @@ var PeerPigeonStorage = class {
     }
     return hits.sort((a, b) => b.score - a.score).slice(0, limit);
   }
-  /** The newest change to each of a space's keys that the servers took after the room's book. */
+  /** The newest change to each of a space's keys that the servers took after the room's pages store. */
   async recentOf(space) {
     const out = /* @__PURE__ */ new Map();
     if (!this.servers || !this.serverIds) return out;
     const { tag } = await this.slotOf(space, "");
-    const { recs } = await this.servers.listSince(this.serverIds.room, tag, this.bookSeen);
+    const { recs } = await this.servers.listSince(this.serverIds.room, tag, this.pagesSeen);
     for (const rec of recs) {
       const m = await this.decryptSyncEnvelope(rec.blob);
       if (!this.isStorageMutation(m) || m.space !== space) continue;
@@ -6066,7 +6066,7 @@ var PeerPigeonStorage = class {
     const room = this.serverIds.room;
     const tags = /* @__PURE__ */ new Set();
     for (const space of ["public", "user", "frozen", "epublic"]) tags.add((await this.slotOf(space, "")).tag);
-    tags.add((await this.bookSlot()).tag);
+    tags.add((await this.pagesSlot()).tag);
     let erased = 0, took = false;
     for (const id of this.servers.serversFor(room)) {
       const recs = await this.servers.listAt(id, room, waitMs).catch(() => null);
@@ -6228,14 +6228,14 @@ var PeerPigeonStorage = class {
     try {
       const { tag } = await this.slotOf(space, "");
       const newest = /* @__PURE__ */ new Map();
-      const book = space === "frozen" ? null : await this.roomBook().catch(() => null);
+      const pages = space === "frozen" ? null : await this.roomPages().catch(() => null);
       let since = {};
-      if (book) {
+      if (pages) {
         try {
-          for await (const [, m] of book.range({ prefix: `${space} ` })) {
-            if (this.isStorageMutation(m) && m.space === space && await this.bookEntryOk(m)) newest.set(m.key, m);
+          for await (const [, m] of pages.range({ prefix: `${space} ` })) {
+            if (this.isStorageMutation(m) && m.space === space && await this.pagesEntryOk(m)) newest.set(m.key, m);
           }
-          since = this.bookSeen;
+          since = this.pagesSeen;
         } catch {
           newest.clear();
           since = {};
@@ -6257,22 +6257,22 @@ var PeerPigeonStorage = class {
       return [];
     }
   }
-  // ---------------------------------------------------------------- the room's book (book-storage.md)
-  /** Where the room's book's root is kept on the servers: a slot and space of its own, apart from records. */
-  async bookSlot() {
+  // ---------------------------------------------------------------- the room's pages store (pages-storage.md)
+  /** Where the room's pages store's root is kept on the servers: a slot and space of its own, apart from records. */
+  async pagesSlot() {
     const seed = this.serverIds.seed;
-    const slot = await sha256Hex(`${seed}:book-root`);
-    return { slot, tag: (await sha256Hex(`${seed}:book`)).slice(0, 16), write: await sha256Hex(`${seed}:write:${slot}`) };
+    const slot = await sha256Hex(`${seed}:pages-root`);
+    return { slot, tag: (await sha256Hex(`${seed}:pages`)).slice(0, 16), write: await sha256Hex(`${seed}:write:${slot}`) };
   }
-  /** The book's root as a record on the servers, sealed for the room like records are. */
-  bookRoom() {
+  /** The pages store's root as a record on the servers, sealed for the room like records are. */
+  pagesRoom() {
     const read = async () => {
       if (!this.servers || !this.serverIds) return null;
-      const rec = await this.servers.get(this.serverIds.room, (await this.bookSlot()).slot);
+      const rec = await this.servers.get(this.serverIds.room, (await this.pagesSlot()).slot);
       if (!rec) return null;
       const payload = await this.decryptSyncEnvelope(rec.blob);
-      if (!payload || payload.__ppType !== "pp-storage-book-v1") return null;
-      this.bookSeen = payload.seen && typeof payload.seen === "object" ? payload.seen : {};
+      if (!payload || payload.__ppType !== "pp-storage-pages-v1") return null;
+      this.pagesSeen = payload.seen && typeof payload.seen === "object" ? payload.seen : {};
       return { value: payload.root };
     };
     return {
@@ -6280,25 +6280,25 @@ var PeerPigeonStorage = class {
       fetch: read,
       put: async (_space, _key, value) => {
         if (!this.servers || !this.serverIds) throw new Error("No storage servers");
-        const { slot, tag, write } = await this.bookSlot();
-        const blob = await this.encryptSyncPayload({ __ppType: "pp-storage-book-v1", root: value, seen: this.foldSeen });
+        const { slot, tag, write } = await this.pagesSlot();
+        const blob = await this.encryptSyncPayload({ __ppType: "pp-storage-pages-v1", root: value, seen: this.foldSeen });
         const rec = { room: this.serverIds.room, slot, tag, at: Date.now(), blob };
         if (this.owner) {
           if (!this.signingKeys || this.signingKeys.pub !== this.owner) throw new Error("Only the owner writes an owned room");
           rec.owner = this.owner;
           rec.osig = await signMessage(await ownerText(rec), this.signingKeys.priv);
         }
-        if (!await this.servers.put(rec, write)) throw new Error("No storage server took the book");
-        this.bookSeen = this.foldSeen;
+        if (!await this.servers.put(rec, write)) throw new Error("No storage server took the pages store");
+        this.pagesSeen = this.foldSeen;
       }
     };
   }
-  /** The room's book as the servers have it now (read again at most every two seconds), or null. */
-  async roomBook() {
+  /** The room's pages store as the servers have it now (read again at most every two seconds), or null. */
+  async roomPages() {
     if (!this.servers || !this.serverIds || !this.serversUp()) return null;
-    if (this.book && Date.now() - this.bookReadAt < 2e3) return this.book;
-    this.bookReading ?? (this.bookReading = (async () => {
-      const book = this.book ?? new PeerPigeonBook(this.bookRoom(), this.servers, {
+    if (this.pages && Date.now() - this.pagesReadAt < 2e3) return this.pages;
+    this.pagesReading ?? (this.pagesReading = (async () => {
+      const pages = this.pages ?? new PeerPigeonPages(this.pagesRoom(), this.servers, {
         name: `peerpigeon-room:${this.serverIds.room}`,
         secret: this.serverIds.seed,
         search: this.searchOption,
@@ -6307,27 +6307,27 @@ var PeerPigeonStorage = class {
         // Only a record's value is searched (not who signed it, or when).
         text: (_key, m) => this.isStorageMutation(m) && m.op === "upsert" && m.record ? m.record.value : null
       });
-      await book.load();
-      this.book = book;
-      this.bookReadAt = Date.now();
-      void this.renewBook(book);
-      return book;
+      await pages.load();
+      this.pages = pages;
+      this.pagesReadAt = Date.now();
+      void this.renewPages(pages);
+      return pages;
     })().finally(() => {
-      this.bookReading = null;
+      this.pagesReading = null;
     }));
-    return await this.bookReading;
+    return await this.pagesReading;
   }
   /**
-   * Once a day from here: the book's pages renewed on the servers (they drop pages nobody renews). A book
+   * Once a day from here: the pages store's pages renewed on the servers (they drop pages nobody renews). A pages store
    * whose pages are gone starts again: read from the records until the next fold, which makes it anew.
    */
-  async renewBook(book, force = false) {
+  async renewPages(pages, force = false) {
     if (!force && Date.now() - this.lastRenew < 24 * 60 * 60 * 1e3) return;
     this.lastRenew = Date.now();
-    const { whole } = await book.renew().catch(() => ({ whole: true }));
-    if (!whole && this.book === book) {
-      book.startOver();
-      this.bookSeen = {};
+    const { whole } = await pages.renew().catch(() => ({ whole: true }));
+    if (!whole && this.pages === pages) {
+      pages.startOver();
+      this.pagesSeen = {};
     }
   }
   /** Folds now and then while the room's servers are linked (a random wait first, so peers don't all at once). */
@@ -6346,7 +6346,7 @@ var PeerPigeonStorage = class {
     next(15e3 + Math.random() * 45e3);
   }
   /**
-   * Folds the records the room's servers took since the book was last folded into the book: the newest
+   * Folds the records the room's servers took since the pages store was last folded into it: the newest
    * change to each key, each kept as it is (with its signature), so the fold can't change anybody's.
    * Done when there are `records` of them, or `everyMs` after the last fold (force: now). Removes nothing
    * from the servers. Resolves with how many were folded, or null when there was nothing to do.
@@ -6358,12 +6358,12 @@ var PeerPigeonStorage = class {
     return this.folding;
   }
   /**
-   * Whether a book entry may be read as a record: signed by whoever may write it (its owner for a user
+   * Whether a pages store entry may be read as a record: signed by whoever may write it (its owner for a user
    * record, the room's owner in an owned room), as a change from a peer must be. A signed room takes no
    * unsigned entry. Checked once for each signature.
    */
-  async bookEntryOk(m) {
-    if (!BOOK_SPACES.includes(m.space)) return false;
+  async pagesEntryOk(m) {
+    if (!PAGES_SPACES.includes(m.space)) return false;
     const sig = m.op === "delete" ? m.sig : m.record?.sig;
     const signerOf = m.op === "delete" ? m.signer : m.record?.signer;
     if (typeof sig !== "string" || typeof signerOf !== "string") return !this.signingKeys && !this.owner;
@@ -6382,23 +6382,23 @@ var PeerPigeonStorage = class {
   }
   /**
    * A fold by someone else may have left out a record this node wrote, or put an older one in its place:
-   * readers would then not see it (they ask the servers only for what came after the book). Once an hour
+   * readers would then not see it (they ask the servers only for what came after the pages store). Once an hour
    * (and on the first fold here), every record of the room's servers that this node signed, and that the
-   * book doesn't have as it is, is written again, so the servers take it as new and every reader lists it.
+   * pages store doesn't have as it is, is written again, so the servers take it as new and every reader lists it.
    */
-  async healOwn(book, force = false) {
+  async healOwn(pages, force = false) {
     const me = this.signingKeys?.pub;
     if (!me || !this.servers || !this.serverIds) return 0;
     if (!force && Date.now() - this.lastHeal < this.healEveryMs) return 0;
     this.lastHeal = Date.now();
     const mine = /* @__PURE__ */ new Map();
-    for (const space of BOOK_SPACES) {
+    for (const space of PAGES_SPACES) {
       const { tag } = await this.slotOf(space, "");
       const { recs } = await this.servers.listSince(this.serverIds.room, tag, {});
       for (const rec of recs) {
         const m = await this.decryptSyncEnvelope(rec.blob);
         if (!this.isStorageMutation(m) || m.space !== space || m.op !== "upsert" || m.record?.signer !== me) continue;
-        if (!await this.bookEntryOk(m)) continue;
+        if (!await this.pagesEntryOk(m)) continue;
         const k = `${space} ${m.key}`;
         const had = mine.get(k);
         if (!had || had.timestamp < m.timestamp) mine.set(k, m);
@@ -6407,9 +6407,9 @@ var PeerPigeonStorage = class {
     let healed = 0;
     for (const [k, m] of mine) {
       if (this.closed) break;
-      const inBook = await book.get(k).catch(() => void 0);
-      if (inBook && this.isStorageMutation(inBook) && inBook.timestamp >= m.timestamp && await this.bookEntryOk(inBook)) continue;
-      if (!await this.bookHasPassed(m.timestamp)) continue;
+      const inPages = await pages.get(k).catch(() => void 0);
+      if (inPages && this.isStorageMutation(inPages) && inPages.timestamp >= m.timestamp && await this.pagesEntryOk(inPages)) continue;
+      if (!await this.pagesHasPassed(m.timestamp)) continue;
       const value = await this.decodeValueForRead(m.record, this.userId).catch(() => void 0);
       if (value === void 0) continue;
       await this.put(m.space, m.key, value, { waitForServers: true }).catch(() => {
@@ -6418,30 +6418,30 @@ var PeerPigeonStorage = class {
     }
     return healed;
   }
-  /** Whether the book was folded after this time (a record written before it should be in it). */
-  async bookHasPassed(at) {
-    const seen = Object.values(this.bookSeen);
+  /** Whether the pages store was folded after this time (a record written before it should be in it). */
+  async pagesHasPassed(at) {
+    const seen = Object.values(this.pagesSeen);
     return seen.length > 0 && Math.min(...seen) > at + this.healMarginMs;
   }
   async foldNow(force) {
     if (this.closed || !this.servers || !this.serverIds || !this.serversUp()) return null;
     if (this.owner && this.signingKeys?.pub !== this.owner) return null;
-    const book = await this.roomBook();
-    if (!book) return null;
-    await this.renewBook(book).catch(() => {
+    const pages = await this.roomPages();
+    if (!pages) return null;
+    await this.renewPages(pages).catch(() => {
     });
-    await this.healOwn(book).catch(() => {
+    await this.healOwn(pages).catch(() => {
     });
-    const since = { ...this.bookSeen };
+    const since = { ...this.pagesSeen };
     const recent = [];
     let now3 = null;
-    for (const space of BOOK_SPACES) {
+    for (const space of PAGES_SPACES) {
       const { tag } = await this.slotOf(space, "");
       const got = await this.servers.listSince(this.serverIds.room, tag, since);
       now3 ?? (now3 = got.now);
       for (const rec of got.recs) {
         const mutation = await this.decryptSyncEnvelope(rec.blob);
-        if (this.isStorageMutation(mutation) && mutation.space === space && await this.bookEntryOk(mutation)) recent.push(mutation);
+        if (this.isStorageMutation(mutation) && mutation.space === space && await this.pagesEntryOk(mutation)) recent.push(mutation);
       }
     }
     const due = force || recent.length >= (this.foldOption ? this.foldOption.records : 200) || recent.length > 0 && Date.now() - this.lastFold >= (this.foldOption ? this.foldOption.everyMs : 3e5);
@@ -6454,15 +6454,15 @@ var PeerPigeonStorage = class {
       if (!had || had.timestamp < m.timestamp) newest.set(k, m);
     }
     for (const [k, m] of newest) {
-      const had = await book.get(k).catch(() => void 0);
+      const had = await pages.get(k).catch(() => void 0);
       if (had && had.timestamp >= m.timestamp) continue;
       if (JSON.stringify(m).length > 1e5) continue;
       changes.push([k, m]);
     }
     this.foldSeen = { ...since, ...now3 ?? {} };
-    if (changes.length || Object.keys(now3 ?? {}).some((id) => since[id] !== now3[id])) await book.setMany(changes);
+    if (changes.length || Object.keys(now3 ?? {}).some((id) => since[id] !== now3[id])) await pages.setMany(changes);
     this.lastFold = Date.now();
-    this.bookReadAt = Date.now();
+    this.pagesReadAt = Date.now();
     return changes.length;
   }
   /**
@@ -12979,16 +12979,16 @@ var PeerPigeonNode = class _PeerPigeonNode {
     return this.serverLink;
   }
   /**
-   * A book (src/book.ts): a sorted key/value store of any size with full text search, its pages kept on
-   * the storage servers. name: which book (every device that opens the name opens the same book);
+   * A pages store (src/pages.ts): a sorted key/value store of any size with full text search, its pages kept on
+   * the storage servers. name: which pages store (every device that opens the name opens the same one);
    * passphrase: encrypt it on this device (readers need the same one). Needs storage servers.
    */
-  async openBook(name, options = {}) {
-    const room = await this.openStorage(`book:${String(name ?? "").trim()}`);
+  async openPages(name, options = {}) {
+    const room = await this.openStorage(`pages:${String(name ?? "").trim()}`);
     const until = Date.now() + 2e4;
     while (!this.serverLink && Date.now() < until) await new Promise((r) => setTimeout(r, 200));
-    if (!this.serverLink) throw new Error("A book needs storage servers, and none are linked");
-    return new PeerPigeonBook(room, this.serverLink, { ...options, name }).load();
+    if (!this.serverLink) throw new Error("A pages store needs storage servers, and none are linked");
+    return new PeerPigeonPages(room, this.serverLink, { ...options, name }).load();
   }
   /**
    * A node in the storage servers' scope, on the same relays as this one: for
@@ -13179,9 +13179,9 @@ export {
   NEGOTIATION_DEAD_TRANSPORT_DEADLINE_MS,
   NEGOTIATION_OFFER_DEADLINE_MS,
   PartialMesh,
-  PeerPigeonBook,
   PeerPigeonCryptoProtocol,
   PeerPigeonNode,
+  PeerPigeonPages,
   PeerPigeonStorage,
   RELAY_CANDIDATES,
   RELAY_SCORE_STORAGE_KEY,
@@ -13196,8 +13196,6 @@ export {
   StorageServer,
   StorageServerLink,
   blobAddress,
-  bookTerm,
-  bookWords,
   chooseRelays,
   index_default as default,
   directRelaySupported,
@@ -13210,6 +13208,8 @@ export {
   openBlob,
   ownedRoomOf,
   packPoints,
+  pagesTerm,
+  pagesWords,
   rankSignalingServersByDistance,
   reachableFromThisPage,
   relayDisplayName,

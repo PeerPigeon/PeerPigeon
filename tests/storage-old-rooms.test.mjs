@@ -3,7 +3,7 @@ import test from 'node:test';
 import { existsSync } from 'node:fs';
 import * as now from '../dist/index.js';
 
-// Rooms as the apps have them today (book-storage.md, step 2): written by the PeerPigeon every app runs now
+// Rooms as the apps have them today (pages-storage.md, step 2): written by the PeerPigeon every app runs now
 // (PP_OLD_DIST=…/peerpigeon/dist/index.js, 1.2.36 de1ff3a), then read and folded by this one, and still read
 // by the old one after. Skipped without PP_OLD_DIST.
 const OLD = process.env.PP_OLD_DIST ?? '';
@@ -90,23 +90,23 @@ test('rooms written by the PeerPigeon apps run today: read, folded and read agai
   assert.equal(before.public.length, 39);
   assert.equal(before.frozen.find(([k]) => k === 'name/pigeon-chess/alice')[2], alice.pub, 'the first claim');
 
-  // The new library reads the same, then folds it into the room's book.
+  // The new library reads the same, then folds it into the room's pages store.
   const c = await peer(now, scope, bob, { fold: { records: 1e6, everyMs: 3.6e6 } });
   await settle();
   assert.deepEqual(await listAll(c.storage), before, 'read by the new library as written by the old');
-  assert.ok((await c.storage.fold(true)) >= 41, 'folded (name claims stay out of the book)');
+  assert.ok((await c.storage.fold(true)) >= 41, 'folded (name claims stay out of the pages store)');
   await settle(100);
 
-  // A new device on the new library: the same, from the book.
+  // A new device on the new library: the same, from the pages store.
   const d = await peer(now, scope, null);
   await settle();
   let listed = 0;
   const listSince = d.link.listSince.bind(d.link);
   d.link.listSince = async (...x) => { const r = await listSince(...x); listed += r.recs.length; return r; };
   assert.deepEqual(await listAll(d.storage), before, 'the same after the fold');
-  assert.equal(listed, before.frozen.length, 'all of it from the book, but the name claims (write-once: never in the book), read from the servers as before');
+  assert.equal(listed, before.frozen.length, 'all of it from the pages store, but the name claims (write-once: never in the pages store), read from the servers as before');
 
-  // An old device after the fold: unchanged (it never sees the book), and an old writer still lands.
+  // An old device after the fold: unchanged (it never sees the pages store), and an old writer still lands.
   const oldAfter = await peer(old, scope, null);
   await settle();
   assert.deepEqual(await listAll(oldAfter.storage), before, 'the old library reads the room as before');
