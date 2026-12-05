@@ -1908,6 +1908,136 @@ declare class FileShares {
     private emit;
 }
 
+/** Where a book's pages live (StorageServerLink): blobs named by their SHA-256. */
+interface BookBlobs {
+    putBlob(bytes: Uint8Array): Promise<number>;
+    getBlob(hash: string): Promise<Uint8Array | null>;
+}
+/** Where a book's root lives (a PeerPigeonStorage room). */
+interface BookRoom {
+    put(space: 'public', key: string, value: unknown, options?: {
+        waitForServers?: boolean;
+    }): Promise<unknown>;
+    fetch?(space: 'public', key: string): Promise<{
+        value: unknown;
+    } | null>;
+    get(space: 'public', key: string): Promise<{
+        value: unknown;
+    } | null>;
+}
+interface BookOptions {
+    /** The book's name (with the passphrase, it makes the key). */
+    name: string;
+    /** Encrypt the book with this passphrase (every device that reads it needs it). */
+    passphrase?: string;
+    /** A page's size, roughly (bytes of JSON): 32 KB by default. */
+    pageBytes?: number;
+    /** Index text for search: true by default. */
+    search?: boolean;
+}
+interface BookRange {
+    /** Keys from this one (included) ... */
+    gte?: string;
+    /** ... or after this one. */
+    gt?: string;
+    /** Up to this one (included) ... */
+    lte?: string;
+    /** ... or before this one. */
+    lt?: string;
+    /** Only keys starting with this. */
+    prefix?: string;
+    limit?: number;
+}
+interface BookHit<T = unknown> {
+    key: string;
+    score: number;
+    value?: T;
+}
+interface BookSearchResult<T = unknown> {
+    hits: BookHit<T>[];
+    total: number;
+    ms: number;
+}
+interface BookProgress {
+    done: number;
+    total: number;
+    stage: 'reading' | 'indexing' | 'writing';
+}
+/** A word as it is indexed and searched: lower case, no accents, compatible forms folded (ﬁ: fi). */
+declare function bookTerm(word: string): string;
+/** The words of a text, as indexed. */
+declare function bookWords(text: string): string[];
+declare class PeerPigeonBook {
+    readonly name: string;
+    readonly encrypted: boolean;
+    private readonly room;
+    private readonly blobs;
+    private readonly pageBytes;
+    private readonly wantSearch;
+    private readonly passphrase;
+    private key;
+    private root;
+    /** Pages and chunks by hash: they never change, so once read they are kept (a few hundred at most). */
+    private readonly cache;
+    private writing;
+    constructor(room: BookRoom, blobs: BookBlobs, options: BookOptions);
+    private cryptoKey;
+    /** What leaves this device: the JSON, or (with a passphrase) its ciphertext with its IV in front. */
+    private seal;
+    private open;
+    private putObject;
+    private getObject;
+    /** The book's root, as the storage servers have it now (a new book: an empty one). */
+    load(): Promise<this>;
+    private rootNow;
+    private saveRoot;
+    private pagesOf;
+    /** The page a key belongs on, and its entries. */
+    private pageFor;
+    private treeGet;
+    /** Entries in key order from where a range starts, across pages, as long as `go` says so. */
+    private treeScan;
+    /**
+     * Changes (sorted by key, one per key) made to a tree: each page they land on is merged with them and
+     * written again as one or more pages; the pages they don't touch stay as they are.
+     */
+    private treeApply;
+    /** One write at a time: each starts from the root the last one left. */
+    private serial;
+    /** How big the book is. */
+    stats(): Promise<{
+        entries: number;
+        pages: number;
+        indexEntries: number;
+        indexPages: number;
+        encrypted: boolean;
+        search: boolean;
+        updatedAt: number;
+    }>;
+    /** One entry's value (undefined: no such key). */
+    get<T = unknown>(key: string): Promise<T | undefined>;
+    /** Entries in key order: between keys, or starting with a prefix. */
+    range<T = unknown>(range?: BookRange): AsyncGenerator<[string, T]>;
+    set(key: string, value: unknown): Promise<void>;
+    delete(key: string): Promise<void>;
+    /**
+     * Many entries at once (an import): [key, value] pairs, or an object of them; a value of undefined
+     * deletes its key. Much faster than one at a time: each page is written once.
+     */
+    setMany(entries: Iterable<[string, unknown]> | Record<string, unknown>, onProgress?: (p: BookProgress) => void): Promise<{
+        written: number;
+        pages: number;
+    }>;
+    /**
+     * Full text search. Words must all be there (in any order); "a phrase" in quotes must be there as
+     * written; a word ending in * matches every word starting with it (lov*). Best first (BM25).
+     */
+    search<T = unknown>(query: string, options?: {
+        limit?: number;
+        values?: boolean;
+    }): Promise<BookSearchResult<T>>;
+}
+
 /** Payload type of a signaling envelope carried inside a gossip direct frame. */
 declare const MESH_SIGNAL_PAYLOAD_TYPE = "pp-signal-v1";
 declare function isMeshSignalPayload(value: unknown): value is {
@@ -2717,6 +2847,12 @@ declare class PeerPigeonNode {
     /** This node's link to the storage servers (null with storage off, or storage.servers false). */
     get storageServers(): StorageServerLink | null;
     /**
+     * A book (src/book.ts): a sorted key/value store of any size with full text search, its pages kept on
+     * the storage servers. name: which book (every device that opens the name opens the same book);
+     * passphrase: encrypt it on this device (readers need the same one). Needs storage servers.
+     */
+    openBook(name: string, options?: Omit<BookOptions, 'name'>): Promise<PeerPigeonBook>;
+    /**
      * A node in the storage servers' scope, on the same relays as this one: for
      * a server (role 'storage', dialing other servers) or a peer's link to them.
      */
@@ -2730,4 +2866,4 @@ declare class PeerPigeonNode {
     private emit;
 }
 
-export { APPS_ROOM, BLOB_SWARM_TYPE, type CecrConfigSnapshot, type CecrMembershipRecordSnapshot, type CecrOverlaySnapshot, type CecrStateSnapshot, DEFAULT_CLOSE_SIGNALING_RELAY_COUNT, DEFAULT_SIGNALING_SERVERS, type DaySummary, type EncryptedBroadcastPayload, type EncryptedDirectPayload, type FileDownload, FileShares, type GossipAggregateDeliveryStatus, type GossipBroadcastOptions, type GossipDeliveryStatus, type GossipMessage, GossipProtocol, type GossipProtocolOptions, type GossipStats, type HourSummary, IndexedDbBlobCache, MAX_BLOB_BYTES, MESH_SIGNAL_PAYLOAD_TYPE, type MediaPublishOptions, type MediaStats, type MediaStreamInfo, MediaStreams, MemoryBlobCache, MemoryRoomStatsStore, MemoryServerRecordStore, type MinuteSample, NEGOTIATION_ACTIVE_ICE_DEADLINE_MS, NEGOTIATION_DEAD_TRANSPORT_DEADLINE_MS, NEGOTIATION_OFFER_DEADLINE_MS, PartialMesh, type PartialMeshConfig, type PartialMeshEvents, type PartialMeshRuntimeConfig, type PeerCapacityAdvertisement, type PeerCapacitySnapshot, type PeerConnection, type PeerGraphEdge, type PeerGraphNode, type PeerGraphSnapshot, type PeerPigeonCryptoEvents, type PeerPigeonCryptoOptions, PeerPigeonCryptoProtocol, type PeerPigeonKeyPair, PeerPigeonNode, type PeerPigeonNodeEvents, type PeerPigeonNodeMessage, type PeerPigeonNodeOptions, type PeerPigeonNodeStorageOptions, PeerPigeonStorage, type PeerPublicKey, RELAY_CANDIDATES, RELAY_SCORE_STORAGE_KEY, RELAY_SWITCH_MARGIN, RELAY_VIRTUAL_IDS, type RelayInfo, type RelayKind, type RelayMeasurement, RelayScoreBook, type RoomCipher, type RoomHistory, type RoomNow, RoomStats, type RoomStatsPoint, type RoomStatsStore, STORAGE_REPLICAS, STORAGE_SERVER_NETWORK, STORAGE_SERVER_ROLE, STORAGE_SERVER_ROOM, type ServerRecord, type ServerRecordStore, type SharedFileInfo, type SharedRelayScore, type SignalingRelayCandidate, type StatsPass, type StorageChangeOrigin, type StorageEvents, type StorageOptions, type StoragePutOptions, type StorageRecord, type StorageRetrieveOptions, StorageServer, StorageServerLink, type StorageServerOptions, type StorageServerStats, type StorageSpace, type StorageSyncFilterContext, type StorageSyncOptions, type StorageUnsubscribe, blobAddress, chooseRelays, PartialMesh as default, directRelaySupported, discoverClosestSignalingServer, discoverClosestSignalingServers, discoverSignalingRelays, grantText, isHealthy, isMeshSignalPayload, openBlob, ownedRoomOf, packPoints, rankSignalingServersByDistance, reachableFromThisPage, relayDisplayName, relayNameOf, relayScore, revokeText, roomRoutingKey, sealBlob, selectClosestSignalingServer, sha1Hex, statsText, unpackPoints, validRoom, visitorOf };
+export { APPS_ROOM, BLOB_SWARM_TYPE, type BookBlobs, type BookHit, type BookOptions, type BookProgress, type BookRange, type BookRoom, type BookSearchResult, type CecrConfigSnapshot, type CecrMembershipRecordSnapshot, type CecrOverlaySnapshot, type CecrStateSnapshot, DEFAULT_CLOSE_SIGNALING_RELAY_COUNT, DEFAULT_SIGNALING_SERVERS, type DaySummary, type EncryptedBroadcastPayload, type EncryptedDirectPayload, type FileDownload, FileShares, type GossipAggregateDeliveryStatus, type GossipBroadcastOptions, type GossipDeliveryStatus, type GossipMessage, GossipProtocol, type GossipProtocolOptions, type GossipStats, type HourSummary, IndexedDbBlobCache, MAX_BLOB_BYTES, MESH_SIGNAL_PAYLOAD_TYPE, type MediaPublishOptions, type MediaStats, type MediaStreamInfo, MediaStreams, MemoryBlobCache, MemoryRoomStatsStore, MemoryServerRecordStore, type MinuteSample, NEGOTIATION_ACTIVE_ICE_DEADLINE_MS, NEGOTIATION_DEAD_TRANSPORT_DEADLINE_MS, NEGOTIATION_OFFER_DEADLINE_MS, PartialMesh, type PartialMeshConfig, type PartialMeshEvents, type PartialMeshRuntimeConfig, type PeerCapacityAdvertisement, type PeerCapacitySnapshot, type PeerConnection, type PeerGraphEdge, type PeerGraphNode, type PeerGraphSnapshot, PeerPigeonBook, type PeerPigeonCryptoEvents, type PeerPigeonCryptoOptions, PeerPigeonCryptoProtocol, type PeerPigeonKeyPair, PeerPigeonNode, type PeerPigeonNodeEvents, type PeerPigeonNodeMessage, type PeerPigeonNodeOptions, type PeerPigeonNodeStorageOptions, PeerPigeonStorage, type PeerPublicKey, RELAY_CANDIDATES, RELAY_SCORE_STORAGE_KEY, RELAY_SWITCH_MARGIN, RELAY_VIRTUAL_IDS, type RelayInfo, type RelayKind, type RelayMeasurement, RelayScoreBook, type RoomCipher, type RoomHistory, type RoomNow, RoomStats, type RoomStatsPoint, type RoomStatsStore, STORAGE_REPLICAS, STORAGE_SERVER_NETWORK, STORAGE_SERVER_ROLE, STORAGE_SERVER_ROOM, type ServerRecord, type ServerRecordStore, type SharedFileInfo, type SharedRelayScore, type SignalingRelayCandidate, type StatsPass, type StorageChangeOrigin, type StorageEvents, type StorageOptions, type StoragePutOptions, type StorageRecord, type StorageRetrieveOptions, StorageServer, StorageServerLink, type StorageServerOptions, type StorageServerStats, type StorageSpace, type StorageSyncFilterContext, type StorageSyncOptions, type StorageUnsubscribe, blobAddress, bookTerm, bookWords, chooseRelays, PartialMesh as default, directRelaySupported, discoverClosestSignalingServer, discoverClosestSignalingServers, discoverSignalingRelays, grantText, isHealthy, isMeshSignalPayload, openBlob, ownedRoomOf, packPoints, rankSignalingServersByDistance, reachableFromThisPage, relayDisplayName, relayNameOf, relayScore, revokeText, roomRoutingKey, sealBlob, selectClosestSignalingServer, sha1Hex, statsText, unpackPoints, validRoom, visitorOf };

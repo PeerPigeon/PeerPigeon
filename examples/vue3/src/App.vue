@@ -606,6 +606,51 @@
             </div>
           </div>
 
+          <!-- Book: a sorted key/value store of any size, with full text search (src/book.ts) -->
+          <div v-else-if="activeTab === 'book'" class="panel panel-book" role="tabpanel" aria-label="Book" data-testid="book-panel">
+            <p class="note">
+              A book keeps any number of entries on the storage servers, in pages read only when needed, and searches their text.
+              With a passphrase it is encrypted on this device first: the servers get only ciphertext.
+            </p>
+            <div class="storage-form">
+              <label class="field">
+                <span>Book</span>
+                <input v-model.trim="bookName" class="input" placeholder="kjv" data-testid="book-name" spellcheck="false" />
+              </label>
+              <label class="field">
+                <span>Passphrase (optional)</span>
+                <input v-model="bookPassphrase" class="input" type="password" autocomplete="off" placeholder="None: plain" data-testid="book-passphrase" />
+              </label>
+              <div class="storage-actions">
+                <button type="button" class="btn btn-go" :disabled="!isRunning || bookBusy || !bookName" data-testid="book-open" @click="openBook">Open</button>
+                <label class="btn" :class="{ disabled: !book || bookBusy }">Import JSON<input type="file" accept=".json,application/json" hidden :disabled="!book || bookBusy" data-testid="book-import" @change="importBookFile" /></label>
+              </div>
+            </div>
+            <p v-if="bookStats" class="note" data-testid="book-stats">
+              <strong>{{ bookStats.name }}</strong>, {{ bookStats.encrypted ? 'encrypted' : 'plain' }}:
+              {{ bookStats.entries.toLocaleString() }} entries in {{ bookStats.pages }} pages,
+              search index {{ bookStats.indexEntries.toLocaleString() }} entries in {{ bookStats.indexPages }} pages.
+            </p>
+            <p v-if="bookProgress" class="note" data-testid="book-progress">{{ bookProgress }}</p>
+            <p v-if="bookError" class="error" role="alert">{{ bookError }}</p>
+
+            <form v-if="book" class="book-search" @submit.prevent="searchBook">
+              <input v-model="bookQuery" class="input" placeholder='Search: words, "a phrase", or a word’s start*' data-testid="book-query" />
+              <button type="submit" class="btn btn-go" :disabled="bookBusy || !bookQuery.trim()">Search</button>
+            </form>
+            <form v-if="book" class="book-search" @submit.prevent="getBookKey">
+              <input v-model="bookKey" class="input" placeholder="Or get one entry by its key" data-testid="book-key" />
+              <button type="submit" class="btn" :disabled="bookBusy || !bookKey">Get</button>
+            </form>
+            <p v-if="bookResultNote" class="note" data-testid="book-result-note">{{ bookResultNote }}</p>
+            <ol v-if="bookHits.length" class="book-hits" data-testid="book-hits">
+              <li v-for="hit in bookHits" :key="hit.key">
+                <span class="mono book-hit-key">{{ hit.key }}</span>
+                <span class="book-hit-text">{{ bookText(hit.value) }}</span>
+              </li>
+            </ol>
+          </div>
+
           <!-- Keys -->
           <div v-else-if="activeTab === 'crypto'" class="panel panel-keys" role="tabpanel" aria-label="Keys">
             <p class="note">Messages to everyone are encrypted for the room. Messages to one peer are sealed with that peer’s public key.</p>
@@ -795,7 +840,7 @@ import { markRaw } from 'vue';
 // pigeon-dev.peer.ooo is built with --mode dev (npm run deploy:dev): a network of its own, so its peers
 // are not mixed with pigeon.peer.ooo's, and the console shows it as a separate app.
 const DEFAULT_NETWORK = import.meta.env.MODE === 'dev' ? 'peerpigeon-dev' : 'peerpigeon';
-import { PeerPigeonStorage } from 'peerpigeon';
+import { PeerPigeonStorage, PeerPigeonBook } from 'peerpigeon';
 import { PeerPigeonCryptoProtocol } from 'peerpigeon';
 import { generateRandomPair, encryptMessageWithMeta, decryptMessageWithMeta } from 'unsea';
 import * as d3 from 'd3';
@@ -997,6 +1042,17 @@ export default {
       messageInput: '',
       directMode: false,
       activeTab: 'message',
+      bookName: 'kjv',
+      bookPassphrase: '',
+      book: null,
+      bookStats: null,
+      bookBusy: false,
+      bookError: '',
+      bookProgress: '',
+      bookQuery: '',
+      bookKey: '',
+      bookHits: [],
+      bookResultNote: '',
       roomFiles: [],
       fileDownloads: {},
       fileUrls: {},
@@ -1096,6 +1152,7 @@ export default {
       uiTabs: [
         { id: 'message', label: 'Messages' },
         { id: 'storage', label: 'Storage' },
+        { id: 'book', label: 'Book' },
         { id: 'media', label: 'Media' },
         { id: 'files', label: 'Files' },
         { id: 'crypto', label: 'Keys' }
@@ -2732,6 +2789,91 @@ export default {
         this.storageTableScrollingKey = '';
         this.storageTableScrollTimer = null;
       }, 650);
+    },
+
+    // ---------------------------------------------------------------- Book (src/book.ts)
+
+    /** Opens a book by name (with its passphrase, if it has one): its pages are read only when needed. */
+    async openBook() {
+      if (this.bookBusy || !this.bookName) return;
+      this.bookBusy = true; this.bookError = ''; this.bookHits = []; this.bookResultNote = ''; this.bookProgress = 'Opening…';
+      try {
+        if (!this.storageServerLink) this.linkStorageServers();
+        const room = await this.openServerRoom(`book:${this.bookName}`);
+        const book = await new PeerPigeonBook(room, this.storageServerLink, { name: this.bookName, passphrase: this.bookPassphrase }).load();
+        this.book = markRaw(book);
+        window.__book = book;
+        await this.refreshBookStats();
+        this.bookProgress = '';
+      } catch (e) {
+        this.book = null; this.bookStats = null; this.bookProgress = '';
+        this.bookError = e?.message || String(e);
+      } finally { this.bookBusy = false; }
+    },
+
+    async refreshBookStats() {
+      if (!this.book) return;
+      this.bookStats = { name: this.book.name, ...(await this.book.stats()) };
+    },
+
+    /**
+     * Entries into the open book: [key, value] pairs, or an object of keys and values. Returns what was
+     * written. Also what a JSON file is turned into (importBookFile).
+     */
+    async importBookEntries(entries) {
+      if (!this.book) throw new Error('Open a book first');
+      this.bookBusy = true; this.bookError = '';
+      const started = Date.now();
+      try {
+        const out = await this.book.setMany(entries, (p) => {
+          this.bookProgress = p.stage === 'indexing' ? `Indexing ${p.done.toLocaleString()} of ${p.total.toLocaleString()}…` : `Writing pages to the storage servers: ${p.done.toLocaleString()}…`;
+        });
+        await this.refreshBookStats();
+        this.bookProgress = `Imported ${out.written.toLocaleString()} entries in ${((Date.now() - started) / 1000).toFixed(1)} s.`;
+        return out;
+      } catch (e) {
+        this.bookProgress = '';
+        this.bookError = e?.message || String(e);
+        throw e;
+      } finally { this.bookBusy = false; }
+    },
+
+    async importBookFile(event) {
+      const file = event.target.files?.[0];
+      event.target.value = '';
+      if (!file) return;
+      try {
+        const data = JSON.parse(await file.text());
+        const entries = Array.isArray(data) ? data : Object.entries(data);
+        if (Array.isArray(data) && !data.every((x) => Array.isArray(x) && x.length === 2 && typeof x[0] === 'string')) throw new Error('A JSON file of [key, value] pairs, or an object of keys and values');
+        await this.importBookEntries(entries);
+      } catch (e) { this.bookError = e?.message || String(e); }
+    },
+
+    async searchBook() {
+      if (!this.book || !this.bookQuery.trim()) return;
+      this.bookBusy = true; this.bookError = '';
+      try {
+        const r = await this.book.search(this.bookQuery, { limit: 50 });
+        this.bookHits = r.hits;
+        this.bookResultNote = r.total ? `${r.total.toLocaleString()} found in ${r.ms} ms${r.total > r.hits.length ? `, the best ${r.hits.length} shown` : ''}.` : `Nothing found (${r.ms} ms).`;
+      } catch (e) { this.bookError = e?.message || String(e); } finally { this.bookBusy = false; }
+    },
+
+    async getBookKey() {
+      if (!this.book || !this.bookKey) return;
+      this.bookBusy = true; this.bookError = '';
+      try {
+        const t0 = Date.now();
+        const value = await this.book.get(this.bookKey);
+        this.bookHits = value === undefined ? [] : [{ key: this.bookKey, score: 1, value }];
+        this.bookResultNote = value === undefined ? `No entry “${this.bookKey}” (${Date.now() - t0} ms).` : `Found in ${Date.now() - t0} ms.`;
+      } catch (e) { this.bookError = e?.message || String(e); } finally { this.bookBusy = false; }
+    },
+
+    bookText(value) {
+      const t = typeof value === 'string' ? value : JSON.stringify(value);
+      return t && t.length > 400 ? `${t.slice(0, 400)}…` : t;
     },
 
     async saveStorageEntry() {
@@ -6972,4 +7114,10 @@ select.input {
     transition: none;
   }
 }
+/* Book */
+.book-search { display: flex; gap: 0.5rem; margin: 0.6rem 0 0; }
+.book-search .input { flex: 1; min-width: 0; }
+.book-hits { margin: 0.6rem 0 0; padding-left: 1.4rem; display: flex; flex-direction: column; gap: 0.45rem; overflow-wrap: anywhere; }
+.book-hit-key { font-weight: 600; margin-right: 0.5rem; }
+.btn.disabled { opacity: 0.5; pointer-events: none; }
 </style>

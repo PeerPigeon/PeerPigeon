@@ -37,6 +37,7 @@ __export(index_exports, {
   NEGOTIATION_DEAD_TRANSPORT_DEADLINE_MS: () => NEGOTIATION_DEAD_TRANSPORT_DEADLINE_MS,
   NEGOTIATION_OFFER_DEADLINE_MS: () => NEGOTIATION_OFFER_DEADLINE_MS,
   PartialMesh: () => PartialMesh,
+  PeerPigeonBook: () => PeerPigeonBook,
   PeerPigeonCryptoProtocol: () => PeerPigeonCryptoProtocol,
   PeerPigeonNode: () => PeerPigeonNode,
   PeerPigeonStorage: () => PeerPigeonStorage,
@@ -53,6 +54,8 @@ __export(index_exports, {
   StorageServer: () => StorageServer,
   StorageServerLink: () => StorageServerLink,
   blobAddress: () => blobAddress,
+  bookTerm: () => bookTerm,
+  bookWords: () => bookWords,
   chooseRelays: () => chooseRelays,
   default: () => index_default,
   directRelaySupported: () => directRelaySupported,
@@ -1820,8 +1823,8 @@ var _GossipProtocol = class _GossipProtocol {
   deliveryBitsToHex(bits) {
     return Array.from(bits, (value) => value.toString(16).padStart(2, "0")).join("");
   }
-  deliveryBitsFromHex(hex, size) {
-    const normalized = String(hex || "").trim().toLowerCase();
+  deliveryBitsFromHex(hex2, size) {
+    const normalized = String(hex2 || "").trim().toLowerCase();
     const byteLength = Math.ceil(size / 8);
     if (!/^[0-9a-f]*$/.test(normalized) || normalized.length !== byteLength * 2) return null;
     const bits = new Uint8Array(byteLength);
@@ -2074,9 +2077,9 @@ var _GossipProtocol = class _GossipProtocol {
   // ─── Direct / XOR-routed messaging ───────────────────────────────────────
   peerIdToNumeric(peerId) {
     try {
-      const hex = peerId.replace(/-/g, "").toLowerCase();
-      if (hex.length !== CECR_ID_HEX_LENGTH || !/^[0-9a-f]+$/.test(hex)) return null;
-      return BigInt("0x" + hex);
+      const hex2 = peerId.replace(/-/g, "").toLowerCase();
+      if (hex2.length !== CECR_ID_HEX_LENGTH || !/^[0-9a-f]+$/.test(hex2)) return null;
+      return BigInt("0x" + hex2);
     } catch {
       return null;
     }
@@ -2999,8 +3002,8 @@ var OWN_WEIGHT = 3;
 var JOIN_EMA = 0.3;
 var MAX_BOOK_ENTRIES = 256;
 var NODE_ID_RE = /^[0-9a-f]{64}$/;
-function hexBytes(hex) {
-  return Uint8Array.from({ length: hex.length / 2 }, (_, i) => Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16));
+function hexBytes(hex2) {
+  return Uint8Array.from({ length: hex2.length / 2 }, (_, i) => Number.parseInt(hex2.slice(i * 2, i * 2 + 2), 16));
 }
 async function sha256Bytes(text) {
   return new Uint8Array(await subtle().digest("SHA-256", new TextEncoder().encode(text)));
@@ -3432,7 +3435,7 @@ async function ownerSigned(rec) {
   }
 }
 var MAX_BLOB_BYTES = 160 * 1024;
-var hexBytes2 = (hex) => Uint8Array.from(hex.match(/../g), (h) => parseInt(h, 16));
+var hexBytes2 = (hex2) => Uint8Array.from(hex2.match(/../g), (h) => parseInt(h, 16));
 async function sha256Bytes2(bytes) {
   const digest = await subtle().digest("SHA-256", bytes);
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
@@ -8767,6 +8770,543 @@ function drained(channel) {
 }
 var sleep2 = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// src/book.ts
+var ROOT_KEY = "book";
+var DEFAULT_PAGE_BYTES = 32 * 1024;
+var PAGES_PER_CHUNK = 256;
+var PIECE_GAP = 1e3;
+var MAX_TERM = 64;
+var BM25_K1 = 1.2;
+var BM25_B = 0.75;
+var LANES = 6;
+var emptyRoot = (search) => ({ v: 1, kind: "peerpigeon-book", trees: { d: { chunks: [], n: 0 }, i: { chunks: [], n: 0 } }, docs: 0, words: 0, nextDoc: 0, search, at: 0 });
+var turn = () => new Promise((r) => setTimeout(r, 0));
+var hex = (b) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
+var enc = new TextEncoder();
+var dec = new TextDecoder();
+var b64 = (b) => {
+  let s = "";
+  for (let i = 0; i < b.length; i += 32768) s += String.fromCharCode(...b.subarray(i, i + 32768));
+  return btoa(s);
+};
+var unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+var sizeOf = (e) => JSON.stringify(e).length + 1;
+function spot(list, key, first) {
+  let lo = 0, hi = list.length - 1, at = 0;
+  while (lo <= hi) {
+    const mid = lo + hi >> 1;
+    if (first(list[mid]) <= key) {
+      at = mid;
+      lo = mid + 1;
+    } else hi = mid - 1;
+  }
+  return at;
+}
+function find(entries, key) {
+  let lo = 0, hi = entries.length - 1;
+  while (lo <= hi) {
+    const mid = lo + hi >> 1, k = entries[mid][0];
+    if (k === key) return mid;
+    if (k < key) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return -lo - 1;
+}
+async function sortChanges(list) {
+  const RUN = 8192;
+  const tagged = new Array(list.length);
+  for (let i = 0; i < list.length; i++) {
+    tagged[i] = [list[i], i];
+    if (i % 1e5 === 0) await turn();
+  }
+  const cmp = (a, b) => a[0][0] < b[0][0] ? -1 : a[0][0] > b[0][0] ? 1 : a[1] - b[1];
+  let runs = [];
+  for (let i = 0; i < tagged.length; i += RUN) {
+    runs.push(tagged.slice(i, i + RUN).sort(cmp));
+    await turn();
+  }
+  while (runs.length > 1) {
+    const next = [];
+    for (let r = 0; r < runs.length; r += 2) {
+      const a = runs[r], b = runs[r + 1];
+      if (!b) {
+        next.push(a);
+        continue;
+      }
+      const out2 = new Array(a.length + b.length);
+      let i = 0, j = 0, k = 0;
+      while (i < a.length || j < b.length) {
+        out2[k++] = j >= b.length || i < a.length && cmp(a[i], b[j]) <= 0 ? a[i++] : b[j++];
+        if (k % 1e4 === 0) await turn();
+      }
+      next.push(out2);
+    }
+    runs = next;
+  }
+  const out = [];
+  let n = 0;
+  for (const [x] of runs[0] ?? []) {
+    if (out.length && out[out.length - 1][0] === x[0]) out[out.length - 1] = x;
+    else out.push(x);
+    if (++n % 1e4 === 0) await turn();
+  }
+  return out;
+}
+var segmenter = (() => {
+  try {
+    return typeof Intl !== "undefined" && "Segmenter" in Intl ? new Intl.Segmenter(void 0, { granularity: "word" }) : null;
+  } catch {
+    return null;
+  }
+})();
+function bookTerm(word) {
+  return word.normalize("NFKD").replace(/\p{M}+/gu, "").toLowerCase().normalize("NFC").slice(0, MAX_TERM);
+}
+function bookWords(text) {
+  const out = [];
+  if (segmenter) {
+    for (const s of segmenter.segment(text)) if (s.isWordLike) {
+      const t = bookTerm(s.segment);
+      if (t && !/\s/.test(t)) out.push(t);
+    }
+  } else {
+    for (const m of text.matchAll(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu)) {
+      const t = bookTerm(m[0]);
+      if (t) out.push(t);
+    }
+  }
+  return out;
+}
+function wordsOf(value) {
+  const terms = /* @__PURE__ */ new Map();
+  let pos = 0, length = 0;
+  const walk = (v, depth) => {
+    if (depth > 64 || v === null || v === void 0) return;
+    if (typeof v === "string") {
+      for (const t of bookWords(v)) {
+        let l = terms.get(t);
+        if (!l) terms.set(t, l = []);
+        l.push(pos++);
+        length++;
+      }
+      pos += PIECE_GAP;
+    } else if (Array.isArray(v)) for (const x of v) walk(x, depth + 1);
+    else if (typeof v === "object") for (const k of Object.keys(v).sort()) walk(v[k], depth + 1);
+  };
+  walk(value, 0);
+  return { terms, length };
+}
+var postingKey = (term, doc) => `t ${term} ${doc}`;
+var docKey = (doc) => `d ${doc}`;
+var keyKey = (key) => `k ${key}`;
+var PeerPigeonBook = class {
+  constructor(room, blobs, options) {
+    this.key = null;
+    this.root = null;
+    /** Pages and chunks by hash: they never change, so once read they are kept (a few hundred at most). */
+    this.cache = /* @__PURE__ */ new Map();
+    this.writing = Promise.resolve();
+    const name = String(options?.name ?? "").trim();
+    if (!name) throw new Error("A book needs a name");
+    this.name = name;
+    this.room = room;
+    this.blobs = blobs;
+    this.passphrase = String(options.passphrase ?? "");
+    this.encrypted = !!this.passphrase;
+    this.pageBytes = Math.max(4096, Math.min(12e4, Number(options.pageBytes) || DEFAULT_PAGE_BYTES));
+    this.wantSearch = options.search !== false;
+  }
+  // ---------------------------------------------------------------- sealing
+  async cryptoKey() {
+    if (this.key) return this.key;
+    const base = await subtle().importKey("raw", enc.encode(this.passphrase), "PBKDF2", false, ["deriveKey"]);
+    this.key = await subtle().deriveKey(
+      { name: "PBKDF2", hash: "SHA-256", salt: enc.encode(`peerpigeon-book-v1|${this.name}`), iterations: 21e4 },
+      base,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt", "decrypt"]
+    );
+    return this.key;
+  }
+  /** What leaves this device: the JSON, or (with a passphrase) its ciphertext with its IV in front. */
+  async seal(value) {
+    const plain = enc.encode(JSON.stringify(value));
+    if (!this.encrypted) return plain;
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = new Uint8Array(await subtle().encrypt({ name: "AES-GCM", iv }, await this.cryptoKey(), plain));
+    const out = new Uint8Array(12 + ct.length);
+    out.set(iv);
+    out.set(ct, 12);
+    return out;
+  }
+  async open(bytes) {
+    if (!this.encrypted) return JSON.parse(dec.decode(bytes));
+    if (bytes.length < 29) throw new Error("Not this book\u2019s data");
+    try {
+      const plain = await subtle().decrypt({ name: "AES-GCM", iv: bytes.subarray(0, 12) }, await this.cryptoKey(), bytes.subarray(12));
+      return JSON.parse(dec.decode(plain));
+    } catch {
+      throw new Error("This book can\u2019t be read with that passphrase");
+    }
+  }
+  // ---------------------------------------------------------------- blobs and the root
+  async putObject(value) {
+    const bytes = await this.seal(value);
+    const h = hex(await subtle().digest("SHA-256", bytes));
+    const took = await this.blobs.putBlob(bytes);
+    if (!took) throw new Error("No storage server took a page of the book: try again once they are linked");
+    this.cache.set(h, value);
+    return h;
+  }
+  async getObject(h) {
+    const kept = this.cache.get(h);
+    if (kept !== void 0) {
+      this.cache.delete(h);
+      this.cache.set(h, kept);
+      return kept;
+    }
+    const bytes = await this.blobs.getBlob(h);
+    if (!bytes) throw new Error("A page of the book could not be found on the mesh just now");
+    const value = await this.open(bytes);
+    this.cache.set(h, value);
+    if (this.cache.size > 512) this.cache.delete(this.cache.keys().next().value);
+    return value;
+  }
+  /** The book's root, as the storage servers have it now (a new book: an empty one). */
+  async load() {
+    const rec = await this.room.fetch?.("public", ROOT_KEY).catch(() => null) ?? await this.room.get("public", ROOT_KEY).catch(() => null);
+    const raw = rec?.value;
+    if (!raw) {
+      this.root = emptyRoot(this.wantSearch);
+      return this;
+    }
+    if (!!raw.enc !== this.encrypted) throw new Error(raw.enc ? "This book is encrypted: open it with its passphrase" : "This book isn\u2019t encrypted: open it without a passphrase");
+    const root = raw.enc ? await this.open(unb64(String(raw.d ?? ""))) : raw.root;
+    if (!root || root.kind !== "peerpigeon-book" || root.v !== 1) throw new Error("Not a book");
+    this.root = root;
+    return this;
+  }
+  async rootNow() {
+    if (!this.root) await this.load();
+    return this.root;
+  }
+  async saveRoot(root) {
+    root.at = Date.now();
+    const value = this.encrypted ? { v: 1, enc: true, d: b64(await this.seal(root)) } : { v: 1, enc: false, root };
+    await this.room.put("public", ROOT_KEY, value, { waitForServers: true });
+    this.root = root;
+  }
+  // ---------------------------------------------------------------- reading a tree
+  async pagesOf(tree) {
+    const all = [];
+    for (const c of tree.chunks) all.push(...(await this.getObject(c.h)).pages);
+    return all;
+  }
+  /** The page a key belongs on, and its entries. */
+  async pageFor(tree, key) {
+    if (!tree.chunks.length) return null;
+    const chunk = await this.getObject(tree.chunks[spot(tree.chunks, key, (c) => c.first)].h);
+    if (!chunk.pages.length) return null;
+    return (await this.getObject(chunk.pages[spot(chunk.pages, key, (p) => p.first)].h)).e;
+  }
+  async treeGet(tree, key) {
+    const e = await this.pageFor(tree, key);
+    if (!e) return void 0;
+    const i = find(e, key);
+    return i >= 0 ? e[i][1] : void 0;
+  }
+  /** Entries in key order from where a range starts, across pages, as long as `go` says so. */
+  async *treeScan(tree, range) {
+    if (!tree.chunks.length) return;
+    const from = range.gte ?? range.gt ?? range.prefix ?? "";
+    const before = (k) => range.gte !== void 0 && k < range.gte || range.gt !== void 0 && k <= range.gt || range.prefix !== void 0 && k < range.prefix;
+    const after = (k) => range.lte !== void 0 && k > range.lte || range.lt !== void 0 && k >= range.lt || range.prefix !== void 0 && !k.startsWith(range.prefix) && k > range.prefix;
+    let n = 0;
+    for (let c = spot(tree.chunks, from, (x) => x.first); c < tree.chunks.length; c++) {
+      const pages = (await this.getObject(tree.chunks[c].h)).pages;
+      for (let p = c === spot(tree.chunks, from, (x) => x.first) ? spot(pages, from, (x) => x.first) : 0; p < pages.length; p++) {
+        const e = (await this.getObject(pages[p].h)).e;
+        let i = 0;
+        if (from) {
+          const at = find(e, from);
+          i = at >= 0 ? at : -at - 1;
+        }
+        for (; i < e.length; i++) {
+          const k = e[i][0];
+          if (before(k)) continue;
+          if (after(k)) return;
+          yield e[i];
+          if (range.limit && n + 1 >= range.limit) return;
+          if (++n % 2e3 === 0) await turn();
+        }
+      }
+    }
+  }
+  // ---------------------------------------------------------------- changing a tree
+  /**
+   * Changes (sorted by key, one per key) made to a tree: each page they land on is merged with them and
+   * written again as one or more pages; the pages they don't touch stay as they are.
+   */
+  async treeApply(tree, changes, progress) {
+    if (!changes.length) return tree;
+    const old = await this.pagesOf(tree);
+    const out = [];
+    let c = 0, n = tree.n, written = 0;
+    const writes = [];
+    let lanes = 0;
+    const write = async (entries, into) => {
+      const ref = { h: "", first: entries[0][0], n: entries.length, size: 0 };
+      into.push(ref);
+      const job = (async () => {
+        while (lanes >= LANES) await turn();
+        lanes++;
+        try {
+          ref.h = await this.putObject({ e: entries });
+        } finally {
+          lanes--;
+        }
+        progress?.(++written);
+      })();
+      writes.push(job);
+    };
+    const cut = async (entries, into) => {
+      let start = 0, bytes = 0;
+      for (let i = 0; i < entries.length; i++) {
+        const s = sizeOf(entries[i]);
+        if (bytes + s > this.pageBytes && i > start) {
+          await write(entries.slice(start, i), into);
+          start = i;
+          bytes = 0;
+        }
+        bytes += s;
+        if (i % 1e3 === 0) await turn();
+      }
+      if (start < entries.length) await write(entries.slice(start), into);
+    };
+    if (!old.length) {
+      const entries = [];
+      for (let i = 0; i < changes.length; i++) {
+        if (changes[i][1] !== void 0) entries.push(changes[i]);
+        if (i % 5e4 === 0) await turn();
+      }
+      n = entries.length;
+      if (entries.length) await cut(entries, out);
+    } else {
+      for (let p = 0; p < old.length; p++) {
+        const next = p + 1 < old.length ? old[p + 1].first : null;
+        const mine = [];
+        while (c < changes.length && (next === null || changes[c][0] < next)) mine.push(changes[c++]);
+        if (!mine.length) {
+          out.push(old[p]);
+          continue;
+        }
+        const was = (await this.getObject(old[p].h)).e;
+        const merged = [];
+        let i = 0, j = 0;
+        while (i < was.length || j < mine.length) {
+          if (j >= mine.length || i < was.length && was[i][0] < mine[j][0]) {
+            merged.push(was[i++]);
+            continue;
+          }
+          if (i < was.length && was[i][0] === mine[j][0]) {
+            i++;
+            n--;
+          }
+          const [k, v] = mine[j++];
+          if (v !== void 0) {
+            merged.push([k, v]);
+            n++;
+          }
+        }
+        if (merged.length) await cut(merged, out);
+        await turn();
+      }
+    }
+    await Promise.all(writes);
+    const chunks = [];
+    const oldChunks = /* @__PURE__ */ new Map();
+    for (const ch of tree.chunks) oldChunks.set((await this.getObject(ch.h)).pages.map((x) => x.h).join(","), ch);
+    for (let i = 0; i < out.length; i += PAGES_PER_CHUNK) {
+      const pages = out.slice(i, i + PAGES_PER_CHUNK);
+      const same = oldChunks.get(pages.map((x) => x.h).join(","));
+      chunks.push(same ?? { h: await this.putObject({ pages }), first: pages[0].first, pages: pages.length, n: pages.reduce((a, x) => a + x.n, 0) });
+    }
+    return { chunks, n };
+  }
+  /** One write at a time: each starts from the root the last one left. */
+  serial(f) {
+    const run = this.writing.then(f, f);
+    this.writing = run.catch(() => {
+    });
+    return run;
+  }
+  // ---------------------------------------------------------------- what an app uses
+  /** How big the book is. */
+  async stats() {
+    const r = await this.rootNow();
+    const pages = (t) => t.chunks.reduce((a, c) => a + c.pages, 0);
+    return { entries: r.trees.d.n, pages: pages(r.trees.d), indexEntries: r.trees.i.n, indexPages: pages(r.trees.i), encrypted: this.encrypted, search: r.search, updatedAt: r.at };
+  }
+  /** One entry's value (undefined: no such key). */
+  async get(key) {
+    return await this.treeGet((await this.rootNow()).trees.d, String(key));
+  }
+  /** Entries in key order: between keys, or starting with a prefix. */
+  async *range(range = {}) {
+    for await (const e of this.treeScan((await this.rootNow()).trees.d, range)) yield e;
+  }
+  async set(key, value) {
+    await this.setMany([[key, value]]);
+  }
+  async delete(key) {
+    await this.setMany([[key, void 0]]);
+  }
+  /**
+   * Many entries at once (an import): [key, value] pairs, or an object of them; a value of undefined
+   * deletes its key. Much faster than one at a time: each page is written once.
+   */
+  setMany(entries, onProgress) {
+    return this.serial(async () => {
+      const list = [];
+      const iter = typeof entries[Symbol.iterator] === "function" ? entries : Object.entries(entries);
+      for (const [k, v] of iter) {
+        if (typeof k !== "string") throw new Error("A key is a string");
+        list.push([k, v === void 0 ? void 0 : JSON.parse(JSON.stringify(v))]);
+      }
+      const changes = await sortChanges(list);
+      const root = JSON.parse(JSON.stringify(await this.rootNow()));
+      const total = changes.length;
+      let pagesWritten = 0;
+      const index = [];
+      if (root.search) {
+        const fresh = !root.trees.d.n;
+        for (let i = 0; i < changes.length; i++) {
+          const [key, value] = changes[i];
+          let doc;
+          if (!fresh) {
+            const had = await this.treeGet(root.trees.d, key);
+            doc = had === void 0 ? void 0 : await this.treeGet(root.trees.i, keyKey(key));
+            if (had !== void 0 && doc) {
+              const { terms, length } = wordsOf(had);
+              for (const t of terms.keys()) index.push([postingKey(t, doc), void 0]);
+              root.docs--;
+              root.words -= length;
+              if (value === void 0) {
+                index.push([docKey(doc), void 0], [keyKey(key), void 0]);
+              }
+            }
+          }
+          if (value !== void 0) {
+            doc ?? (doc = (root.nextDoc++).toString(36));
+            const { terms, length } = wordsOf(value);
+            for (const [t, at] of terms) index.push([postingKey(t, doc), at]);
+            index.push([docKey(doc), [key, length]], [keyKey(key), doc]);
+            root.docs++;
+            root.words += length;
+          }
+          if (i % 100 === 0) {
+            onProgress?.({ done: i, total, stage: "indexing" });
+            await turn();
+          }
+        }
+      }
+      onProgress?.({ done: 0, total, stage: "writing" });
+      root.trees.d = await this.treeApply(root.trees.d, changes, () => onProgress?.({ done: ++pagesWritten, total, stage: "writing" }));
+      if (index.length) {
+        const merged = await sortChanges(index);
+        root.trees.i = await this.treeApply(root.trees.i, merged, () => onProgress?.({ done: ++pagesWritten, total, stage: "writing" }));
+      }
+      await this.saveRoot(root);
+      onProgress?.({ done: total, total, stage: "writing" });
+      return { written: total, pages: pagesWritten };
+    });
+  }
+  /**
+   * Full text search. Words must all be there (in any order); "a phrase" in quotes must be there as
+   * written; a word ending in * matches every word starting with it (lov*). Best first (BM25).
+   */
+  async search(query, options = {}) {
+    const started = Date.now();
+    const root = await this.rootNow();
+    if (!root.search) throw new Error("This book isn\u2019t indexed for search");
+    const limit = Math.max(1, Math.min(1e3, options.limit ?? 20));
+    const clauses = [];
+    for (const m of String(query ?? "").matchAll(/"([^"]*)"|(\S+)/g)) {
+      if (m[1] !== void 0) {
+        const terms2 = bookWords(m[1]);
+        if (terms2.length) clauses.push({ kind: terms2.length > 1 ? "phrase" : "word", terms: terms2 });
+        continue;
+      }
+      const raw = m[2];
+      const star = raw.endsWith("*");
+      const terms = bookWords(star ? raw.slice(0, -1) : raw);
+      if (!terms.length) continue;
+      if (star) {
+        clauses.push(...terms.slice(0, -1).map((t) => ({ kind: "word", terms: [t] })));
+        clauses.push({ kind: "prefix", terms: [terms[terms.length - 1]] });
+      } else clauses.push(...terms.map((t) => ({ kind: "word", terms: [t] })));
+    }
+    if (!clauses.length) return { hits: [], total: 0, ms: Date.now() - started };
+    const tree = root.trees.i;
+    const postings = async (term, prefix) => {
+      const out = /* @__PURE__ */ new Map();
+      for await (const [k, v] of this.treeScan(tree, { prefix: prefix ? `t ${term}` : `t ${term} ` })) {
+        const doc = k.slice(k.lastIndexOf(" ") + 1);
+        const had = out.get(doc);
+        if (had) had.push(...v);
+        else out.set(doc, [...v]);
+      }
+      return out;
+    };
+    const scored = [];
+    let docs = null;
+    const perClause = [];
+    for (const c of clauses) {
+      let hits2;
+      if (c.kind === "phrase") {
+        const lists = [];
+        for (const t of c.terms) lists.push(await postings(t, false));
+        hits2 = /* @__PURE__ */ new Map();
+        for (const [doc, first] of lists[0]) {
+          if (!lists.every((l) => l.has(doc))) continue;
+          const sets = lists.map((l) => new Set(l.get(doc)));
+          const at = first.filter((p) => sets.every((s, i) => s.has(p + i)));
+          if (at.length) hits2.set(doc, at);
+        }
+      } else hits2 = await postings(c.terms[0], c.kind === "prefix");
+      perClause.push({ tf: new Map([...hits2].map(([d, p]) => [d, p.length])), df: hits2.size });
+      const was = docs;
+      docs = was ? new Map([...was.entries()].filter((x) => hits2.has(x[0]))) : hits2;
+      if (!docs.size) break;
+      await turn();
+    }
+    const found = docs ? [...docs.keys()] : [];
+    for (const doc of found) scored.push({ doc, tf: perClause.map((x) => x.tf.get(doc) ?? 0), df: perClause.map((x) => x.df) });
+    const N = Math.max(1, root.docs);
+    const avg = root.words / N || 1;
+    const results = [];
+    for (let i = 0; i < scored.length; i++) {
+      const s = scored[i];
+      const d = await this.treeGet(tree, docKey(s.doc));
+      if (!d) continue;
+      const len = d[1] || 1;
+      let score = 0;
+      for (let j = 0; j < s.tf.length; j++) {
+        const idf = Math.log(1 + (N - s.df[j] + 0.5) / (s.df[j] + 0.5));
+        score += idf * (s.tf[j] * (BM25_K1 + 1)) / (s.tf[j] + BM25_K1 * (1 - BM25_B + BM25_B * len / avg));
+      }
+      results.push({ key: d[0], score });
+      if (i % 1e3 === 0) await turn();
+    }
+    results.sort((a, b) => b.score - a.score || (a.key < b.key ? -1 : 1));
+    const top = results.slice(0, limit);
+    const hits = [];
+    for (const r of top) hits.push(options.values === false ? r : { ...r, value: await this.get(r.key) });
+    return { hits, total: results.length, ms: Date.now() - started };
+  }
+};
+
 // src/index.ts
 var MESH_SIGNAL_PAYLOAD_TYPE = "pp-signal-v1";
 function isMeshSignalPayload(value) {
@@ -9837,10 +10377,10 @@ var PartialMesh = class {
     return BigInt((leftHash ^ rightHash) >>> 0);
   }
   cecrNumericPeerId(peerId) {
-    const hex = this.normalizePeerId(peerId).replace(/-/g, "").toLowerCase();
-    if (hex.length !== 64 || !this.isHexId(hex)) return null;
+    const hex2 = this.normalizePeerId(peerId).replace(/-/g, "").toLowerCase();
+    if (hex2.length !== 64 || !this.isHexId(hex2)) return null;
     try {
-      return BigInt(`0x${hex}`);
+      return BigInt(`0x${hex2}`);
     } catch {
       return null;
     }
@@ -11946,6 +12486,18 @@ var PeerPigeonNode = class _PeerPigeonNode {
     return this.serverLink;
   }
   /**
+   * A book (src/book.ts): a sorted key/value store of any size with full text search, its pages kept on
+   * the storage servers. name: which book (every device that opens the name opens the same book);
+   * passphrase: encrypt it on this device (readers need the same one). Needs storage servers.
+   */
+  async openBook(name, options = {}) {
+    const room = await this.openStorage(`book:${String(name ?? "").trim()}`);
+    const until = Date.now() + 2e4;
+    while (!this.serverLink && Date.now() < until) await new Promise((r) => setTimeout(r, 200));
+    if (!this.serverLink) throw new Error("A book needs storage servers, and none are linked");
+    return new PeerPigeonBook(room, this.serverLink, { ...options, name }).load();
+  }
+  /**
    * A node in the storage servers' scope, on the same relays as this one: for
    * a server (role 'storage', dialing other servers) or a peer's link to them.
    */
@@ -12135,6 +12687,7 @@ var index_default = PartialMesh;
   NEGOTIATION_DEAD_TRANSPORT_DEADLINE_MS,
   NEGOTIATION_OFFER_DEADLINE_MS,
   PartialMesh,
+  PeerPigeonBook,
   PeerPigeonCryptoProtocol,
   PeerPigeonNode,
   PeerPigeonStorage,
@@ -12151,6 +12704,8 @@ var index_default = PartialMesh;
   StorageServer,
   StorageServerLink,
   blobAddress,
+  bookTerm,
+  bookWords,
   chooseRelays,
   directRelaySupported,
   discoverClosestSignalingServer,
