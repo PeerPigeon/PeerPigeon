@@ -314,7 +314,14 @@ declare class StorageServerLink {
      * taken it and the others have had a moment more (the servers pass it on among themselves), not after
      * the slowest: a server whose answer was lost held each piece of a picture up to 20 s.
      */
-    putBlob(bytes: Uint8Array): Promise<number>;
+    putBlob(bytes: Uint8Array, options?: {
+        lease?: boolean;
+    }): Promise<number>;
+    /**
+     * Room book pages still in use (by their content hash, as getBlob takes them): each of their servers
+     * starts their time again. Pages put without a lease aren't affected.
+     */
+    renewBlobs(hashes: string[]): Promise<void>;
     /** One server takes a blob: asked again when its answer does not come (a frame lost on the way). */
     private putOn;
     /** Servers that answered this page's recent blob reads, newest first. */
@@ -378,6 +385,17 @@ interface ServerRecordStore {
         bytes: number;
     }>;
     /**
+     * Blobs that expire (a room book's pages): `at` is when each was put or last renewed. A blob put once
+     * without a lease is kept for good (another use of the same bytes). A store without these keeps every
+     * blob for good.
+     */
+    leaseBlob?(address: string, at: number): Promise<void>;
+    keepBlob?(address: string): Promise<void>;
+    /** Whether a blob expires, and when it was last renewed (null: kept for good, or not here). */
+    blobLease?(address: string): Promise<number | null>;
+    /** The expiring blobs not renewed since `before`, taken out of the store. */
+    dropExpiredBlobs?(before: number): Promise<string[]>;
+    /**
      * Clearing (asked by the server's owner): takes these slots' records out (a real server moves them aside
      * rather than deleting them), keeps that they were cleared at `at`, and resolves with how many it had.
      * A store without it can't be cleared.
@@ -402,6 +420,11 @@ declare class MemoryServerRecordStore implements ServerRecordStore {
         count: number;
         bytes: number;
     }>;
+    private readonly leases;
+    leaseBlob(address: string, at: number): Promise<void>;
+    keepBlob(address: string): Promise<void>;
+    blobLease(address: string): Promise<number | null>;
+    dropExpiredBlobs(before: number): Promise<string[]>;
     private readonly clearedMap;
     remove(room: string, slots: string[], at: number, _options?: {
         erase?: boolean;
@@ -433,6 +456,12 @@ interface StatsPass {
     gsig: string;
 }
 interface StorageServerOptions {
+    /**
+     * How many days a room book's page is kept after it was last put or renewed (7 by default). Readers and
+     * folders renew the pages of the books they use; a room whose book went is read from its records, and
+     * its next fold makes a new book. Other blobs (files, media) are kept for good.
+     */
+    pageDays?: number;
     /**
      * The signing key of the account that runs this server (a PigeonIdP account's `pub`), or a function
      * giving it. Anyone can ask a server who its owner is; only the owner gets its stats.
@@ -497,10 +526,13 @@ declare class StorageServer {
     /** For each room: the peers following its history, and whose pass each came with (null: the owner's). */
     private readonly followers;
     private sampler;
+    private sweeper;
     constructor(node: PeerPigeonNode, store?: ServerRecordStore, options?: StorageServerOptions);
     /** Called with each record this server takes (a write, or one handed to it). */
     onRecord(listener: (rec: ServerRecord) => void): void;
     start(): Promise<void>;
+    /** Room book pages nobody renewed for pageDays: dropped. Resolves with how many. */
+    dropOldPages(now?: number): Promise<number>;
     /** The server's numbers to those following them, when they changed. */
     private sendStats;
     /** Once a minute: how many are in each room watched here (people, and peers with a role). */
@@ -1298,6 +1330,7 @@ declare class PeerPigeonStorage {
     private readonly searchOption;
     private healMarginMs;
     private healEveryMs;
+    private lastRenew;
     private lastHeal;
     private folding;
     private foldTimer;
@@ -1437,6 +1470,11 @@ declare class PeerPigeonStorage {
     private bookRoom;
     /** The room's book as the servers have it now (read again at most every two seconds), or null. */
     private roomBook;
+    /**
+     * Once a day from here: the book's pages renewed on the servers (they drop pages nobody renews). A book
+     * whose pages are gone starts again: read from the records until the next fold, which makes it anew.
+     */
+    private renewBook;
     /** Folds now and then while the room's servers are linked (a random wait first, so peers don't all at once). */
     private scheduleFold;
     /**
@@ -2018,8 +2056,12 @@ declare class FileShares {
 
 /** Where a book's pages live (StorageServerLink): blobs named by their SHA-256. */
 interface BookBlobs {
-    putBlob(bytes: Uint8Array): Promise<number>;
+    putBlob(bytes: Uint8Array, options?: {
+        lease?: boolean;
+    }): Promise<number>;
     getBlob(hash: string): Promise<Uint8Array | null>;
+    /** Pages put with a lease, still in use: the servers start their time again. */
+    renewBlobs?(hashes: string[]): Promise<void>;
 }
 /** Where a book's root lives (a PeerPigeonStorage room). */
 interface BookRoom {
@@ -2047,6 +2089,11 @@ interface BookOptions {
     pageBytes?: number;
     /** Index text for search: true by default. */
     search?: boolean;
+    /**
+     * Pages that expire on the servers unless renewed (renew()): for a book whose entries are kept apart
+     * too, as a storage room's are. A book that is its entries' only copy keeps its pages for good.
+     */
+    lease?: boolean;
     /** What of an entry is indexed for search (by default, the whole value): its text is found anywhere in it. */
     text?: (key: string, value: unknown) => unknown;
 }
@@ -2099,6 +2146,7 @@ declare class PeerPigeonBook {
     private readonly reading;
     private writing;
     private readonly textOf;
+    private readonly lease;
     constructor(room: BookRoom, blobs: BookBlobs, options: BookOptions);
     private cryptoKey;
     /** What leaves this device: the JSON, or (with a passphrase) its ciphertext with its IV in front. */
@@ -2110,6 +2158,16 @@ declare class PeerPigeonBook {
     private readAhead;
     /** The book's root, as the storage servers have it now (a new book: an empty one). */
     load(): Promise<this>;
+    /**
+     * Every page and chunk the book's root names, renewed on the servers (a book with a lease): resolves
+     * with how many. Whether they could all be read is checked too: false when one is gone.
+     */
+    renew(): Promise<{
+        renewed: number;
+        whole: boolean;
+    }>;
+    /** Starts the book again, empty (its pages gone from the servers): written by the next change. */
+    startOver(): void;
     private rootNow;
     private saveRoot;
     private pagesOf;

@@ -27,8 +27,10 @@ import { subtle } from './subtle.js';
 
 /** Where a book's pages live (StorageServerLink): blobs named by their SHA-256. */
 export interface BookBlobs {
-  putBlob(bytes: Uint8Array): Promise<number>;
+  putBlob(bytes: Uint8Array, options?: { lease?: boolean }): Promise<number>;
   getBlob(hash: string): Promise<Uint8Array | null>;
+  /** Pages put with a lease, still in use: the servers start their time again. */
+  renewBlobs?(hashes: string[]): Promise<void>;
 }
 /** Where a book's root lives (a PeerPigeonStorage room). */
 export interface BookRoom {
@@ -50,6 +52,11 @@ export interface BookOptions {
   pageBytes?: number;
   /** Index text for search: true by default. */
   search?: boolean;
+  /**
+   * Pages that expire on the servers unless renewed (renew()): for a book whose entries are kept apart
+   * too, as a storage room's are. A book that is its entries' only copy keeps its pages for good.
+   */
+  lease?: boolean;
   /** What of an entry is indexed for search (by default, the whole value): its text is found anywhere in it. */
   text?: (key: string, value: unknown) => unknown;
 }
@@ -226,6 +233,7 @@ export class PeerPigeonBook {
   private readonly reading = new Map<string, Promise<unknown>>();
   private writing: Promise<unknown> = Promise.resolve();
   private readonly textOf: (key: string, value: unknown) => unknown;
+  private readonly lease: boolean;
 
   constructor(room: BookRoom, blobs: BookBlobs, options: BookOptions) {
     const name = String(options?.name ?? '').trim();
@@ -239,6 +247,7 @@ export class PeerPigeonBook {
     this.pageBytes = Math.max(4096, Math.min(120_000, Number(options.pageBytes) || DEFAULT_PAGE_BYTES));
     this.wantSearch = options.search !== false;
     this.textOf = typeof options.text === 'function' ? options.text : (_key, value) => value;
+    this.lease = options.lease === true;
   }
 
   // ---------------------------------------------------------------- sealing
@@ -285,7 +294,7 @@ export class PeerPigeonBook {
     let took = 0;
     for (let attempt = 0; attempt < PUT_TRIES && !took; attempt++) {
       if (attempt) await new Promise((r) => setTimeout(r, 1000 * attempt));
-      took = await this.blobs.putBlob(bytes).catch((e) => { if (/at most/.test(String(e?.message))) throw new Error('An entry is too big for a page of the book (about 150 KB at most)'); return 0; });
+      took = await this.blobs.putBlob(bytes, this.lease ? { lease: true } : undefined).catch((e) => { if (/at most/.test(String(e?.message))) throw new Error('An entry is too big for a page of the book (about 150 KB at most)'); return 0; });
     }
     if (!took) throw new Error('No storage server took a page of the book: try again once they are linked');
     this.cache.set(h, value);
@@ -324,6 +333,28 @@ export class PeerPigeonBook {
     this.root = root;
     return this;
   }
+  /**
+   * Every page and chunk the book's root names, renewed on the servers (a book with a lease): resolves
+   * with how many. Whether they could all be read is checked too: false when one is gone.
+   */
+  async renew(): Promise<{ renewed: number; whole: boolean }> {
+    if (!this.lease || !this.blobs.renewBlobs) return { renewed: 0, whole: true };
+    const root = await this.rootNow();
+    const hashes: string[] = [];
+    let whole = true;
+    for (const tree of [root.trees.d, root.trees.i]) {
+      for (const c of tree.chunks) {
+        hashes.push(c.h);
+        try { for (const p of (await this.getObject<{ pages: PageRef[] }>(c.h)).pages) hashes.push(p.h); } catch { whole = false; }
+      }
+    }
+    await this.blobs.renewBlobs(hashes);
+    return { renewed: hashes.length, whole };
+  }
+
+  /** Starts the book again, empty (its pages gone from the servers): written by the next change. */
+  startOver(): void { this.root = emptyRoot(this.wantSearch); this.cache.clear(); }
+
   private async rootNow(): Promise<Root> { if (!this.root) await this.load(); return this.root!; }
   private async saveRoot(root: Root): Promise<void> {
     root.at = Date.now();

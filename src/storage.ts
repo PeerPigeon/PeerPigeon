@@ -471,6 +471,7 @@ export class PeerPigeonStorage {
   private readonly searchOption: boolean;
   private healMarginMs = 60_000;
   private healEveryMs = 3_600_000;
+  private lastRenew = 0;
   private lastHeal = 0;
   private folding: Promise<number | null> | null = null;
   private foldTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1312,15 +1313,29 @@ export class PeerPigeonStorage {
         name: `peerpigeon-room:${this.serverIds!.room}`,
         secret: this.serverIds!.seed,
         search: this.searchOption,
+        // Its pages expire unless used: the records are kept on the servers apart from it.
+        lease: true,
         // Only a record's value is searched (not who signed it, or when).
         text: (_key, m) => (this.isStorageMutation(m) && m.op === 'upsert' && m.record ? m.record.value : null),
       });
       await book.load();
       this.book = book;
       this.bookReadAt = Date.now();
+      void this.renewBook(book);
       return book;
     })().finally(() => { this.bookReading = null; });
     return await this.bookReading;
+  }
+
+  /**
+   * Once a day from here: the book's pages renewed on the servers (they drop pages nobody renews). A book
+   * whose pages are gone starts again: read from the records until the next fold, which makes it anew.
+   */
+  private async renewBook(book: PeerPigeonBook, force = false): Promise<void> {
+    if (!force && Date.now() - this.lastRenew < 24 * 60 * 60 * 1000) return;
+    this.lastRenew = Date.now();
+    const { whole } = await book.renew().catch(() => ({ whole: true }));
+    if (!whole && this.book === book) { book.startOver(); this.bookSeen = {}; }
   }
 
   /** Folds now and then while the room's servers are linked (a random wait first, so peers don't all at once). */
@@ -1424,6 +1439,7 @@ export class PeerPigeonStorage {
     if (this.owner && this.signingKeys?.pub !== this.owner) return null;
     const book = await this.roomBook();
     if (!book) return null;
+    await this.renewBook(book).catch(() => {});
     await this.healOwn(book).catch(() => {});
     const since = { ...this.bookSeen };
     const recent: StorageMutation[] = [];

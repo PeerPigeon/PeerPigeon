@@ -160,7 +160,10 @@ type Msg =
   | { pp: typeof PP; t: 'changed'; rec: Omit<ServerRecord, 'wh'> }
   | { pp: typeof PP; t: 'sync'; recs: ServerRecord[] }
   // A blob goes as base64 ('d'), or as bytes ('bytes': sent by sendBytes, to one that reads them).
-  | { pp: typeof PP; t: 'bput'; req?: string; addr: string; d?: string; bytes?: Uint8Array }
+  // lease: a room book's page (book-storage.md): dropped when nobody renews it for the server's pageDays.
+  | { pp: typeof PP; t: 'bput'; req?: string; addr: string; d?: string; bytes?: Uint8Array; lease?: 1 }
+  // Pages still in use (a room's book was read or folded): their time starts again.
+  | { pp: typeof PP; t: 'renew'; addrs: string[] }
   | { pp: typeof PP; t: 'back'; req: string; ok: boolean; bytes?: Uint8Array }
   // bin: the asker reads bytes (the answer may come as bytes).
   | { pp: typeof PP; t: 'bget'; req: string; addr: string; bin?: 1 }
@@ -815,7 +818,7 @@ export class StorageServerLink {
    * taken it and the others have had a moment more (the servers pass it on among themselves), not after
    * the slowest: a server whose answer was lost held each piece of a picture up to 20 s.
    */
-  async putBlob(bytes: Uint8Array): Promise<number> {
+  async putBlob(bytes: Uint8Array, options: { lease?: boolean } = {}): Promise<number> {
     if (bytes.length > MAX_BLOB_BYTES) throw new Error(`a blob is at most ${MAX_BLOB_BYTES} bytes`);
     const { address, sealed } = await sealBlob(bytes);
     // Kept here too: this page has it at once, and gives it to neighbours that ask (see swarm).
@@ -827,7 +830,7 @@ export class StorageServerLink {
       let grace: ReturnType<typeof setTimeout> | null = null;
       const finish = () => { if (!done) { done = true; if (grace) clearTimeout(grace); resolve(took); } };
       for (const id of servers) {
-        void this.putOn(id, address, sealed).then((ok) => {
+        void this.putOn(id, address, sealed, options.lease === true).then((ok) => {
           if (ok) { took++; grace ??= setTimeout(finish, PUT_GRACE_MS); }
           if (--open === 0) finish();
         });
@@ -835,15 +838,29 @@ export class StorageServerLink {
     });
   }
 
+  /**
+   * Room book pages still in use (by their content hash, as getBlob takes them): each of their servers
+   * starts their time again. Pages put without a lease aren't affected.
+   */
+  async renewBlobs(hashes: string[]): Promise<void> {
+    const byServer = new Map<string, string[]>();
+    for (const h of hashes) {
+      if (!validId(h)) continue;
+      const address = await blobAddress(h);
+      for (const id of await this.serversForBlob(address, 0)) { let l = byServer.get(id); if (!l) byServer.set(id, l = []); l.push(address); }
+    }
+    for (const [id, addrs] of byServer) for (let i = 0; i < addrs.length; i += 2000) this.send(id, { pp: PP, t: 'renew', addrs: addrs.slice(i, i + 2000) });
+  }
+
   /** One server takes a blob: asked again when its answer does not come (a frame lost on the way). */
-  private async putOn(id: string, address: string, sealed: Uint8Array): Promise<boolean> {
+  private async putOn(id: string, address: string, sealed: Uint8Array, lease = false): Promise<boolean> {
     for (let attempt = 0; attempt < BLOB_TRIES && !this.closed; attempt++) {
       if (!this.node.getConnectedPeers().includes(id)) return false;
       const req = newReq();
       // A server that has sent us bytes reads them too: the blob as bytes (no base64).
       const a = this.readsBytes.has(id)
-        ? await this.ask(id, { pp: PP, t: 'bput', req, addr: address }, BLOB_PUT_MS, sealed)
-        : await this.ask(id, { pp: PP, t: 'bput', req, addr: address, d: toB64(sealed) }, BLOB_PUT_MS);
+        ? await this.ask(id, { pp: PP, t: 'bput', req, addr: address, ...(lease ? { lease: 1 as const } : {}) }, BLOB_PUT_MS, sealed)
+        : await this.ask(id, { pp: PP, t: 'bput', req, addr: address, d: toB64(sealed), ...(lease ? { lease: 1 as const } : {}) }, BLOB_PUT_MS);
       if (a) { this.answered(id); return a.t === 'back' && a.ok; }
     }
     this.unanswered(id);
@@ -1041,6 +1058,17 @@ export interface ServerRecordStore {
   blobs?(): Promise<string[]>;
   blobUsage?(): Promise<{ count: number; bytes: number }>;
   /**
+   * Blobs that expire (a room book's pages): `at` is when each was put or last renewed. A blob put once
+   * without a lease is kept for good (another use of the same bytes). A store without these keeps every
+   * blob for good.
+   */
+  leaseBlob?(address: string, at: number): Promise<void>;
+  keepBlob?(address: string): Promise<void>;
+  /** Whether a blob expires, and when it was last renewed (null: kept for good, or not here). */
+  blobLease?(address: string): Promise<number | null>;
+  /** The expiring blobs not renewed since `before`, taken out of the store. */
+  dropExpiredBlobs?(before: number): Promise<string[]>;
+  /**
    * Clearing (asked by the server's owner): takes these slots' records out (a real server moves them aside
    * rather than deleting them), keeps that they were cleared at `at`, and resolves with how many it had.
    * A store without it can't be cleared.
@@ -1065,6 +1093,15 @@ export class MemoryServerRecordStore implements ServerRecordStore {
   async putBlob(address: string, sealed: Uint8Array) { this.blobMap.set(address, sealed); }
   async blobs() { return [...this.blobMap.keys()]; }
   async blobUsage() { let bytes = 0; for (const b of this.blobMap.values()) bytes += b.length; return { count: this.blobMap.size, bytes }; }
+  private readonly leases = new Map<string, number>();
+  async leaseBlob(address: string, at: number) { this.leases.set(address, at); }
+  async keepBlob(address: string) { this.leases.delete(address); }
+  async blobLease(address: string) { return this.blobMap.has(address) ? (this.leases.get(address) ?? null) : null; }
+  async dropExpiredBlobs(before: number) {
+    const out: string[] = [];
+    for (const [a, at] of this.leases) if (at < before) { this.leases.delete(a); this.blobMap.delete(a); out.push(a); }
+    return out;
+  }
   private readonly clearedMap = new Map<string, number>();
   async remove(room: string, slots: string[], at: number, _options?: { erase?: boolean }) {
     let moved = 0;
@@ -1118,6 +1155,12 @@ export const clearText = (serverId: string, room: string, slots: string[], at: n
 export interface StatsPass { by: string; until: number; gsig: string }
 
 export interface StorageServerOptions {
+  /**
+   * How many days a room book's page is kept after it was last put or renewed (7 by default). Readers and
+   * folders renew the pages of the books they use; a room whose book went is read from its records, and
+   * its next fold makes a new book. Other blobs (files, media) are kept for good.
+   */
+  pageDays?: number;
   /**
    * The signing key of the account that runs this server (a PigeonIdP account's `pub`), or a function
    * giving it. Anyone can ask a server who its owner is; only the owner gets its stats.
@@ -1175,6 +1218,7 @@ export class StorageServer {
   /** For each room: the peers following its history, and whose pass each came with (null: the owner's). */
   private readonly followers = new Map<string, Map<string, string | null>>();
   private sampler: ReturnType<typeof setInterval> | null = null;
+  private sweeper: ReturnType<typeof setInterval> | null = null;
 
   constructor(
     private readonly node: PeerPigeonNode,
@@ -1204,6 +1248,18 @@ export class StorageServer {
     (this.timer as { unref?: () => void }).unref?.();
     this.sampler = setInterval(() => void this.sampleRooms(), MINUTE_MS);
     (this.sampler as { unref?: () => void }).unref?.();
+    this.sweeper = setInterval(() => void this.dropOldPages(), 60 * MINUTE_MS);
+    (this.sweeper as { unref?: () => void }).unref?.();
+  }
+
+  /** Room book pages nobody renewed for pageDays: dropped. Resolves with how many. */
+  async dropOldPages(now = Date.now()): Promise<number> {
+    if (!this.store.dropExpiredBlobs) return 0;
+    const days = Number(this.options.pageDays ?? 7);
+    if (!(days > 0)) return 0;
+    const gone = await this.store.dropExpiredBlobs(now - days * 24 * 60 * MINUTE_MS).catch(() => [] as string[]);
+    for (const a of gone) this.placedBlobs.delete(a);
+    return gone.length;
   }
 
   /** The server's numbers to those following them, when they changed. */
@@ -1256,6 +1312,7 @@ export class StorageServer {
   async close(): Promise<void> {
     if (this.timer) clearInterval(this.timer);
     if (this.sampler) clearInterval(this.sampler);
+    if (this.sweeper) clearInterval(this.sweeper);
     if (this.statsTimer) clearInterval(this.statsTimer);
     await this.node.destroy().catch(() => {});
   }
@@ -1392,17 +1449,30 @@ export class StorageServer {
         const ok = !!this.store.putBlob && validId(data.addr) && !!sealed && sealed.length <= MAX_BLOB_BYTES + 64;
         if (ok) {
           const have = await this.store.getBlob!(data.addr);
+          const lease = data.lease === 1;
           if (!have) {
             await this.store.putBlob!(data.addr, sealed!);
+            if (lease) await this.store.leaseBlob?.(data.addr, Date.now());
             if (this.node.getPeerRole(from) !== STORAGE_SERVER_ROLE) {
               const selfId = this.node.getClientId();
               for (const id of closestIds(data.addr, await this.servers(), this.hashed)) {
-                if (id !== selfId && id !== from && this.node.getConnectedPeers().includes(id)) this.send(id, { pp: PP, t: 'bput', addr: data.addr, d: typeof data.d === 'string' ? data.d : toB64(sealed!) });
+                if (id !== selfId && id !== from && this.node.getConnectedPeers().includes(id)) this.send(id, { pp: PP, t: 'bput', addr: data.addr, d: typeof data.d === 'string' ? data.d : toB64(sealed!), ...(lease ? { lease: 1 as const } : {}) });
               }
             }
+          } else if (!lease) {
+            // The same bytes put for another use: kept for good.
+            await this.store.keepBlob?.(data.addr);
+          } else if ((await this.store.blobLease?.(data.addr)) != null) {
+            await this.store.leaseBlob?.(data.addr, Date.now());
           }
         }
         if (data.req) this.send(from, { pp: PP, t: 'back', req: data.req, ok });
+        return;
+      }
+      case 'renew': {
+        if (!Array.isArray(data.addrs) || !this.store.blobLease || !this.store.leaseBlob) return;
+        const now = Date.now();
+        for (const a of data.addrs.slice(0, 5000)) if (validId(a) && (await this.store.blobLease(a)) != null) await this.store.leaseBlob(a, now);
         return;
       }
       case 'bget': {
@@ -1538,7 +1608,8 @@ export class StorageServer {
         const sealed = await this.store.getBlob(addr);
         if (!sealed) continue;
         const d = toB64(sealed);
-        for (const id of todo) this.send(id, { pp: PP, t: 'bput', addr, d });
+        const lease = (await this.store.blobLease?.(addr)) != null;
+        for (const id of todo) this.send(id, { pp: PP, t: 'bput', addr, d, ...(lease ? { lease: 1 as const } : {}) });
         this.placedBlobs.set(addr, [...given.filter((id) => closest.includes(id)), ...todo]);
       }
     }

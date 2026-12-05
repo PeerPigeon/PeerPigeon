@@ -288,3 +288,47 @@ test("search a room's values: from its book's index and what came after it, or r
     for (const p of [a, b]) { await p.storage.close(); await p.link.close(); }
   }
 });
+
+test("a room book's pages expire unless renewed; files never do; a room whose book went reads its records and folds anew", async () => {
+  const scope = makeScope();
+  const s = new StorageServer(scope.node(hex('1'), STORAGE_SERVER_ROLE), undefined, { pageDays: 7 });
+  await s.start();
+  const a = await peer(scope, 'a');
+  await settle();
+  for (let i = 0; i < 40; i++) await a.storage.put('public', `k/${i}`, i);
+  await settle(100);
+  await a.storage.fold(true);
+  await settle(100);
+  // A file's chunk (no lease): kept for good.
+  const file = new TextEncoder().encode('a file chunk, not a page');
+  assert.ok(await a.link.putBlob(file) > 0);
+  const day = 24 * 60 * 60 * 1000;
+  const pages = (await s['store'].blobs()).length;
+  assert.ok(pages >= 3, 'the book has pages and a file chunk');
+  assert.equal(await s.dropOldPages(Date.now() + 6 * day), 0, 'not yet');
+  // Renewed (a reader opened the room): their time starts again.
+  await (await a.storage['roomBook']()).renew();
+  await settle(50);
+  assert.equal(await s.dropOldPages(Date.now() + 6 * day), 0);
+  // Nobody renews them for longer than pageDays: the pages go, the file's chunk stays.
+  const dropped = await s.dropOldPages(Date.now() + 8 * day);
+  assert.equal(dropped, pages - 1);
+  assert.equal((await s['store'].blobs()).length, 1);
+  assert.ok(await a.link.getBlob((await import('node:crypto')).createHash('sha256').update(file).digest('hex')));
+  // A new device lists the room from its records; the book noticed gone starts over and is folded anew.
+  const b = await peer(scope, 'b');
+  await settle();
+  b.storage['bookReadAt'] = 0;
+  assert.equal((await b.storage.list('public')).length, 40, 'every record, read from the servers');
+  const book = await b.storage['roomBook']();
+  await b.storage['renewBook'](book, true);
+  assert.equal(await b.storage.fold(true), 40, 'folded anew, all of it');
+  await settle(100);
+  const c = await peer(scope, 'c');
+  await settle();
+  c.link.listed = 0;
+  assert.equal((await c.storage.list('public')).length, 40);
+  assert.equal(c.link.listed, 0, 'from the new book');
+  for (const p of [a, b, c]) { await p.storage.close(); await p.link.close(); }
+  await s.close();
+});
