@@ -1283,6 +1283,12 @@ declare class PeerPigeonStorage {
     private bookReading;
     /** What the next root written says each server's time was (set by a fold just before it writes). */
     private foldSeen;
+    /** Book entries already checked: whether each may be read. */
+    private readonly checkedEntries;
+    /** How much older than the book a record must be to count as left out of it (clocks differ). */
+    private healMarginMs;
+    private healEveryMs;
+    private lastHeal;
     private folding;
     private foldTimer;
     private lastFold;
@@ -1405,6 +1411,21 @@ declare class PeerPigeonStorage {
      * from the servers. Resolves with how many were folded, or null when there was nothing to do.
      */
     fold(force?: boolean): Promise<number | null>;
+    /**
+     * Whether a book entry may be read as a record: signed by whoever may write it (its owner for a user
+     * record, the room's owner in an owned room), as a change from a peer must be. A signed room takes no
+     * unsigned entry. Checked once for each signature.
+     */
+    private bookEntryOk;
+    /**
+     * A fold by someone else may have left out a record this node wrote, or put an older one in its place:
+     * readers would then not see it (they ask the servers only for what came after the book). Once an hour
+     * (and on the first fold here), every record of the room's servers that this node signed, and that the
+     * book doesn't have as it is, is written again, so the servers take it as new and every reader lists it.
+     */
+    private healOwn;
+    /** Whether the book was folded after this time (a record written before it should be in it). */
+    private bookHasPassed;
     private foldNow;
     /**
      * The room's servers came up: everything kept here (but private) goes to

@@ -5294,6 +5294,7 @@ var PeerPigeonBook = class {
 
 // src/storage.ts
 var TOMBSTONE_SPACE = "~deleted";
+var BOOK_SPACES = ["public", "user", "epublic"];
 var TOMBSTONE_KEEP_MS = 180 * 24 * 60 * 60 * 1e3;
 var MemoryStorageDriver = class {
   constructor() {
@@ -5416,6 +5417,12 @@ var PeerPigeonStorage = class {
     this.bookReading = null;
     /** What the next root written says each server's time was (set by a fold just before it writes). */
     this.foldSeen = {};
+    /** Book entries already checked: whether each may be read. */
+    this.checkedEntries = /* @__PURE__ */ new Map();
+    /** How much older than the book a record must be to count as left out of it (clocks differ). */
+    this.healMarginMs = 6e4;
+    this.healEveryMs = 36e5;
+    this.lastHeal = 0;
     this.folding = null;
     this.foldTimer = null;
     this.lastFold = 0;
@@ -5991,11 +5998,13 @@ var PeerPigeonStorage = class {
     try {
       const { tag } = await this.slotOf(space, "");
       const newest = /* @__PURE__ */ new Map();
-      const book = await this.roomBook().catch(() => null);
+      const book = space === "frozen" ? null : await this.roomBook().catch(() => null);
       let since = {};
       if (book) {
         try {
-          for await (const [, m] of book.range({ prefix: `${space} ` })) if (this.isStorageMutation(m) && m.space === space) newest.set(m.key, m);
+          for await (const [, m] of book.range({ prefix: `${space} ` })) {
+            if (this.isStorageMutation(m) && m.space === space && await this.bookEntryOk(m)) newest.set(m.key, m);
+          }
           since = this.bookSeen;
         } catch {
           newest.clear();
@@ -6096,21 +6105,89 @@ var PeerPigeonStorage = class {
     }));
     return this.folding;
   }
+  /**
+   * Whether a book entry may be read as a record: signed by whoever may write it (its owner for a user
+   * record, the room's owner in an owned room), as a change from a peer must be. A signed room takes no
+   * unsigned entry. Checked once for each signature.
+   */
+  async bookEntryOk(m) {
+    if (!BOOK_SPACES.includes(m.space)) return false;
+    const sig = m.op === "delete" ? m.sig : m.record?.sig;
+    const signerOf = m.op === "delete" ? m.signer : m.record?.signer;
+    if (typeof sig !== "string" || typeof signerOf !== "string") return !this.signingKeys && !this.owner;
+    const id = JSON.stringify([m.op, m.space, m.key, m.timestamp, m.ownerId ?? null, m.signer ?? null, sig, m.record ?? null]);
+    const known = this.checkedEntries.get(id);
+    if (known !== void 0) return known;
+    let ok = false;
+    const signer = await this.verifiedSigner(m);
+    if (signer && (!this.owner || signer === this.owner)) {
+      const ownerId = m.op === "delete" ? m.ownerId ?? null : m.record?.ownerId ?? null;
+      ok = m.space !== "user" || ownerId === signer;
+    }
+    if (this.checkedEntries.size > 5e4) this.checkedEntries.clear();
+    this.checkedEntries.set(id, ok);
+    return ok;
+  }
+  /**
+   * A fold by someone else may have left out a record this node wrote, or put an older one in its place:
+   * readers would then not see it (they ask the servers only for what came after the book). Once an hour
+   * (and on the first fold here), every record of the room's servers that this node signed, and that the
+   * book doesn't have as it is, is written again, so the servers take it as new and every reader lists it.
+   */
+  async healOwn(book, force = false) {
+    const me = this.signingKeys?.pub;
+    if (!me || !this.servers || !this.serverIds) return 0;
+    if (!force && Date.now() - this.lastHeal < this.healEveryMs) return 0;
+    this.lastHeal = Date.now();
+    const mine = /* @__PURE__ */ new Map();
+    for (const space of BOOK_SPACES) {
+      const { tag } = await this.slotOf(space, "");
+      const { recs } = await this.servers.listSince(this.serverIds.room, tag, {});
+      for (const rec of recs) {
+        const m = await this.decryptSyncEnvelope(rec.blob);
+        if (!this.isStorageMutation(m) || m.space !== space || m.op !== "upsert" || m.record?.signer !== me) continue;
+        if (!await this.bookEntryOk(m)) continue;
+        const k = `${space} ${m.key}`;
+        const had = mine.get(k);
+        if (!had || had.timestamp < m.timestamp) mine.set(k, m);
+      }
+    }
+    let healed = 0;
+    for (const [k, m] of mine) {
+      if (this.closed) break;
+      const inBook = await book.get(k).catch(() => void 0);
+      if (inBook && this.isStorageMutation(inBook) && inBook.timestamp >= m.timestamp && await this.bookEntryOk(inBook)) continue;
+      if (!await this.bookHasPassed(m.timestamp)) continue;
+      const value = await this.decodeValueForRead(m.record, this.userId).catch(() => void 0);
+      if (value === void 0) continue;
+      await this.put(m.space, m.key, value, { waitForServers: true }).catch(() => {
+      });
+      healed++;
+    }
+    return healed;
+  }
+  /** Whether the book was folded after this time (a record written before it should be in it). */
+  async bookHasPassed(at) {
+    const seen = Object.values(this.bookSeen);
+    return seen.length > 0 && Math.min(...seen) > at + this.healMarginMs;
+  }
   async foldNow(force) {
     if (this.closed || !this.servers || !this.serverIds || !this.serversUp()) return null;
     if (this.owner && this.signingKeys?.pub !== this.owner) return null;
     const book = await this.roomBook();
     if (!book) return null;
+    await this.healOwn(book).catch(() => {
+    });
     const since = { ...this.bookSeen };
     const recent = [];
     let now3 = null;
-    for (const space of ["public", "user", "frozen", "epublic"]) {
+    for (const space of BOOK_SPACES) {
       const { tag } = await this.slotOf(space, "");
       const got = await this.servers.listSince(this.serverIds.room, tag, since);
       now3 ?? (now3 = got.now);
       for (const rec of got.recs) {
         const mutation = await this.decryptSyncEnvelope(rec.blob);
-        if (this.isStorageMutation(mutation) && mutation.space === space) recent.push(mutation);
+        if (this.isStorageMutation(mutation) && mutation.space === space && await this.bookEntryOk(mutation)) recent.push(mutation);
       }
     }
     const due = force || recent.length >= (this.foldOption ? this.foldOption.records : 200) || recent.length > 0 && Date.now() - this.lastFold >= (this.foldOption ? this.foldOption.everyMs : 3e5);

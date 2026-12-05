@@ -94,7 +94,7 @@ test('rooms written by the PeerPigeon apps run today: read, folded and read agai
   const c = await peer(now, scope, bob, { fold: { records: 1e6, everyMs: 3.6e6 } });
   await settle();
   assert.deepEqual(await listAll(c.storage), before, 'read by the new library as written by the old');
-  assert.ok((await c.storage.fold(true)) >= 42, 'folded');
+  assert.ok((await c.storage.fold(true)) >= 41, 'folded (name claims stay out of the book)');
   await settle(100);
 
   // A new device on the new library: the same, from the book.
@@ -104,7 +104,7 @@ test('rooms written by the PeerPigeon apps run today: read, folded and read agai
   const listSince = d.link.listSince.bind(d.link);
   d.link.listSince = async (...x) => { const r = await listSince(...x); listed += r.recs.length; return r; };
   assert.deepEqual(await listAll(d.storage), before, 'the same after the fold');
-  assert.equal(listed, 0, 'all of it from the book: nothing listed from the servers one by one');
+  assert.equal(listed, before.frozen.length, 'all of it from the book, but the name claims (write-once: never in the book), read from the servers as before');
 
   // An old device after the fold: unchanged (it never sees the book), and an old writer still lands.
   const oldAfter = await peer(old, scope, null);

@@ -178,3 +178,48 @@ test('a server from before (no `since`) still lists correctly: everything, merge
   assert.equal(list.find((r) => r.key === 'k/0').value, 'changed');
   for (const p of [a, b]) { await p.storage.close(); await p.link.close(); }
 });
+
+test("a folder that cheats: nobody's record forged, a write-once claim never in the book, a left-out record put back by its writer", async () => {
+  const { generateRandomPair } = await import('unsea');
+  const alice = await generateRandomPair();
+  const mallory = await generateRandomPair();
+  const scope = makeScope();
+  await server(scope, '1');
+  const a = await peer(scope, 'a', { signingKeys: { pub: alice.pub, priv: alice.priv } });
+  const m = await peer(scope, 'm', { signingKeys: { pub: mallory.pub, priv: mallory.priv } });
+  await settle();
+  await a.storage.put('frozen', 'name/alice', { owner: 'alice' });
+  await a.storage.put('user', 'profile/alice', { who: 'alice' });
+  await a.storage.put('public', 'note', 'by alice');
+  await settle(100);
+  // Mallory folds, but leaves Alice's profile out, signs a profile of her own as Alice's, and claims the name.
+  const book = await m.storage['roomBook']();
+  const setMany = book.setMany.bind(book);
+  book.setMany = async (changes) => {
+    const kept = changes.filter(([k]) => k !== 'user profile/alice');
+    const forged = JSON.parse(JSON.stringify(changes.find(([k]) => k === 'public note')[1]));
+    forged.space = 'user'; forged.key = 'profile/alice';
+    forged.record = { ...forged.record, space: 'user', key: 'profile/alice', ownerId: alice.pub, value: { who: 'mallory as alice' } };
+    const claim = JSON.parse(JSON.stringify(forged));
+    claim.space = 'frozen'; claim.key = 'name/alice'; claim.record = { ...claim.record, space: 'frozen', key: 'name/alice', value: { owner: 'mallory' } };
+    return setMany([...kept, ['user profile/alice', forged], ['frozen name/alice', claim]]);
+  };
+  await m.storage['foldNow'](true);
+  await settle(100);
+  const r = await peer(scope, 'r', { signingKeys: { pub: (await generateRandomPair()).pub, priv: (await generateRandomPair()).priv } });
+  await settle();
+  assert.deepEqual((await r.storage.list('frozen')).map((x) => x.value), [{ owner: 'alice' }], 'the name is still Alice\'s');
+  assert.equal((await r.storage.list('user')).find((x) => x.key === 'profile/alice')?.value?.who, undefined, 'no forged profile (and Alice\'s is hidden for now)');
+  // Alice's next round notices her profile isn't in the book as she has it, and writes it again.
+  a.storage['healMarginMs'] = 0;
+  a.storage['lastHeal'] = 0;
+  a.storage['bookReadAt'] = 0;
+  await settle(5);
+  await a.storage.fold(false);
+  await settle(100);
+  const r2 = await peer(scope, 's');
+  await settle();
+  assert.deepEqual((await r2.storage.list('user')).find((x) => x.key === 'profile/alice')?.value, { who: 'alice' }, 'back, as Alice wrote it');
+  assert.deepEqual((await r2.storage.list('frozen')).map((x) => x.value), [{ owner: 'alice' }]);
+  for (const p of [a, m, r, r2]) { await p.storage.close(); await p.link.close(); }
+});
