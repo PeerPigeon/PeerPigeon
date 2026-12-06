@@ -35,7 +35,7 @@ function packageIsPinned(packageRoot, dependencySpec, commit) {
 
   const manifestSpec = manifest.dependencies?.freertc;
   const targetsGitHubCommit = typeof manifestSpec === 'string'
-    && /(?:github:|git\+(?:https|ssh):\/\/.*github\.com[\/:])draeder\/freertc(?:\.git)?#/i.test(manifestSpec)
+    && /(?:github:|git\+(?:https|ssh):\/\/.*github\.com[\/:])PeerPigeon\/freertc(?:\.git)?#/i.test(manifestSpec)
     && manifestSpec.endsWith(`#${commit}`);
 
   return (manifestSpec === dependencySpec || targetsGitHubCommit)
@@ -49,7 +49,7 @@ function packageIsPinned(packageRoot, dependencySpec, commit) {
 // same moving head instead of a hash someone has to remember to bump.
 // A branch (main; dev on PeerPigeon's dev branch), not a commit: follow it.
 const freertcSpec = String(readJson(path.join(projectRoot, 'package.json')).dependencies?.freertc ?? '');
-const followsMain = /draeder\/freertc(?:\.git)?#(?![0-9a-f]{40}$)[A-Za-z][\w.\/-]*$/i.test(freertcSpec);
+const followsMain = /PeerPigeon\/freertc(?:\.git)?#(?![0-9a-f]{40}$)[A-Za-z][\w.\/-]*$/i.test(freertcSpec);
 if (followsMain) {
   for (const packageRoot of packageRoots) {
     if (!existsSync(path.join(packageRoot, 'package.json'))) continue;
