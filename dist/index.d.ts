@@ -1,3 +1,5 @@
+import { PeerIdentity } from 'freertc/client';
+
 /**
  * A storage server's history of its rooms: how many peers were in each room it keeps, over time. A room's
  * peers link to its closest storage servers and ask to hear of its changes (they 'watch' it), so a server
@@ -578,6 +580,12 @@ interface MeshSignaling {
     send(envelope: Record<string, unknown>): boolean;
 }
 
+type SigningIdentity = {
+    peerId: string;
+    publicKey: string;
+    privateKey: string;
+};
+
 type GossipProtocolOptions = {
     /** Maximum number of re-propagation hops for a message. */
     maxHops?: number;
@@ -751,6 +759,9 @@ type GossipMessage = {
     spread?: GossipSpreadEnvelope;
     delivery?: GossipDeliveryEnvelope;
     aggregate?: GossipAggregateEnvelope;
+    /** The sender's public key (its peer ID is a hash of it) and its signature over what does not change on the way. */
+    senderKey?: string;
+    sig?: string;
 };
 type DirectMessage = {
     id: string;
@@ -765,6 +776,9 @@ type DirectMessage = {
     path?: string[];
     originConfigId?: string;
     originViewId?: string;
+    /** The sender's public key (its peer ID is a hash of it) and its signature over what does not change on the way. */
+    fromKey?: string;
+    sig?: string;
 };
 type GossipStats = {
     totalMessagesTracked: number;
@@ -785,6 +799,10 @@ interface MeshLike {
     }) => void): void;
     on(event: 'peer:connected' | 'peer:disconnected', handler: (peerId: string) => void): void;
     getClientId(): string | null;
+    /** This peer's identity (its peer ID is a hash of its key): it signs what this peer originates. */
+    getPeerIdentity?(): SigningIdentity | null;
+    /** 'transition' (default): unsigned messages from peers that have never signed are still taken. */
+    getIdentityMode?(): 'transition' | 'required';
     getConnectedPeers(): string[];
     /** Smoothed round trip of the link to a neighbour, ms; null when not measured yet. */
     getLinkRttMs?(peerId: string): number | null;
@@ -887,6 +905,19 @@ declare class GossipProtocol {
     /**
      * Broadcast an application payload using gossip-style re-propagation.
      */
+    private ownIdentity;
+    private static gossipText;
+    private static directText;
+    /** Messages refused because the peer they name did not sign them. */
+    private forgedMessages;
+    getForgedMessageCount(): number;
+    /** Peers that have signed: from then on nothing unsigned is taken "from" them. */
+    private readonly signers;
+    /**
+     * Whether this peer should take a message said to be from `sender`, signed as given. In transition an
+     * unsigned one (an older peer's) is taken unless its sender has signed before; a bad signature never is.
+     */
+    private signatureHolds;
     broadcast(data: unknown, metadata?: Record<string, unknown>, options?: GossipBroadcastOptions): string;
     /**
      * Broadcast with delivery tracking enabled for the known-peer snapshot.
@@ -1705,6 +1736,13 @@ interface CryptoMeshLike {
     }) => void): void;
     getClientId(): string | null;
     getConnectedPeers(): string[];
+    /** The peer's identity (freertc): its peer ID is a hash of its key. Signs which keys are this peer's. */
+    getPeerIdentity?(): {
+        peerId: string;
+        publicKey: string;
+        privateKey: string;
+    } | null;
+    getIdentityMode?(): 'transition' | 'required';
 }
 interface CryptoGossipLike {
     broadcast(data: unknown, metadata?: Record<string, unknown>, options?: GossipBroadcastOptions): string;
@@ -1747,6 +1785,16 @@ declare class PeerPigeonCryptoProtocol {
     private readonly keyExchangeTimers;
     private readonly onPeerConnectedBound;
     private readonly onSignalingConnectedBound;
+    /** This peer's keys, signed by its identity, for the peer ID they were signed for. */
+    private signedLocalInfo;
+    private signLocalInfo;
+    /** Peers whose keys came signed: from then on unsigned keys "from" them are not taken. */
+    private readonly signedKeyPeers;
+    /**
+     * Keys another peer hands out count only when that peer's identity signed them. In transition an older
+     * peer's unsigned keys are still taken, unless keys signed by that peer have come before.
+     */
+    private acceptPublicInfo;
     constructor(mesh: CryptoMeshLike, gossip: CryptoGossipLike, options: PeerPigeonCryptoOptions);
     init(): Promise<void>;
     getKeyPair(): Readonly<PeerPigeonKeyPair>;
@@ -1775,7 +1823,10 @@ declare class PeerPigeonCryptoProtocol {
     private loadStoredKeyPair;
     private persistKeyPair;
     private registerLocalKey;
+    /** What this peer hands out: its keys signed by its identity (null until signed for its current ID). */
     private localPublicInfoPayload;
+    /** This peer's own keys, as it keeps them for itself. */
+    private ownPublicInfo;
     /** True when the neighbour took the frame. A neighbour is addressed whatever the membership view says. */
     private sendPublicInfoDirect;
     /**
@@ -2319,6 +2370,12 @@ interface PartialMeshConfig {
      */
     role?: string | null;
     /**
+     * How strictly other peers are held to their IDs (freertc's peer identity). 'transition' (default):
+     * a peer that has signed is never taken unsigned again, and an older peer's unsigned messages still
+     * are. 'required': only signed ones. Switch to 'required' once every peer signs.
+     */
+    identityMode?: 'transition' | 'required';
+    /**
      * Which roles this peer dials on its own: null (default) dials any peer;
      * ['storage'] only peers listed with that role; [] none at all (it still
      * answers dials, and connectToPeer still dials anyone).
@@ -2419,6 +2476,8 @@ type PeerCapacityAdvertisement = {
     maxPeers: number;
     connectedPeers: number;
     updatedAt: number;
+    /** The peer's own signature over it (peer-sign.ts), passed on with it. */
+    sig?: string;
 };
 type PeerCapacitySnapshot = PeerCapacityAdvertisement & {
     peerId: string;
@@ -2508,12 +2567,19 @@ type PartialMeshEvents = {
 };
 declare class PartialMesh {
     private config;
+    private readonly identityMode;
+    /** 'transition' or 'required' (PartialMeshConfig.identityMode). */
+    getIdentityMode(): 'transition' | 'required';
     private readonly role;
     private readonly dialRoles;
     private peers;
     private signalingClient;
     private discoveredPeers;
     private clientId;
+    /** This peer's identity (freertc): its peer ID is a hash of its key. Set in init(). */
+    private peerIdentity;
+    /** This peer's identity, to sign as it (the crypto layer binds its keys to the peer ID with it). */
+    getPeerIdentity(): PeerIdentity | null;
     private selfAliases;
     private retiredPeerIds;
     private relayScores;
@@ -2817,11 +2883,22 @@ declare class PartialMesh {
      */
     private emit;
     private renewLocalMembership;
+    /** This peer's own record, signed by its identity (when it has one). */
+    private signedOwnRecord;
+    /** The key each peer's verified record named (the one it signs its capacity and links with). */
+    private readonly memberKeyById;
+    /**
+     * Whether a peer's statement about itself is its own: always, for a peer that has no identity (a test).
+     * In transition an unsigned one (an older peer's) is taken unless that peer has signed before.
+     */
+    private signedBy;
     private isMembershipRecordNewer;
     private mergeMembershipRecord;
     private rebuildGlobalMembership;
     private pruneMembershipRecords;
     private membershipRecordsForWire;
+    private lastSigned;
+    private signedOnce;
     private sendMembership;
     private membershipBroadcastAtMs;
     private membershipBroadcastTimer;

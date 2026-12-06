@@ -10,6 +10,7 @@ import {
   sha1Hex,
 } from '../dist/index.js';
 import { generateRandomPair } from 'unsea';
+import { createPeerIdentity } from 'freertc/client';
 import {
   isInternalChatText,
   isInternalMessagePayload,
@@ -1874,6 +1875,7 @@ class CryptoTestMesh {
   }
   off(event, handler) { this.handlers.get(event)?.delete(handler); }
   getClientId() { return this.id; }
+  getPeerIdentity() { return this.identity ?? null; }
   getConnectedPeers() { return [...this.connected]; }
 }
 
@@ -1919,28 +1921,41 @@ class CryptoTestGossip {
 }
 
 test('crypto API exposes room/direct encryption and peer key discovery', async () => {
-  const ids = ['alice', 'bob'];
-  const network = new CryptoTestNetwork(ids);
-  const aliceMesh = new CryptoTestMesh('alice');
-  const bobMesh = new CryptoTestMesh('bob');
-  aliceMesh.connected = ['bob'];
-  bobMesh.connected = ['alice'];
-  const alice = new PeerPigeonCryptoProtocol(aliceMesh, network.gossips.get('alice'), {
+  // Peer IDs are hashes of the peers' keys (freertc); their crypto keys are signed by them.
+  const aliceId = await createPeerIdentity();
+  const bobId = await createPeerIdentity();
+  const [ALICE, BOB] = [aliceId.peerId, bobId.peerId];
+  const network = new CryptoTestNetwork([ALICE, BOB]);
+  const aliceMesh = new CryptoTestMesh(ALICE);
+  const bobMesh = new CryptoTestMesh(BOB);
+  aliceMesh.identity = aliceId;
+  bobMesh.identity = bobId;
+  aliceMesh.connected = [BOB];
+  bobMesh.connected = [ALICE];
+  const alice = new PeerPigeonCryptoProtocol(aliceMesh, network.gossips.get(ALICE), {
     roomId: 'network:room', keyPair: await generateRandomPair(), persistKeyPair: false, announceIntervalMs: 0,
   });
-  const bob = new PeerPigeonCryptoProtocol(bobMesh, network.gossips.get('bob'), {
+  const bob = new PeerPigeonCryptoProtocol(bobMesh, network.gossips.get(BOB), {
     roomId: 'network:room', keyPair: await generateRandomPair(), persistKeyPair: false, announceIntervalMs: 0,
   });
   try {
     await alice.init();
     await bob.init();
     alice.announcePublicKey();
-    assert.equal(alice.getPublicKey('bob')?.peerId, 'bob');
-    assert.equal(bob.getPublicKey('alice')?.peerId, 'alice');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(alice.getPublicKey(BOB)?.peerId, BOB);
+    assert.equal(bob.getPublicKey(ALICE)?.peerId, ALICE);
+
+    // Keys handed out under Bob's ID but not signed by Bob's identity are not taken.
+    const mallory = await createPeerIdentity();
+    const forged = { __ppType: 'pp-crypto-public-info-v1', from: BOB, pub: 'x', epub: 'y', timestamp: Date.now() + 1000, idKey: mallory.publicKey, idSig: 'nope' };
+    network.gossips.get(ALICE).emit('directMessageReceived', { message: { data: forged, from: BOB, to: ALICE } });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.notEqual(alice.getPublicKey(BOB)?.pub, 'x', 'forged keys are refused');
 
     const roomCipher = await alice.encryptRoom('hello room');
     assert.equal(await bob.decryptRoom(roomCipher), 'hello room');
-    const direct = await alice.createEncryptedDirect('bob', 'hello bob');
+    const direct = await alice.createEncryptedDirect(BOB, 'hello bob');
     assert.equal(await bob.decryptEncryptedDirect(direct), 'hello bob');
   } finally {
     alice.destroy();

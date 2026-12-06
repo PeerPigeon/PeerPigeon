@@ -57,8 +57,10 @@
     "url": "git+https://github.com/PeerPigeon/PeerPigeon.git"
   },
   "dependencies": {
-    "freertc": "git+https://github.com/draeder/freertc.git#dev",
-    "unsea": "https://codeload.github.com/draeder/unsea/tar.gz/467fa5be2270b285a4a7c147393260f207d11224"
+    "@noble/curves": "^1.9.7",
+    "@noble/hashes": "^1.8.0",
+    "freertc": "git+https://github.com/PeerPigeon/freertc.git#dev",
+    "unsea": "https://codeload.github.com/PeerPigeon/unsea/tar.gz/467fa5be2270b285a4a7c147393260f207d11224"
   },
   "devDependencies": {
     "@playwright/test": "^1.55.0",

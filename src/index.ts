@@ -1,4 +1,4 @@
-import { isDirectRelayUrl, lookupDirectRelays, directRelayChannel, directoryRecordUrl, DEFAULT_DIRECTORY_NAME } from 'freertc/client';
+import { isDirectRelayUrl, lookupDirectRelays, directRelayChannel, directoryRecordUrl, DEFAULT_DIRECTORY_NAME, createPeerIdentity, isPeerIdentity, type PeerIdentity } from 'freertc/client';
 import FreeRTCClientAdapter, { type MeshSignaling, isAttentionChangeOnly } from './freertc-client-adapter.js';
 
 /** Payload type of a signaling envelope carried inside a gossip direct frame. */
@@ -11,6 +11,7 @@ export function isMeshSignalPayload(value: unknown): value is { __ppType: typeof
     && !!candidate.envelope && typeof candidate.envelope === 'object';
 }
 import { GossipProtocol } from './gossip.js';
+import { signAsPeer, signedByPeer } from './peer-sign.js';
 import { RelayScoreBook, chooseRelays, type RelayInfo, type RelayKind, type RelayMeasurement } from './relay-choice.js';
 export { RelayScoreBook, chooseRelays, roomRoutingKey, relayScore, isHealthy, RELAY_CANDIDATES, RELAY_VIRTUAL_IDS, RELAY_SWITCH_MARGIN, RELAY_SCORE_STORAGE_KEY } from './relay-choice.js';
 export type { RelayInfo, RelayKind, RelayMeasurement, SharedRelayScore } from './relay-choice.js';
@@ -582,6 +583,12 @@ export interface PartialMeshConfig {
    */
   role?: string | null;
   /**
+   * How strictly other peers are held to their IDs (freertc's peer identity). 'transition' (default):
+   * a peer that has signed is never taken unsigned again, and an older peer's unsigned messages still
+   * are. 'required': only signed ones. Switch to 'required' once every peer signs.
+   */
+  identityMode?: 'transition' | 'required';
+  /**
    * Which roles this peer dials on its own: null (default) dials any peer;
    * ['storage'] only peers listed with that role; [] none at all (it still
    * answers dials, and connectToPeer still dials anyone).
@@ -708,6 +715,8 @@ export type PeerCapacityAdvertisement = {
   maxPeers: number;
   connectedPeers: number;
   updatedAt: number;
+  /** The peer's own signature over it (peer-sign.ts), passed on with it. */
+  sig?: string;
 };
 
 export type PeerCapacitySnapshot = PeerCapacityAdvertisement & {
@@ -720,6 +729,9 @@ export type PeerCapacitySnapshot = PeerCapacityAdvertisement & {
 type PeerTopologyAdvertisement = {
   connectedPeerIds: string[];
   updatedAt: number;
+  sig?: string;
+  /** The list as the peer signed it, to pass on unchanged. */
+  signedIds?: string[];
 };
 
 export type CecrMembershipRecordSnapshot = {
@@ -731,8 +743,18 @@ export type CecrMembershipRecordSnapshot = {
   validUntil: number | null;
 };
 
-type CecrMembershipRecord = CecrMembershipRecordSnapshot;
-type CecrWireMembershipRecord = [number, number, 'alive' | 'left', number, number | null];
+/** A record as kept: with its peer's key and its signature, so it is passed on as the peer signed it. */
+type CecrMembershipRecord = CecrMembershipRecordSnapshot & { key?: string; sig?: string };
+type CecrWireMembershipRecord = [number, number, 'alive' | 'left', number, number | null, string?, string?];
+
+// What a peer signs about itself, so no other peer can say it for it (peer-sign.ts): its membership
+// record (alive, or left), how many links it has room for, and who it is linked to.
+const memberText = (r: CecrMembershipRecordSnapshot): string =>
+  JSON.stringify(['pp-member', 1, r.peerId, r.incarnation, r.sequence, r.state, r.issuedAt, r.validUntil]);
+const capacityText = (peerId: string, c: { maxPeers: number; connectedPeers: number; updatedAt: number }): string =>
+  JSON.stringify(['pp-capacity', 1, peerId, c.maxPeers, c.connectedPeers, c.updatedAt]);
+const topologyText = (peerId: string, t: { connectedPeerIds: string[]; updatedAt: number }): string =>
+  JSON.stringify(['pp-topology', 1, peerId, t.connectedPeerIds, t.updatedAt]);
 
 export type PeerGraphNode = {
   peerId: string;
@@ -829,13 +851,24 @@ function decodeBytesFrame(frame: Uint8Array): { meta: Record<string, unknown>; b
 }
 
 export class PartialMesh {
-  private config: Required<Omit<PartialMeshConfig, 'role' | 'dialRoles'>>;
+  private config: Required<Omit<PartialMeshConfig, 'role' | 'dialRoles' | 'identityMode'>>;
+  private readonly identityMode: 'transition' | 'required';
+  /** 'transition' or 'required' (PartialMeshConfig.identityMode). */
+  public getIdentityMode(): 'transition' | 'required' {
+    return this.identityMode;
+  }
   private readonly role: string | null;
   private readonly dialRoles: ReadonlySet<string> | null;
   private peers: Map<string, PeerConnection> = new Map();
   private signalingClient: any = null;
   private discoveredPeers: Set<string> = new Set();
   private clientId: string | null = null;
+  /** This peer's identity (freertc): its peer ID is a hash of its key. Set in init(). */
+  private peerIdentity: PeerIdentity | null = null;
+  /** This peer's identity, to sign as it (the crypto layer binds its keys to the peer ID with it). */
+  public getPeerIdentity(): PeerIdentity | null {
+    return this.peerIdentity;
+  }
   private selfAliases: Set<string> = new Set();
   private retiredPeerIds: Set<string> = new Set();
   // Relay choice (relay-choice.ts): measured joins per relay node ID, and the
@@ -910,6 +943,7 @@ export class PartialMesh {
       : [...DEFAULT_SIGNALING_SERVERS];
     this.role = typeof config.role === 'string' && /^[a-z0-9][a-z0-9-]{0,31}$/.test(config.role) ? config.role : null;
     this.dialRoles = Array.isArray(config.dialRoles) ? new Set(config.dialRoles.map(String)) : null;
+    this.identityMode = config.identityMode === 'required' ? 'required' : 'transition';
     this.config = {
       minPeers: config.minPeers ?? 2,
       maxPeers: config.maxPeers ?? 10,
@@ -1088,17 +1122,20 @@ export class PartialMesh {
     this.emit('mesh:graph', this.getGraphSnapshot());
   }
 
-  private loadOrCreateBrowserPeerId(signalingUrls: string[]): {
+  private async loadOrCreateBrowserPeerId(signalingUrls: string[]): Promise<{
+    identity: PeerIdentity;
     requestedPeerId: string;
     previousPeerId: string | null;
+    previousIdentity: PeerIdentity | null;
     previousPeerSignalUrls: string[];
     retiredPeerIds: string[];
-  } {
-    let requestedPeerId = Array.from(
-      (globalThis.window?.crypto ?? globalThis.crypto).getRandomValues(new Uint8Array(32)),
-      (value) => value.toString(16).padStart(2, '0')
-    ).join('');
+  }> {
+    // A peer ID is a hash of the peer's own key (freertc's peer identity): this document makes its key, proves
+    // the ID to its relay with it and signs its signaling. Nobody else can take or speak for the ID.
+    const identity = await createPeerIdentity();
+    const requestedPeerId = identity.peerId;
     let previousPeerId: string | null = null;
+    let previousIdentity: PeerIdentity | null = null;
     let previousPeerSignalUrls: string[] = [];
     let retiredPeerIds: string[] = [];
 
@@ -1123,6 +1160,13 @@ export class PartialMesh {
         // still-live source tab's identity.
         if (storedPeerId && isSameTabReturn) {
           previousPeerId = storedPeerId;
+          // Its key, to withdraw it: a relay takes a withdraw only from the key the ID is a hash of.
+          try {
+            const stored = JSON.parse(storage.getItem(`${key}:identity`) || 'null');
+            if (stored && stored.peerId === storedPeerId && await isPeerIdentity(stored)) previousIdentity = stored;
+          } catch {
+            previousIdentity = null;
+          }
           try {
             const storedSignalUrls = JSON.parse(storage.getItem(`${key}:relays`) || '[]');
             if (Array.isArray(storedSignalUrls)) {
@@ -1168,13 +1212,15 @@ export class PartialMesh {
         if (previousPeerId) retiredPeerIds.push(previousPeerId);
         retiredPeerIds = Array.from(new Set(retiredPeerIds)).filter((peerId) => peerId !== requestedPeerId).slice(-64);
         storage.setItem(key, requestedPeerId);
+        // This tab only (sessionStorage), and only so the next document in it can withdraw this ID.
+        storage.setItem(`${key}:identity`, JSON.stringify(identity));
         storage.setItem(retiredKey, JSON.stringify(retiredPeerIds));
       }
     } catch {
       // sessionStorage can be unavailable in privacy-restricted contexts.
     }
 
-    return { requestedPeerId, previousPeerId, previousPeerSignalUrls, retiredPeerIds };
+    return { identity, requestedPeerId, previousPeerId, previousIdentity, previousPeerSignalUrls, retiredPeerIds };
   }
 
   private rememberBrowserPeerSignalUrls(signalingUrls: string[]): void {
@@ -1901,11 +1947,14 @@ export class PartialMesh {
       this.config.signalingServers.map((url) => this.normalizeSignalingUrl(url))
     ));
     const {
+      identity,
       requestedPeerId,
       previousPeerId,
+      previousIdentity,
       previousPeerSignalUrls,
       retiredPeerIds,
-    } = this.loadOrCreateBrowserPeerId(signalingCandidates);
+    } = await this.loadOrCreateBrowserPeerId(signalingCandidates);
+    this.peerIdentity = identity;
     // Identity is local and authoritative. Do not make it wait for relay
     // discovery or registration; the same ID is used for relay ranking.
     this.clientId = requestedPeerId;
@@ -1945,8 +1994,11 @@ export class PartialMesh {
     this.signalingClient = new FreeRTCClientAdapter(signalingUrls, {
       networkId: this.config.networkId,
       roomId: this.config.sessionId,
+      identity,
+      identityMode: this.identityMode,
       peerId: requestedPeerId,
       previousPeerId,
+      previousIdentity,
       previousPeerSignalUrls,
       retiredPeerIds,
       iceServers: this.config.iceServers,
@@ -3216,6 +3268,7 @@ export class PartialMesh {
       iceServers: this.config.iceServers ? this.config.iceServers.map((server) => ({ ...server })) : null,
       role: this.role,
       dialRoles: this.dialRoles ? [...this.dialRoles] : null,
+      identityMode: this.identityMode,
     };
   }
 
@@ -3499,15 +3552,35 @@ export class PartialMesh {
         existing.validUntil - now > this.config.membershipGossipIntervalMs * 2
       ) return false;
       this.membershipSequence += 1;
-      this.membershipRecordsById.set(self, {
+      this.membershipRecordsById.set(self, this.signedOwnRecord({
         peerId: self,
         incarnation: this.membershipIncarnation,
         sequence: this.membershipSequence,
         state: 'alive',
         issuedAt: now,
         validUntil: now + this.config.membershipLeaseMs,
-      });
+      }));
       return true;
+    }
+
+    /** This peer's own record, signed by its identity (when it has one). */
+    private signedOwnRecord(record: CecrMembershipRecord): CecrMembershipRecord {
+      const identity = this.peerIdentity;
+      if (!identity || identity.peerId !== record.peerId) return record;
+      return { ...record, key: identity.publicKey, sig: signAsPeer(memberText(record), identity.privateKey) };
+    }
+
+    /** The key each peer's verified record named (the one it signs its capacity and links with). */
+    private readonly memberKeyById = new Map<string, string>();
+
+    /**
+     * Whether a peer's statement about itself is its own: always, for a peer that has no identity (a test).
+     * In transition an unsigned one (an older peer's) is taken unless that peer has signed before.
+     */
+    private signedBy(peerId: string, text: string, sig: unknown, key?: unknown): boolean {
+      if (!this.peerIdentity) return true;
+      if (sig === undefined && key == null && this.identityMode !== 'required') return !this.memberKeyById.has(peerId);
+      return signedByPeer(peerId, text, sig, key ?? this.memberKeyById.get(peerId));
     }
 
     private isMembershipRecordNewer(incoming: CecrMembershipRecord, existing?: CecrMembershipRecord): boolean {
@@ -3611,9 +3684,22 @@ export class PartialMesh {
           record.state,
           record.issuedAt,
           record.validUntil,
-        ];
+          ...(record.key && record.sig ? [record.key, record.sig] as [string, string] : []),
+        ] as CecrWireMembershipRecord;
       }
       return records;
+    }
+
+    // Membership goes to every neighbour often; the same statement is signed once.
+    private lastSigned = new Map<string, string>();
+    private signedOnce(text: string, privateKey: string): string {
+      let sig = this.lastSigned.get(text);
+      if (!sig) {
+        sig = signAsPeer(text, privateKey);
+        if (this.lastSigned.size > 8) this.lastSigned.clear();
+        this.lastSigned.set(text, sig);
+      }
+      return sig;
     }
 
     private sendMembership(toPeerId: string): void {
@@ -3627,15 +3713,22 @@ export class PartialMesh {
       const topology: Record<string, [string[], number]> = {};
       for (const [peerId, state] of this.peerCapacityById.entries()) {
         if (!all.has(peerId)) continue;
-        capacities[peerId] = [state.maxPeers, state.connectedPeers, state.updatedAt];
+        if (this.peerIdentity && !state.sig && this.identityMode === 'required') continue;
+        capacities[peerId] = [state.maxPeers, state.connectedPeers, state.updatedAt, ...(state.sig ? [state.sig] : [])] as [number, number, number];
       }
       for (const [peerId, state] of this.peerTopologyById.entries()) {
         if (!all.has(peerId)) continue;
-        topology[peerId] = [state.connectedPeerIds, state.updatedAt];
+        if (this.peerIdentity && !state.sig && this.identityMode === 'required') continue;
+        topology[peerId] = [state.signedIds ?? state.connectedPeerIds, state.updatedAt, ...(state.sig ? [state.sig] : [])] as [string[], number];
       }
       if (self) {
-        capacities[self] = [this.config.maxPeers, this.getConnectedPeerCount(), this.localCapacityUpdatedAtMs];
-        topology[self] = [this.getConnectedPeers().slice().sort(), this.localTopologyUpdatedAtMs];
+        const capacity = { maxPeers: this.config.maxPeers, connectedPeers: this.getConnectedPeerCount(), updatedAt: this.localCapacityUpdatedAtMs };
+        const links = { connectedPeerIds: this.getConnectedPeers().slice().sort(), updatedAt: this.localTopologyUpdatedAtMs };
+        const identity = this.peerIdentity?.peerId === self ? this.peerIdentity : null;
+        capacities[self] = [capacity.maxPeers, capacity.connectedPeers, capacity.updatedAt,
+          ...(identity ? [this.signedOnce(capacityText(self, capacity), identity.privateKey)] : [])] as [number, number, number];
+        topology[self] = [links.connectedPeerIds, links.updatedAt,
+          ...(identity ? [this.signedOnce(topologyText(self, links), identity.privateKey)] : [])] as [string[], number];
       }
       const payload = JSON.stringify({
         __membership: true,
@@ -3775,7 +3868,11 @@ export class PartialMesh {
           state: rawRecord[2] === 'left' ? 'left' : 'alive',
           issuedAt: Math.floor(Number(rawRecord[3])),
           validUntil: rawRecord[4] === null ? null : Math.floor(Number(rawRecord[4])),
+          ...(typeof rawRecord[5] === 'string' && typeof rawRecord[6] === 'string' ? { key: rawRecord[5], sig: rawRecord[6] } : {}),
         };
+        // Only the peer itself says it is alive or has left.
+        if (!this.signedBy(peerId, memberText(record), record.sig, record.key ?? null)) continue;
+        if (record.key) this.memberKeyById.set(peerId, record.key);
         if (this.mergeMembershipRecord(record, now)) {
           membershipChanged = true;
           if (record.state === 'left') {
@@ -3810,7 +3907,9 @@ export class PartialMesh {
           departureMerged = true;
         }
       }
-      for (const raw of incoming) {
+      // Unsigned leases for peers someone else lists (pre-v1 peers) are not taken by a peer with an
+      // identity: anyone could list anyone.
+      for (const raw of (this.peerIdentity && this.identityMode === 'required' ? [] : incoming)) {
         const id = this.normalizePeerId(raw);
         if (!id || this.isSelfAlias(id) || this.retiredPeerIds.has(id)) continue;
         const existing = this.membershipRecordsById.get(id);
@@ -3854,7 +3953,9 @@ export class PartialMesh {
         ) continue;
         const existing = this.peerCapacityById.get(peerId);
         if (existing && existing.updatedAt >= updatedAt) continue;
-        this.peerCapacityById.set(peerId, { maxPeers, connectedPeers, updatedAt });
+        const sig = typeof rawState[3] === 'string' ? rawState[3] : undefined;
+        if (!this.signedBy(peerId, capacityText(peerId, { maxPeers, connectedPeers, updatedAt }), sig)) continue;
+        this.peerCapacityById.set(peerId, { maxPeers, connectedPeers, updatedAt, ...(sig ? { sig } : {}) });
         capacityChanged = true;
       }
       for (const [rawPeerId, rawState] of Object.entries(topology || {})) {
@@ -3874,7 +3975,11 @@ export class PartialMesh {
         )).sort();
         const existing = this.peerTopologyById.get(peerId);
         if (existing && existing.updatedAt >= updatedAt) continue;
-        this.peerTopologyById.set(peerId, { connectedPeerIds, updatedAt });
+        const sig = typeof rawState[2] === 'string' ? rawState[2] : undefined;
+        // Signed over the list as the peer sent it (sorted, its own form).
+        const signedIds = rawState[0].filter((value: unknown) => typeof value === 'string');
+        if (!this.signedBy(peerId, topologyText(peerId, { connectedPeerIds: signedIds, updatedAt }), sig)) continue;
+        this.peerTopologyById.set(peerId, { connectedPeerIds, updatedAt, ...(sig ? { sig, signedIds } : {}) });
         topologyChanged = true;
       }
       if (membershipChanged || capacityChanged || topologyChanged) {
@@ -3907,8 +4012,7 @@ export class PartialMesh {
     if (!self || neighbours.length === 0 || !this.signalingClient) return false;
     this.membershipSequence += 1;
     const now = Date.now();
-    const left: CecrWireMembershipRecord = [this.membershipIncarnation, this.membershipSequence, 'left', now, null];
-    this.membershipRecordsById.set(self, {
+    const record = this.signedOwnRecord({
       peerId: self,
       incarnation: this.membershipIncarnation,
       sequence: this.membershipSequence,
@@ -3916,6 +4020,9 @@ export class PartialMesh {
       issuedAt: now,
       validUntil: null,
     });
+    this.membershipRecordsById.set(self, record);
+    const left: CecrWireMembershipRecord = [record.incarnation, record.sequence, 'left', now, null,
+      ...(record.key && record.sig ? [record.key, record.sig] as [string, string] : [])] as CecrWireMembershipRecord;
     const payload = JSON.stringify({
       __membership: true,
       peers: [],

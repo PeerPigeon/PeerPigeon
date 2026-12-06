@@ -1,4 +1,5 @@
 import { sha1Hex } from './sha1.js';
+import { signAsPeer, signedByPeer, type SigningIdentity } from './peer-sign.js';
 
 export type GossipProtocolOptions = {
   /** Maximum number of re-propagation hops for a message. */
@@ -188,6 +189,9 @@ export type GossipMessage = {
   spread?: GossipSpreadEnvelope;
   delivery?: GossipDeliveryEnvelope;
   aggregate?: GossipAggregateEnvelope;
+  /** The sender's public key (its peer ID is a hash of it) and its signature over what does not change on the way. */
+  senderKey?: string;
+  sig?: string;
 };
 
 /** CECR v1.2 route ack: peers that received broadcast `id`, with their hop distance from the receiver of this frame. */
@@ -210,6 +214,9 @@ export type DirectMessage = {
   path?: string[];
   originConfigId?: string;
   originViewId?: string;
+  /** The sender's public key (its peer ID is a hash of it) and its signature over what does not change on the way. */
+  fromKey?: string;
+  sig?: string;
 };
 
 type CecrStateMessage = {
@@ -278,6 +285,10 @@ interface MeshLike {
   on(event: 'peer:data', handler: (data: { peerId: string; data: any }) => void): void;
   on(event: 'peer:connected' | 'peer:disconnected', handler: (peerId: string) => void): void;
   getClientId(): string | null;
+  /** This peer's identity (its peer ID is a hash of its key): it signs what this peer originates. */
+  getPeerIdentity?(): SigningIdentity | null;
+  /** 'transition' (default): unsigned messages from peers that have never signed are still taken. */
+  getIdentityMode?(): 'transition' | 'required';
   getConnectedPeers(): string[];
   /** Smoothed round trip of the link to a neighbour, ms; null when not measured yet. */
   getLinkRttMs?(peerId: string): number | null;
@@ -546,6 +557,49 @@ export class GossipProtocol {
   /**
    * Broadcast an application payload using gossip-style re-propagation.
    */
+  // ─── Who sent it ──────────────────────────────────────────────────
+  // A message names its sender (gossip) or origin (direct); a peer that has an identity signs what it
+  // originates and takes such a message only when the peer it names signed it. Hops, paths and delivery
+  // bits change on the way and are not signed; everything the sender wrote is.
+  private ownIdentity(): SigningIdentity | null {
+    const identity = this.mesh.getPeerIdentity?.() ?? null;
+    return identity && identity.peerId === this.mesh.getClientId() ? identity : null;
+  }
+
+  private static gossipText(m: GossipMessage): string {
+    return JSON.stringify(['pp-gossip', 1, m.id, m.timestamp, m.sender, m.maxHops, m.data ?? null, m.metadata ?? {}]);
+  }
+
+  private static directText(m: DirectMessage): string {
+    return JSON.stringify(['pp-direct', 1, m.id, m.from, m.to, m.timestamp, m.maxHops, m.originConfigId ?? null, m.originViewId ?? null, m.data ?? null]);
+  }
+
+  /** Messages refused because the peer they name did not sign them. */
+  private forgedMessages = 0;
+  getForgedMessageCount(): number {
+    return this.forgedMessages;
+  }
+
+  /** Peers that have signed: from then on nothing unsigned is taken "from" them. */
+  private readonly signers = new Set<string>();
+
+  /**
+   * Whether this peer should take a message said to be from `sender`, signed as given. In transition an
+   * unsigned one (an older peer's) is taken unless its sender has signed before; a bad signature never is.
+   */
+  private signatureHolds(sender: string | null | undefined, text: string, sig: unknown, key: unknown): boolean {
+    // A peer without an identity of its own (a test harness) neither signs nor asks.
+    if (!this.ownIdentity()) return true;
+    if (sig === undefined && key === undefined && sender && this.mesh.getIdentityMode?.() !== 'required' && !this.signers.has(sender)) return true;
+    if (sender && signedByPeer(sender, text, sig, key)) {
+      if (this.signers.size > 10_000) this.signers.clear();
+      this.signers.add(sender);
+      return true;
+    }
+    this.forgedMessages += 1;
+    return false;
+  }
+
   broadcast(
     data: unknown,
     metadata: Record<string, unknown> = {},
@@ -601,6 +655,11 @@ export class GossipProtocol {
       ...(delivery ? { delivery } : {}),
       ...(aggregate ? { aggregate } : {}),
     };
+    const identity = this.ownIdentity();
+    if (identity && sender) {
+      message.senderKey = identity.publicKey;
+      message.sig = signAsPeer(GossipProtocol.gossipText(message), identity.privateKey);
+    }
 
     this.messageLog.set(message.id, {
       timestamp: message.timestamp,
@@ -722,6 +781,8 @@ export class GossipProtocol {
       return;
     }
     const alreadySeen = this.messageLog.has(message.id);
+    // A new message counts only when its sender signed it (a copy of one already taken is the same message).
+    if (!alreadySeen && !this.signatureHolds(message.sender, GossipProtocol.gossipText(message), message.sig, message.senderKey)) return;
 
     // Store before the duplicate check. A repeated envelope may restore a
     // payload that was evicted independently of its de-duplication marker.
@@ -2092,6 +2153,11 @@ export class GossipProtocol {
       originConfigId: this.cecrConfigId(),
       originViewId: this.canonicalSetHash(this.canonicalPeerSet()),
     };
+    const identity = this.ownIdentity();
+    if (identity) {
+      message.fromKey = identity.publicKey;
+      message.sig = signAsPeer(GossipProtocol.directText(message), identity.privateKey);
+    }
 
     this.markDirectSeen(message.id, message.timestamp);
     // A frame nobody took is not sent. Signaling relies on this: a mesh
@@ -2105,6 +2171,8 @@ export class GossipProtocol {
 
     // We are the destination
     if (message.to === self) {
+      // Only what its origin signed is taken (and it goes no further either way).
+      if (!this.signatureHolds(message.from, GossipProtocol.directText(message), message.sig, message.fromKey)) return true;
       const repairedMessage = this.reliableRepairMessage(message.data);
       if (repairedMessage) {
         const repairPath = this.extendRoutePath(
@@ -2447,7 +2515,7 @@ export class GossipProtocol {
       membershipEquivocations: this.mesh.getCecrMembershipEquivocations?.() ?? [],
       overlay,
       limitations: [
-        'membership, state, and routed frames are not cryptographically signed',
+        'gossip, routed direct frames and membership records are signed by the peer they name (peer-sign.ts); link-local frames (CECR state, delivery receipts, echoes, anti-entropy) are taken only from the neighbour on that link, unsigned',
         'viewId uses the legacy 64-bit membership digest',
         'incarnation persistence is not available for applications that reuse a peer identity across processes',
       ],

@@ -1,4 +1,4 @@
-import { createSignalingClient, withdrawSignalingIdentity } from 'freertc/client';
+import { createSignalingClient, withdrawSignalingIdentity, type PeerIdentity } from 'freertc/client';
 
 type Handler = (...args: any[]) => void;
 
@@ -107,6 +107,9 @@ export class FreeRTCClientAdapter {
   private readonly roomId: string;
   private readonly requestedPeerId: string;
   private readonly previousPeerId: string | null;
+  private readonly identity: PeerIdentity | null;
+  private readonly identityMode: 'transition' | 'required';
+  private readonly previousIdentity: PeerIdentity | null;
   private readonly retiredPeerIds: string[];
   private readonly previousPeerSignalUrls: readonly string[];
   private readonly defaultIceServers: RTCIceServer[] | null;
@@ -168,8 +171,12 @@ export class FreeRTCClientAdapter {
   constructor(signalUrls: string | readonly string[], options?: {
     networkId?: string;
     roomId?: string;
+    /** This peer's identity (createPeerIdentity from freertc/client): its peer ID is a hash of its key. */
+    identity?: PeerIdentity | null;
     peerId?: string;
     previousPeerId?: string | null;
+    /** The identity of the previous document in this tab, to withdraw it (relays take a withdraw only with proof). */
+    previousIdentity?: PeerIdentity | null;
     previousPeerSignalUrls?: string[];
     retiredPeerIds?: string[];
     iceServers?: RTCIceServer[] | null;
@@ -181,6 +188,8 @@ export class FreeRTCClientAdapter {
     relayHold?: () => boolean;
     /** What this peer is, in its announce (capabilities.role). */
     role?: string | null;
+    /** freertc's identityMode: 'transition' (default) or 'required'. */
+    identityMode?: 'transition' | 'required';
   }) {
     const normalizedSignalUrls = Array.from(new Set(
       (Array.isArray(signalUrls) ? signalUrls : [signalUrls])
@@ -192,10 +201,13 @@ export class FreeRTCClientAdapter {
     }
     this.signalUrls = normalizedSignalUrls;
     this.role = options?.role ?? null;
+    this.identityMode = options?.identityMode ?? 'transition';
     this.networkId = options?.networkId ?? 'default-session';
     this.roomId = options?.roomId ?? this.networkId;
-    this.requestedPeerId = options?.peerId ?? generateMessageId(32);
-    this.previousPeerId = this.normalizePeerId(options?.previousPeerId) || null;
+    this.identity = options?.identity ?? null;
+    this.requestedPeerId = this.identity?.peerId ?? options?.peerId ?? generateMessageId(32);
+    this.previousIdentity = options?.previousIdentity ?? null;
+    this.previousPeerId = this.normalizePeerId(options?.previousIdentity?.peerId ?? options?.previousPeerId) || null;
     this.previousPeerSignalUrls = Array.from(new Set(
       (options?.previousPeerSignalUrls?.length ? options.previousPeerSignalUrls : normalizedSignalUrls)
         .map((url) => String(url || '').trim())
@@ -281,6 +293,7 @@ export class FreeRTCClientAdapter {
     for (const signalUrl of this.previousPeerSignalUrls) {
       try {
         this.previousIdentityWithdrawalHandles.push(withdrawSignalingIdentity({
+          identity: this.previousIdentity,
           peerId: this.previousPeerId,
           networkId: this.networkId,
           roomId: this.roomId,
@@ -319,6 +332,8 @@ export class FreeRTCClientAdapter {
       this.clientGeneration === generation && !this.intentionallyDisconnected
     );
     nextClient = createSignalingClient({
+      identity: this.identity,
+      identityMode: this.identityMode,
       peerId: this.requestedPeerId,
       networkId: this.networkId,
       roomId: this.roomId,

@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(scriptDir, '..');
 const packageRoots = [projectRoot, path.join(projectRoot, 'examples/vue3')];
-const repositoryUrl = 'https://github.com/draeder/freertc.git';
+const repositoryUrl = 'https://github.com/PeerPigeon/freertc.git';
 const resolveTimeoutMs = 15_000;
 const installTimeoutMs = 90_000;
 
@@ -35,7 +35,7 @@ function packageIsPinned(packageRoot, dependencySpec, commit) {
 
   const manifestSpec = manifest.dependencies?.freertc;
   const targetsGitHubCommit = typeof manifestSpec === 'string'
-    && /(?:github:|git\+(?:https|ssh):\/\/.*github\.com[\/:])draeder\/freertc(?:\.git)?#/i.test(manifestSpec)
+    && /(?:github:|git\+(?:https|ssh):\/\/.*github\.com[\/:])PeerPigeon\/freertc(?:\.git)?#/i.test(manifestSpec)
     && manifestSpec.endsWith(`#${commit}`);
 
   return (manifestSpec === dependencySpec || targetsGitHubCommit)
@@ -49,7 +49,7 @@ function packageIsPinned(packageRoot, dependencySpec, commit) {
 // same moving head instead of a hash someone has to remember to bump.
 // A branch (main; dev on PeerPigeon's dev branch), not a commit: follow it.
 const freertcSpec = String(readJson(path.join(projectRoot, 'package.json')).dependencies?.freertc ?? '');
-const followsMain = /draeder\/freertc(?:\.git)?#(?![0-9a-f]{40}$)[A-Za-z][\w.\/-]*$/i.test(freertcSpec);
+const followsMain = /PeerPigeon\/freertc(?:\.git)?#(?![0-9a-f]{40}$)[A-Za-z][\w.\/-]*$/i.test(freertcSpec);
 if (followsMain) {
   for (const packageRoot of packageRoots) {
     if (!existsSync(path.join(packageRoot, 'package.json'))) continue;
@@ -100,7 +100,7 @@ if (!/^[a-f0-9]{40}$/i.test(commit)) {
 
 // Use the explicit HTTPS form so machines without GitHub SSH credentials do
 // not stall on an SSH authentication prompt.
-const dependencySpec = `git+https://github.com/draeder/freertc.git#${commit}`;
+const dependencySpec = `git+https://github.com/PeerPigeon/freertc.git#${commit}`;
 
 for (const packageRoot of packageRoots) {
   const label = path.relative(projectRoot, packageRoot) || '.';

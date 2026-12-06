@@ -1,4 +1,9 @@
 declare module 'freertc/client' {
+  /** A peer's identity: its peer ID is a hash of its public key (freertc src/peer-identity.js). */
+  export interface PeerIdentity { peerId: string; publicKey: string; privateKey: string }
+  export function createPeerIdentity(pair?: { pub: string; priv: string } | null): Promise<PeerIdentity>;
+  export function isPeerIdentity(identity: unknown): Promise<boolean>;
+  export function peerIdOf(publicKey: string): Promise<string>;
   export function createSignalingClient(options?: any): any;
   export function withdrawSignalingIdentity(options?: any): { close(): void };
   export function isDirectRelayUrl(value: string): boolean;

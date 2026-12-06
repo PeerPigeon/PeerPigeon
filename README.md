@@ -37,8 +37,8 @@ Relays only introduce peers. After that, everything goes straight between them.
 npm install peerpigeon
 ```
 
-It brings [FreeRTC](https://github.com/draeder/freertc) (the relay client) and
-[UnSea](https://github.com/draeder/unsea) (the cryptography) with it.
+It brings [FreeRTC](https://github.com/PeerPigeon/freertc) (the relay client) and
+[UnSea](https://github.com/PeerPigeon/unsea) (the cryptography) with it.
 
 ## Quick start
 
