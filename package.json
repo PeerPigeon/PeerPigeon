@@ -66,7 +66,7 @@
     "multicast-dns": "^7.2.5",
     "tsup": "^8.5.1",
     "typescript": "^5.9.3",
-    "vite": "^6.4.5"
+    "vite": "^6.4.6"
   },
   "overrides": {
     "tsup": {
