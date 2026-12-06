@@ -110,6 +110,7 @@ interface CryptoMeshLike {
   getConnectedPeers(): string[];
   /** The peer's identity (freertc): its peer ID is a hash of its key. Signs which keys are this peer's. */
   getPeerIdentity?(): { peerId: string; publicKey: string; privateKey: string } | null;
+  getIdentityMode?(): 'transition' | 'required';
 }
 
 interface CryptoGossipLike {
@@ -189,9 +190,19 @@ export class PeerPigeonCryptoProtocol {
     };
     this.signedLocalInfo = { ...info, idKey: identity.publicKey, idSig: await signMessage(publicInfoText(info), identity.privateKey) };
   }
-  /** Keys another peer hands out count only when that peer's identity signed them. */
+  /** Peers whose keys came signed: from then on unsigned keys "from" them are not taken. */
+  private readonly signedKeyPeers = new Set<string>();
+  /**
+   * Keys another peer hands out count only when that peer's identity signed them. In transition an older
+   * peer's unsigned keys are still taken, unless keys signed by that peer have come before.
+   */
   private async acceptPublicInfo(payload: CryptoPublicInfoPayload): Promise<void> {
     if (payload.from === this.mesh.getClientId()) return;
+    if (payload.idKey === undefined && payload.idSig === undefined) {
+      const transition = !this.mesh.getPeerIdentity?.() || this.mesh.getIdentityMode?.() !== 'required';
+      if (transition && !this.signedKeyPeers.has(payload.from)) this.upsertPublicKey(payload.from, payload);
+      return;
+    }
     if (typeof payload.idKey !== 'string' || typeof payload.idSig !== 'string' || !Number.isFinite(payload.timestamp)) return;
     try {
       if (await peerIdOf(payload.idKey) !== payload.from) return;
@@ -199,6 +210,7 @@ export class PeerPigeonCryptoProtocol {
     } catch {
       return;
     }
+    this.signedKeyPeers.add(payload.from);
     this.upsertPublicKey(payload.from, payload);
   }
 

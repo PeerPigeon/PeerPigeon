@@ -583,6 +583,12 @@ export interface PartialMeshConfig {
    */
   role?: string | null;
   /**
+   * How strictly other peers are held to their IDs (freertc's peer identity). 'transition' (default):
+   * a peer that has signed is never taken unsigned again, and an older peer's unsigned messages still
+   * are. 'required': only signed ones. Switch to 'required' once every peer signs.
+   */
+  identityMode?: 'transition' | 'required';
+  /**
    * Which roles this peer dials on its own: null (default) dials any peer;
    * ['storage'] only peers listed with that role; [] none at all (it still
    * answers dials, and connectToPeer still dials anyone).
@@ -845,7 +851,12 @@ function decodeBytesFrame(frame: Uint8Array): { meta: Record<string, unknown>; b
 }
 
 export class PartialMesh {
-  private config: Required<Omit<PartialMeshConfig, 'role' | 'dialRoles'>>;
+  private config: Required<Omit<PartialMeshConfig, 'role' | 'dialRoles' | 'identityMode'>>;
+  private readonly identityMode: 'transition' | 'required';
+  /** 'transition' or 'required' (PartialMeshConfig.identityMode). */
+  public getIdentityMode(): 'transition' | 'required' {
+    return this.identityMode;
+  }
   private readonly role: string | null;
   private readonly dialRoles: ReadonlySet<string> | null;
   private peers: Map<string, PeerConnection> = new Map();
@@ -932,6 +943,7 @@ export class PartialMesh {
       : [...DEFAULT_SIGNALING_SERVERS];
     this.role = typeof config.role === 'string' && /^[a-z0-9][a-z0-9-]{0,31}$/.test(config.role) ? config.role : null;
     this.dialRoles = Array.isArray(config.dialRoles) ? new Set(config.dialRoles.map(String)) : null;
+    this.identityMode = config.identityMode === 'required' ? 'required' : 'transition';
     this.config = {
       minPeers: config.minPeers ?? 2,
       maxPeers: config.maxPeers ?? 10,
@@ -1983,6 +1995,7 @@ export class PartialMesh {
       networkId: this.config.networkId,
       roomId: this.config.sessionId,
       identity,
+      identityMode: this.identityMode,
       peerId: requestedPeerId,
       previousPeerId,
       previousIdentity,
@@ -3255,6 +3268,7 @@ export class PartialMesh {
       iceServers: this.config.iceServers ? this.config.iceServers.map((server) => ({ ...server })) : null,
       role: this.role,
       dialRoles: this.dialRoles ? [...this.dialRoles] : null,
+      identityMode: this.identityMode,
     };
   }
 
@@ -3559,9 +3573,13 @@ export class PartialMesh {
     /** The key each peer's verified record named (the one it signs its capacity and links with). */
     private readonly memberKeyById = new Map<string, string>();
 
-    /** Whether a peer's statement about itself is its own: always, for a peer that has no identity (a test). */
+    /**
+     * Whether a peer's statement about itself is its own: always, for a peer that has no identity (a test).
+     * In transition an unsigned one (an older peer's) is taken unless that peer has signed before.
+     */
     private signedBy(peerId: string, text: string, sig: unknown, key?: unknown): boolean {
       if (!this.peerIdentity) return true;
+      if (sig === undefined && key == null && this.identityMode !== 'required') return !this.memberKeyById.has(peerId);
       return signedByPeer(peerId, text, sig, key ?? this.memberKeyById.get(peerId));
     }
 
@@ -3695,12 +3713,12 @@ export class PartialMesh {
       const topology: Record<string, [string[], number]> = {};
       for (const [peerId, state] of this.peerCapacityById.entries()) {
         if (!all.has(peerId)) continue;
-        if (this.peerIdentity && !state.sig) continue;
+        if (this.peerIdentity && !state.sig && this.identityMode === 'required') continue;
         capacities[peerId] = [state.maxPeers, state.connectedPeers, state.updatedAt, ...(state.sig ? [state.sig] : [])] as [number, number, number];
       }
       for (const [peerId, state] of this.peerTopologyById.entries()) {
         if (!all.has(peerId)) continue;
-        if (this.peerIdentity && !state.sig) continue;
+        if (this.peerIdentity && !state.sig && this.identityMode === 'required') continue;
         topology[peerId] = [state.signedIds ?? state.connectedPeerIds, state.updatedAt, ...(state.sig ? [state.sig] : [])] as [string[], number];
       }
       if (self) {
@@ -3891,7 +3909,7 @@ export class PartialMesh {
       }
       // Unsigned leases for peers someone else lists (pre-v1 peers) are not taken by a peer with an
       // identity: anyone could list anyone.
-      for (const raw of (this.peerIdentity ? [] : incoming)) {
+      for (const raw of (this.peerIdentity && this.identityMode === 'required' ? [] : incoming)) {
         const id = this.normalizePeerId(raw);
         if (!id || this.isSelfAlias(id) || this.retiredPeerIds.has(id)) continue;
         const existing = this.membershipRecordsById.get(id);

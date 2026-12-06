@@ -18,8 +18,9 @@ class Network {
 }
 
 class Mesh {
-  constructor(identity, network) {
+  constructor(identity, network, mode = 'required') {
     this.identity = identity;
+    this.mode = mode;
     this.id = identity.peerId;
     this.network = network;
     this.connected = [];
@@ -30,16 +31,17 @@ class Mesh {
   emit(event, payload) { for (const handler of this.handlers.get(event) ?? []) handler(payload); }
   getClientId() { return this.id; }
   getPeerIdentity() { return this.identity; }
+  getIdentityMode() { return this.mode; }
   getConnectedPeers() { return [...this.connected]; }
   getDiscoveredPeers() { return [...this.network.meshes.keys()].filter((id) => id !== this.id); }
   getGlobalPeers() { return this.getDiscoveredPeers(); }
   send(peerId, data) { this.network.deliver(this.id, peerId, data); }
 }
 
-async function line(n) {
+async function line(n, mode = 'required') {
   const network = new Network();
   const identities = await Promise.all(Array.from({ length: n }, () => createPeerIdentity()));
-  const meshes = identities.map((identity) => new Mesh(identity, network));
+  const meshes = identities.map((identity) => new Mesh(identity, network, mode));
   meshes.forEach((mesh, i) => { mesh.connected = [meshes[i - 1]?.id, meshes[i + 1]?.id].filter(Boolean); });
   const gossip = meshes.map((mesh) => new GossipProtocol(mesh, {}));
   const got = meshes.map(() => []);
@@ -102,7 +104,7 @@ test('a direct message is taken only from the peer that signed it', async () => 
 });
 
 test('membership: a peer cannot say another peer is alive or has left, or give its capacity or links', async () => {
-  const mesh = new PartialMesh({ autoConnect: false });
+  const mesh = new PartialMesh({ autoConnect: false, identityMode: 'required' });
   const me = await createPeerIdentity();
   const alice = await createPeerIdentity();
   const mallory = await createPeerIdentity();
@@ -132,5 +134,30 @@ test('membership: a peer cannot say another peer is alive or has left, or give i
     assert.notEqual(mesh.peerCapacityById.get(alice.peerId)?.maxPeers, 99);
   } finally {
     mesh.destroy?.();
+  }
+});
+
+test('transition: an older peer\'s unsigned messages are taken; a peer that has signed is never spoken for unsigned', async () => {
+  const { network, identities, gossip, got, direct } = await line(3, 'transition');
+  try {
+    // An older peer (no signature) broadcasts: taken, as before.
+    const older = { id: 'older-1', timestamp: Date.now(), hops: 1, maxHops: 8, sender: identities[1].peerId, data: { text: 'old' }, metadata: {}, type: 'gossip' };
+    network.deliver(identities[1].peerId, identities[2].peerId, JSON.stringify(older));
+    assert.ok(got[2].some((m) => m.data.text === 'old'));
+
+    // The first peer signs a broadcast; afterwards an unsigned one "from" it is refused.
+    gossip[0].broadcast({ text: 'signed' });
+    assert.ok(got[2].some((m) => m.data.text === 'signed'));
+    network.deliver(identities[1].peerId, identities[2].peerId, JSON.stringify({ ...older, id: 'forged', sender: identities[0].peerId, data: { text: 'fake' } }));
+    assert.equal(got[2].some((m) => m.data.text === 'fake'), false);
+    // A bad signature is refused in transition too.
+    network.deliver(identities[1].peerId, identities[2].peerId, JSON.stringify({ ...older, id: 'bad-sig', senderKey: identities[1].publicKey, sig: 'x', data: { text: 'bad' } }));
+    assert.equal(got[2].some((m) => m.data.text === 'bad'), false);
+
+    gossip[0].sendDirect(identities[2].peerId, { text: 'direct' });
+    network.deliver(identities[1].peerId, identities[2].peerId, JSON.stringify({ id: 'd-forged', type: 'direct', from: identities[0].peerId, to: identities[2].peerId, data: { text: 'fake' }, hops: 1, maxHops: 8, timestamp: Date.now() }));
+    assert.deepEqual(direct[2].map((m) => m.data.text), ['direct']);
+  } finally {
+    gossip.forEach((g) => g.destroy());
   }
 });

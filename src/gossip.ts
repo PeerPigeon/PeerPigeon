@@ -287,6 +287,8 @@ interface MeshLike {
   getClientId(): string | null;
   /** This peer's identity (its peer ID is a hash of its key): it signs what this peer originates. */
   getPeerIdentity?(): SigningIdentity | null;
+  /** 'transition' (default): unsigned messages from peers that have never signed are still taken. */
+  getIdentityMode?(): 'transition' | 'required';
   getConnectedPeers(): string[];
   /** Smoothed round trip of the link to a neighbour, ms; null when not measured yet. */
   getLinkRttMs?(peerId: string): number | null;
@@ -578,11 +580,22 @@ export class GossipProtocol {
     return this.forgedMessages;
   }
 
-  /** Whether this peer should take a message said to be from `sender`, signed as given. */
+  /** Peers that have signed: from then on nothing unsigned is taken "from" them. */
+  private readonly signers = new Set<string>();
+
+  /**
+   * Whether this peer should take a message said to be from `sender`, signed as given. In transition an
+   * unsigned one (an older peer's) is taken unless its sender has signed before; a bad signature never is.
+   */
   private signatureHolds(sender: string | null | undefined, text: string, sig: unknown, key: unknown): boolean {
     // A peer without an identity of its own (a test harness) neither signs nor asks.
     if (!this.ownIdentity()) return true;
-    if (sender && signedByPeer(sender, text, sig, key)) return true;
+    if (sig === undefined && key === undefined && sender && this.mesh.getIdentityMode?.() !== 'required' && !this.signers.has(sender)) return true;
+    if (sender && signedByPeer(sender, text, sig, key)) {
+      if (this.signers.size > 10_000) this.signers.clear();
+      this.signers.add(sender);
+      return true;
+    }
     this.forgedMessages += 1;
     return false;
   }

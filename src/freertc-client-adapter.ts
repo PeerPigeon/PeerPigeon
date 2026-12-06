@@ -108,6 +108,7 @@ export class FreeRTCClientAdapter {
   private readonly requestedPeerId: string;
   private readonly previousPeerId: string | null;
   private readonly identity: PeerIdentity | null;
+  private readonly identityMode: 'transition' | 'required';
   private readonly previousIdentity: PeerIdentity | null;
   private readonly retiredPeerIds: string[];
   private readonly previousPeerSignalUrls: readonly string[];
@@ -187,6 +188,8 @@ export class FreeRTCClientAdapter {
     relayHold?: () => boolean;
     /** What this peer is, in its announce (capabilities.role). */
     role?: string | null;
+    /** freertc's identityMode: 'transition' (default) or 'required'. */
+    identityMode?: 'transition' | 'required';
   }) {
     const normalizedSignalUrls = Array.from(new Set(
       (Array.isArray(signalUrls) ? signalUrls : [signalUrls])
@@ -198,6 +201,7 @@ export class FreeRTCClientAdapter {
     }
     this.signalUrls = normalizedSignalUrls;
     this.role = options?.role ?? null;
+    this.identityMode = options?.identityMode ?? 'transition';
     this.networkId = options?.networkId ?? 'default-session';
     this.roomId = options?.roomId ?? this.networkId;
     this.identity = options?.identity ?? null;
@@ -329,6 +333,7 @@ export class FreeRTCClientAdapter {
     );
     nextClient = createSignalingClient({
       identity: this.identity,
+      identityMode: this.identityMode,
       peerId: this.requestedPeerId,
       networkId: this.networkId,
       roomId: this.roomId,
