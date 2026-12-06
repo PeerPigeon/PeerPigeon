@@ -1,5 +1,5 @@
 // src/index.ts
-import { isDirectRelayUrl, lookupDirectRelays, directRelayChannel, directoryRecordUrl, DEFAULT_DIRECTORY_NAME } from "freertc/client";
+import { isDirectRelayUrl, lookupDirectRelays, directRelayChannel, directoryRecordUrl, DEFAULT_DIRECTORY_NAME, createPeerIdentity, isPeerIdentity } from "freertc/client";
 
 // src/freertc-client-adapter.ts
 import { createSignalingClient, withdrawSignalingIdentity } from "freertc/client";
@@ -101,10 +101,13 @@ var FreeRTCClientAdapter = class {
     }
     this.signalUrls = normalizedSignalUrls;
     this.role = options?.role ?? null;
+    this.identityMode = options?.identityMode ?? "transition";
     this.networkId = options?.networkId ?? "default-session";
     this.roomId = options?.roomId ?? this.networkId;
-    this.requestedPeerId = options?.peerId ?? generateMessageId(32);
-    this.previousPeerId = this.normalizePeerId(options?.previousPeerId) || null;
+    this.identity = options?.identity ?? null;
+    this.requestedPeerId = this.identity?.peerId ?? options?.peerId ?? generateMessageId(32);
+    this.previousIdentity = options?.previousIdentity ?? null;
+    this.previousPeerId = this.normalizePeerId(options?.previousIdentity?.peerId ?? options?.previousPeerId) || null;
     this.previousPeerSignalUrls = Array.from(new Set(
       (options?.previousPeerSignalUrls?.length ? options.previousPeerSignalUrls : normalizedSignalUrls).map((url) => String(url || "").trim()).filter(Boolean)
     ));
@@ -181,6 +184,7 @@ var FreeRTCClientAdapter = class {
     for (const signalUrl of this.previousPeerSignalUrls) {
       try {
         this.previousIdentityWithdrawalHandles.push(withdrawSignalingIdentity({
+          identity: this.previousIdentity,
           peerId: this.previousPeerId,
           networkId: this.networkId,
           roomId: this.roomId,
@@ -214,6 +218,8 @@ var FreeRTCClientAdapter = class {
     let nextClient = null;
     const isCurrentClient = () => this.clientGeneration === generation && !this.intentionallyDisconnected;
     nextClient = createSignalingClient({
+      identity: this.identity,
+      identityMode: this.identityMode,
       peerId: this.requestedPeerId,
       networkId: this.networkId,
       roomId: this.roomId,
@@ -1027,6 +1033,66 @@ function sha1Hex(value) {
   return [h0, h1, h2, h3, h4].map((word) => word.toString(16).padStart(8, "0")).join("");
 }
 
+// src/peer-sign.ts
+import { p256 } from "@noble/curves/p256";
+import { sha256 } from "@noble/hashes/sha2";
+import { bytesToHex } from "@noble/hashes/utils";
+var encoder = new TextEncoder();
+function b64UrlToBytes(text) {
+  if (!/^[A-Za-z0-9_-]*$/.test(text)) throw new Error("not base64url");
+  const b642 = text.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((text.length + 3) % 4);
+  return Uint8Array.from(atob(b642), (c) => c.charCodeAt(0));
+}
+function bytesToB64Url(bytes) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 32768) bin += String.fromCharCode(...bytes.subarray(i, i + 32768));
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+function publicKeyBytes(publicKey) {
+  const [x, y] = publicKey.split(".");
+  if (!x || !y) throw new Error("not a public key");
+  const xb = b64UrlToBytes(x);
+  const yb = b64UrlToBytes(y);
+  if (xb.length !== 32 || yb.length !== 32) throw new Error("not a P-256 public key");
+  const out = new Uint8Array(65);
+  out[0] = 4;
+  out.set(xb, 1);
+  out.set(yb, 33);
+  return out;
+}
+function signAsPeer(text, privateKey) {
+  const hash = sha256(encoder.encode(text));
+  return bytesToB64Url(p256.sign(hash, b64UrlToBytes(privateKey), { lowS: true }).toCompactRawBytes());
+}
+function verifyAsPeer(text, signature, publicKey) {
+  try {
+    const sig = b64UrlToBytes(signature);
+    if (sig.length !== 64) return false;
+    return p256.verify(sig, sha256(encoder.encode(text)), publicKeyBytes(publicKey), { lowS: true, format: "compact" });
+  } catch {
+    return false;
+  }
+}
+var idByKey = /* @__PURE__ */ new Map();
+function peerIdOfKey(publicKey) {
+  let id = idByKey.get(publicKey);
+  if (!id) {
+    id = bytesToHex(sha256(encoder.encode(JSON.stringify(["freertc-peer", 1, publicKey]))));
+    if (idByKey.size > 1e4) idByKey.clear();
+    idByKey.set(publicKey, id);
+  }
+  return id;
+}
+function signedByPeer(peerId, text, signature, publicKey) {
+  if (typeof signature !== "string" || typeof publicKey !== "string") return false;
+  try {
+    if (peerIdOfKey(publicKey) !== String(peerId).toLowerCase()) return false;
+  } catch {
+    return false;
+  }
+  return verifyAsPeer(text, signature, publicKey);
+}
+
 // src/gossip.ts
 var RELIABLE_REPAIR_TYPE = "pp-gossip-repair-v1";
 var GOSSIP_AGGREGATE_PROTOCOL = "gossip-echo/1";
@@ -1078,6 +1144,10 @@ var _GossipProtocol = class _GossipProtocol {
     this.destroyed = false;
     this.callbacks = {};
     this.peers = /* @__PURE__ */ new Map();
+    /** Messages refused because the peer they name did not sign them. */
+    this.forgedMessages = 0;
+    /** Peers that have signed: from then on nothing unsigned is taken "from" them. */
+    this.signers = /* @__PURE__ */ new Set();
     this.lastSummaryByPeer = /* @__PURE__ */ new Map();
     this.initialSpreadRepairAtMs = 0;
     this.mesh = mesh;
@@ -1161,6 +1231,38 @@ var _GossipProtocol = class _GossipProtocol {
   /**
    * Broadcast an application payload using gossip-style re-propagation.
    */
+  // ─── Who sent it ──────────────────────────────────────────────────
+  // A message names its sender (gossip) or origin (direct); a peer that has an identity signs what it
+  // originates and takes such a message only when the peer it names signed it. Hops, paths and delivery
+  // bits change on the way and are not signed; everything the sender wrote is.
+  ownIdentity() {
+    const identity = this.mesh.getPeerIdentity?.() ?? null;
+    return identity && identity.peerId === this.mesh.getClientId() ? identity : null;
+  }
+  static gossipText(m) {
+    return JSON.stringify(["pp-gossip", 1, m.id, m.timestamp, m.sender, m.maxHops, m.data ?? null, m.metadata ?? {}]);
+  }
+  static directText(m) {
+    return JSON.stringify(["pp-direct", 1, m.id, m.from, m.to, m.timestamp, m.maxHops, m.originConfigId ?? null, m.originViewId ?? null, m.data ?? null]);
+  }
+  getForgedMessageCount() {
+    return this.forgedMessages;
+  }
+  /**
+   * Whether this peer should take a message said to be from `sender`, signed as given. In transition an
+   * unsigned one (an older peer's) is taken unless its sender has signed before; a bad signature never is.
+   */
+  signatureHolds(sender, text, sig, key) {
+    if (!this.ownIdentity()) return true;
+    if (sig === void 0 && key === void 0 && sender && this.mesh.getIdentityMode?.() !== "required" && !this.signers.has(sender)) return true;
+    if (sender && signedByPeer(sender, text, sig, key)) {
+      if (this.signers.size > 1e4) this.signers.clear();
+      this.signers.add(sender);
+      return true;
+    }
+    this.forgedMessages += 1;
+    return false;
+  }
   broadcast(data, metadata = {}, options = {}) {
     const sender = this.mesh.getClientId();
     const connected = this.mesh.getConnectedPeers();
@@ -1208,6 +1310,11 @@ var _GossipProtocol = class _GossipProtocol {
       ...delivery ? { delivery } : {},
       ...aggregate ? { aggregate } : {}
     };
+    const identity = this.ownIdentity();
+    if (identity && sender) {
+      message.senderKey = identity.publicKey;
+      message.sig = signAsPeer(_GossipProtocol.gossipText(message), identity.privateKey);
+    }
     this.messageLog.set(message.id, {
       timestamp: message.timestamp,
       sender: message.sender,
@@ -1309,6 +1416,7 @@ var _GossipProtocol = class _GossipProtocol {
       return;
     }
     const alreadySeen = this.messageLog.has(message.id);
+    if (!alreadySeen && !this.signatureHolds(message.sender, _GossipProtocol.gossipText(message), message.sig, message.senderKey)) return;
     this.retainGossipMessage(message);
     if (message.delivery) {
       this.registerTrackedDelivery(message, null, true);
@@ -2388,12 +2496,18 @@ var _GossipProtocol = class _GossipProtocol {
       originConfigId: this.cecrConfigId(),
       originViewId: this.canonicalSetHash(this.canonicalPeerSet())
     };
+    const identity = this.ownIdentity();
+    if (identity) {
+      message.fromKey = identity.publicKey;
+      message.sig = signAsPeer(_GossipProtocol.directText(message), identity.privateKey);
+    }
     this.markDirectSeen(message.id, message.timestamp);
     return this.routeDirect(message, null, options.connectedOnly === true) ? message.id : null;
   }
   routeDirect(message, fromPeerId, viaNeighbour = false) {
     const self = this.mesh.getClientId();
     if (message.to === self) {
+      if (!this.signatureHolds(message.from, _GossipProtocol.directText(message), message.sig, message.fromKey)) return true;
       const repairedMessage = this.reliableRepairMessage(message.data);
       if (repairedMessage) {
         const repairPath = this.extendRoutePath(
@@ -2675,7 +2789,7 @@ var _GossipProtocol = class _GossipProtocol {
       membershipEquivocations: this.mesh.getCecrMembershipEquivocations?.() ?? [],
       overlay,
       limitations: [
-        "membership, state, and routed frames are not cryptographically signed",
+        "gossip, routed direct frames and membership records are signed by the peer they name (peer-sign.ts); link-local frames (CECR state, delivery receipts, echoes, anti-entropy) are taken only from the neighbour on that link, unsigned",
         "viewId uses the legacy 64-bit membership digest",
         "incarnation persistence is not available for applications that reuse a peer identity across processes"
       ]
@@ -7510,7 +7624,8 @@ var PeerPigeonStorage = class {
 };
 
 // src/crypto.ts
-import { decryptMessageWithMeta, encryptMessageWithMeta, generateRandomPair, hasPostQuantumKeys, upgradePair } from "unsea";
+import { decryptMessageWithMeta, encryptMessageWithMeta, generateRandomPair, hasPostQuantumKeys, signMessage as signMessage2, upgradePair, verifyMessage as verifyMessage3 } from "unsea";
+import { peerIdOf } from "freertc/client";
 var CRYPTO_PUBLIC_INFO_TYPE = "pp-crypto-public-info-v1";
 var CRYPTO_PUBLIC_REQUEST_TYPE = "pp-crypto-public-request-v1";
 var KEY_REQUEST_MIN_INTERVAL_MS = 5e3;
@@ -7518,6 +7633,7 @@ var KEY_EXCHANGE_RETRY_DELAYS_MS = [250, 500, 1e3, 2e3, 4e3];
 var ENCRYPTED_BROADCAST_TYPE = "pp-encrypted-broadcast-v1";
 var ENCRYPTED_DIRECT_TYPE = "pp-encrypted-direct-v1";
 var ML_KEM_768_PUBLIC_KEY_CHARS = 1579;
+var publicInfoText = (p) => JSON.stringify(["peerpigeon-keys", 1, p.from, p.pub, p.epub, p.kpub ?? null, p.timestamp]);
 var PeerPigeonCryptoProtocol = class {
   constructor(mesh, gossip, options) {
     this.keyPair = null;
@@ -7539,8 +7655,12 @@ var PeerPigeonCryptoProtocol = class {
     };
     this.onSignalingConnectedBound = () => {
       this.registerLocalKey();
-      this.announcePublicKey();
+      this.signLocalInfo().then(() => this.announcePublicKey()).catch((error) => this.emitError(error));
     };
+    /** This peer's keys, signed by its identity, for the peer ID they were signed for. */
+    this.signedLocalInfo = null;
+    /** Peers whose keys came signed: from then on unsigned keys "from" them are not taken. */
+    this.signedKeyPeers = /* @__PURE__ */ new Set();
     this.keyRequestedAt = /* @__PURE__ */ new Map();
     const roomId = String(options.roomId ?? "").trim();
     if (!roomId) throw new Error("PeerPigeonCryptoProtocol requires a non-empty roomId");
@@ -7556,6 +7676,42 @@ var PeerPigeonCryptoProtocol = class {
       keyDiscoveryTimeoutMs: options.keyDiscoveryTimeoutMs ?? 8e3
     };
   }
+  async signLocalInfo() {
+    const peerId = String(this.mesh.getClientId() ?? "").trim();
+    const identity = this.mesh.getPeerIdentity?.() ?? null;
+    if (!peerId || !this.keyPair || !identity || identity.peerId !== peerId) return;
+    if (this.signedLocalInfo?.from === peerId) return;
+    const info = {
+      __ppType: CRYPTO_PUBLIC_INFO_TYPE,
+      from: peerId,
+      pub: this.keyPair.pub,
+      epub: this.keyPair.epub,
+      ...this.keyPair.kpub ? { kpub: this.keyPair.kpub } : {},
+      timestamp: Date.now()
+    };
+    this.signedLocalInfo = { ...info, idKey: identity.publicKey, idSig: await signMessage2(publicInfoText(info), identity.privateKey) };
+  }
+  /**
+   * Keys another peer hands out count only when that peer's identity signed them. In transition an older
+   * peer's unsigned keys are still taken, unless keys signed by that peer have come before.
+   */
+  async acceptPublicInfo(payload) {
+    if (payload.from === this.mesh.getClientId()) return;
+    if (payload.idKey === void 0 && payload.idSig === void 0) {
+      const transition = !this.mesh.getPeerIdentity?.() || this.mesh.getIdentityMode?.() !== "required";
+      if (transition && !this.signedKeyPeers.has(payload.from)) this.upsertPublicKey(payload.from, payload);
+      return;
+    }
+    if (typeof payload.idKey !== "string" || typeof payload.idSig !== "string" || !Number.isFinite(payload.timestamp)) return;
+    try {
+      if (await peerIdOf(payload.idKey) !== payload.from) return;
+      if (!await verifyMessage3(publicInfoText(payload), payload.idSig, payload.idKey)) return;
+    } catch {
+      return;
+    }
+    this.signedKeyPeers.add(payload.from);
+    this.upsertPublicKey(payload.from, payload);
+  }
   async init() {
     if (this.initialized) return;
     const pair = this.options.keyPair ?? this.loadStoredKeyPair() ?? await generateRandomPair();
@@ -7568,6 +7724,8 @@ var PeerPigeonCryptoProtocol = class {
     this.mesh.on("peer:connected", this.onPeerConnectedBound);
     this.mesh.on("signaling:connected", this.onSignalingConnectedBound);
     this.registerLocalKey();
+    await this.signLocalInfo().catch(() => {
+    });
     this.announcePublicKey();
     if (this.options.announceIntervalMs > 0) {
       this.announceTimer = setInterval(() => this.announcePublicKey(), this.options.announceIntervalMs);
@@ -7759,10 +7917,21 @@ var PeerPigeonCryptoProtocol = class {
     }
   }
   registerLocalKey() {
-    const payload = this.localPublicInfoPayload();
+    const payload = this.ownPublicInfo();
     if (payload) this.upsertPublicKey(payload.from, payload);
   }
+  /** What this peer hands out: its keys signed by its identity (null until signed for its current ID). */
   localPublicInfoPayload() {
+    const peerId = String(this.mesh.getClientId() ?? "").trim();
+    if (!peerId || this.signedLocalInfo?.from !== peerId) {
+      if (peerId) this.signLocalInfo().catch(() => {
+      });
+      return null;
+    }
+    return this.signedLocalInfo;
+  }
+  /** This peer's own keys, as it keeps them for itself. */
+  ownPublicInfo() {
     const peerId = String(this.mesh.getClientId() ?? "").trim();
     if (!peerId || !this.keyPair) return null;
     return {
@@ -7831,7 +8000,7 @@ var PeerPigeonCryptoProtocol = class {
   async handleGossipMessage(data) {
     const payload = data.message.data;
     if (this.isPublicInfo(payload)) {
-      if (data.local || !data.message.sender || payload.from === data.message.sender) this.upsertPublicKey(payload.from, payload);
+      if (!data.local) await this.acceptPublicInfo(payload);
       return;
     }
     if (this.isPublicRequest(payload)) {
@@ -7852,7 +8021,7 @@ var PeerPigeonCryptoProtocol = class {
   async handleDirectMessage(message) {
     const payload = message.data;
     if (this.isPublicInfo(payload)) {
-      if (payload.from === message.from) this.upsertPublicKey(payload.from, payload);
+      await this.acceptPublicInfo(payload);
       return;
     }
     if (this.isPublicRequest(payload)) {
@@ -10134,6 +10303,9 @@ async function discoverClosestSignalingServer(options) {
   if (ranked.length === 0) throw new Error("No valid FreeRTC relays are available");
   return ranked[0];
 }
+var memberText = (r) => JSON.stringify(["pp-member", 1, r.peerId, r.incarnation, r.sequence, r.state, r.issuedAt, r.validUntil]);
+var capacityText = (peerId, c) => JSON.stringify(["pp-capacity", 1, peerId, c.maxPeers, c.connectedPeers, c.updatedAt]);
+var topologyText = (peerId, t) => JSON.stringify(["pp-topology", 1, peerId, t.connectedPeerIds, t.updatedAt]);
 var BYTES_MAGIC = [80, 80, 66, 49];
 function encodeBytesFrame(meta, bytes) {
   const m = new TextEncoder().encode(JSON.stringify(meta));
@@ -10162,6 +10334,8 @@ var PartialMesh = class {
     this.signalingClient = null;
     this.discoveredPeers = /* @__PURE__ */ new Set();
     this.clientId = null;
+    /** This peer's identity (freertc): its peer ID is a hash of its key. Set in init(). */
+    this.peerIdentity = null;
     this.selfAliases = /* @__PURE__ */ new Set();
     this.retiredPeerIds = /* @__PURE__ */ new Set();
     // Relay choice (relay-choice.ts): measured joins per relay node ID, and the
@@ -10222,6 +10396,10 @@ var PartialMesh = class {
     this.peerTopologyById = /* @__PURE__ */ new Map();
     this.localCapacityUpdatedAtMs = Date.now();
     this.localTopologyUpdatedAtMs = Date.now();
+    /** The key each peer's verified record named (the one it signs its capacity and links with). */
+    this.memberKeyById = /* @__PURE__ */ new Map();
+    // Membership goes to every neighbour often; the same statement is signed once.
+    this.lastSigned = /* @__PURE__ */ new Map();
     // Membership is re-broadcast whenever a received one changes the view,
     // and every record carries a fresh timestamp, so two peers could answer
     // each other at wire speed: a probe measured eighty membership frames a
@@ -10247,6 +10425,7 @@ var PartialMesh = class {
     const signalingServers = configuredSignalingServers.length > 0 ? configuredSignalingServers : [...DEFAULT_SIGNALING_SERVERS];
     this.role = typeof config.role === "string" && /^[a-z0-9][a-z0-9-]{0,31}$/.test(config.role) ? config.role : null;
     this.dialRoles = Array.isArray(config.dialRoles) ? new Set(config.dialRoles.map(String)) : null;
+    this.identityMode = config.identityMode === "required" ? "required" : "transition";
     this.config = {
       minPeers: config.minPeers ?? 2,
       maxPeers: config.maxPeers ?? 10,
@@ -10308,6 +10487,14 @@ var PartialMesh = class {
       "mesh:graph"
     ];
     events.forEach((event) => this.eventHandlers.set(event, /* @__PURE__ */ new Set()));
+  }
+  /** 'transition' or 'required' (PartialMeshConfig.identityMode). */
+  getIdentityMode() {
+    return this.identityMode;
+  }
+  /** This peer's identity, to sign as it (the crypto layer binds its keys to the peer ID with it). */
+  getPeerIdentity() {
+    return this.peerIdentity;
   }
   validatePeerLimits(minPeers, maxPeers, tolerantPeers) {
     if (!Number.isSafeInteger(minPeers) || minPeers < 0) {
@@ -10397,12 +10584,11 @@ var PartialMesh = class {
     this.emit("peer:discovered", id);
     this.emit("mesh:graph", this.getGraphSnapshot());
   }
-  loadOrCreateBrowserPeerId(signalingUrls) {
-    let requestedPeerId = Array.from(
-      (globalThis.window?.crypto ?? globalThis.crypto).getRandomValues(new Uint8Array(32)),
-      (value) => value.toString(16).padStart(2, "0")
-    ).join("");
+  async loadOrCreateBrowserPeerId(signalingUrls) {
+    const identity = await createPeerIdentity();
+    const requestedPeerId = identity.peerId;
     let previousPeerId = null;
+    let previousIdentity = null;
     let previousPeerSignalUrls = [];
     let retiredPeerIds = [];
     try {
@@ -10416,6 +10602,12 @@ var PartialMesh = class {
         const isSameTabReturn = navigationType === "reload" || navigationType === "back_forward";
         if (storedPeerId && isSameTabReturn) {
           previousPeerId = storedPeerId;
+          try {
+            const stored = JSON.parse(storage.getItem(`${key}:identity`) || "null");
+            if (stored && stored.peerId === storedPeerId && await isPeerIdentity(stored)) previousIdentity = stored;
+          } catch {
+            previousIdentity = null;
+          }
           try {
             const storedSignalUrls = JSON.parse(storage.getItem(`${key}:relays`) || "[]");
             if (Array.isArray(storedSignalUrls)) {
@@ -10454,11 +10646,12 @@ var PartialMesh = class {
         if (previousPeerId) retiredPeerIds.push(previousPeerId);
         retiredPeerIds = Array.from(new Set(retiredPeerIds)).filter((peerId) => peerId !== requestedPeerId).slice(-64);
         storage.setItem(key, requestedPeerId);
+        storage.setItem(`${key}:identity`, JSON.stringify(identity));
         storage.setItem(retiredKey, JSON.stringify(retiredPeerIds));
       }
     } catch {
     }
-    return { requestedPeerId, previousPeerId, previousPeerSignalUrls, retiredPeerIds };
+    return { identity, requestedPeerId, previousPeerId, previousIdentity, previousPeerSignalUrls, retiredPeerIds };
   }
   rememberBrowserPeerSignalUrls(signalingUrls) {
     try {
@@ -11021,11 +11214,14 @@ var PartialMesh = class {
       this.config.signalingServers.map((url) => this.normalizeSignalingUrl(url))
     ));
     const {
+      identity,
       requestedPeerId,
       previousPeerId,
+      previousIdentity,
       previousPeerSignalUrls,
       retiredPeerIds
-    } = this.loadOrCreateBrowserPeerId(signalingCandidates);
+    } = await this.loadOrCreateBrowserPeerId(signalingCandidates);
+    this.peerIdentity = identity;
     this.clientId = requestedPeerId;
     this.addSelfAlias(requestedPeerId);
     this.emit("identity:ready", { clientId: requestedPeerId });
@@ -11056,8 +11252,11 @@ var PartialMesh = class {
     this.signalingClient = new freertc_client_adapter_default(signalingUrls, {
       networkId: this.config.networkId,
       roomId: this.config.sessionId,
+      identity,
+      identityMode: this.identityMode,
       peerId: requestedPeerId,
       previousPeerId,
+      previousIdentity,
       previousPeerSignalUrls,
       retiredPeerIds,
       iceServers: this.config.iceServers,
@@ -11963,7 +12162,8 @@ var PartialMesh = class {
       signalingServers: [...this.config.signalingServers],
       iceServers: this.config.iceServers ? this.config.iceServers.map((server) => ({ ...server })) : null,
       role: this.role,
-      dialRoles: this.dialRoles ? [...this.dialRoles] : null
+      dialRoles: this.dialRoles ? [...this.dialRoles] : null,
+      identityMode: this.identityMode
     };
   }
   /**
@@ -12194,15 +12394,30 @@ var PartialMesh = class {
     const existing = this.membershipRecordsById.get(self);
     if (!force && existing?.state === "alive" && existing.validUntil != null && existing.validUntil - now3 > this.config.membershipGossipIntervalMs * 2) return false;
     this.membershipSequence += 1;
-    this.membershipRecordsById.set(self, {
+    this.membershipRecordsById.set(self, this.signedOwnRecord({
       peerId: self,
       incarnation: this.membershipIncarnation,
       sequence: this.membershipSequence,
       state: "alive",
       issuedAt: now3,
       validUntil: now3 + this.config.membershipLeaseMs
-    });
+    }));
     return true;
+  }
+  /** This peer's own record, signed by its identity (when it has one). */
+  signedOwnRecord(record) {
+    const identity = this.peerIdentity;
+    if (!identity || identity.peerId !== record.peerId) return record;
+    return { ...record, key: identity.publicKey, sig: signAsPeer(memberText(record), identity.privateKey) };
+  }
+  /**
+   * Whether a peer's statement about itself is its own: always, for a peer that has no identity (a test).
+   * In transition an unsigned one (an older peer's) is taken unless that peer has signed before.
+   */
+  signedBy(peerId, text, sig, key) {
+    if (!this.peerIdentity) return true;
+    if (sig === void 0 && key == null && this.identityMode !== "required") return !this.memberKeyById.has(peerId);
+    return signedByPeer(peerId, text, sig, key ?? this.memberKeyById.get(peerId));
   }
   isMembershipRecordNewer(incoming, existing) {
     if (!existing) return true;
@@ -12289,10 +12504,20 @@ var PartialMesh = class {
         record.sequence,
         record.state,
         record.issuedAt,
-        record.validUntil
+        record.validUntil,
+        ...record.key && record.sig ? [record.key, record.sig] : []
       ];
     }
     return records;
+  }
+  signedOnce(text, privateKey) {
+    let sig = this.lastSigned.get(text);
+    if (!sig) {
+      sig = signAsPeer(text, privateKey);
+      if (this.lastSigned.size > 8) this.lastSigned.clear();
+      this.lastSigned.set(text, sig);
+    }
+    return sig;
   }
   sendMembership(toPeerId) {
     const self = this.normalizePeerId(this.clientId);
@@ -12305,15 +12530,29 @@ var PartialMesh = class {
     const topology = {};
     for (const [peerId, state] of this.peerCapacityById.entries()) {
       if (!all.has(peerId)) continue;
-      capacities[peerId] = [state.maxPeers, state.connectedPeers, state.updatedAt];
+      if (this.peerIdentity && !state.sig && this.identityMode === "required") continue;
+      capacities[peerId] = [state.maxPeers, state.connectedPeers, state.updatedAt, ...state.sig ? [state.sig] : []];
     }
     for (const [peerId, state] of this.peerTopologyById.entries()) {
       if (!all.has(peerId)) continue;
-      topology[peerId] = [state.connectedPeerIds, state.updatedAt];
+      if (this.peerIdentity && !state.sig && this.identityMode === "required") continue;
+      topology[peerId] = [state.signedIds ?? state.connectedPeerIds, state.updatedAt, ...state.sig ? [state.sig] : []];
     }
     if (self) {
-      capacities[self] = [this.config.maxPeers, this.getConnectedPeerCount(), this.localCapacityUpdatedAtMs];
-      topology[self] = [this.getConnectedPeers().slice().sort(), this.localTopologyUpdatedAtMs];
+      const capacity = { maxPeers: this.config.maxPeers, connectedPeers: this.getConnectedPeerCount(), updatedAt: this.localCapacityUpdatedAtMs };
+      const links = { connectedPeerIds: this.getConnectedPeers().slice().sort(), updatedAt: this.localTopologyUpdatedAtMs };
+      const identity = this.peerIdentity?.peerId === self ? this.peerIdentity : null;
+      capacities[self] = [
+        capacity.maxPeers,
+        capacity.connectedPeers,
+        capacity.updatedAt,
+        ...identity ? [this.signedOnce(capacityText(self, capacity), identity.privateKey)] : []
+      ];
+      topology[self] = [
+        links.connectedPeerIds,
+        links.updatedAt,
+        ...identity ? [this.signedOnce(topologyText(self, links), identity.privateKey)] : []
+      ];
     }
     const payload = JSON.stringify({
       __membership: true,
@@ -12410,8 +12649,11 @@ var PartialMesh = class {
         sequence: Math.floor(Number(rawRecord[1])),
         state: rawRecord[2] === "left" ? "left" : "alive",
         issuedAt: Math.floor(Number(rawRecord[3])),
-        validUntil: rawRecord[4] === null ? null : Math.floor(Number(rawRecord[4]))
+        validUntil: rawRecord[4] === null ? null : Math.floor(Number(rawRecord[4])),
+        ...typeof rawRecord[5] === "string" && typeof rawRecord[6] === "string" ? { key: rawRecord[5], sig: rawRecord[6] } : {}
       };
+      if (!this.signedBy(peerId, memberText(record), record.sig, record.key ?? null)) continue;
+      if (record.key) this.memberKeyById.set(peerId, record.key);
       if (this.mergeMembershipRecord(record, now3)) {
         membershipChanged = true;
         if (record.state === "left") {
@@ -12441,7 +12683,7 @@ var PartialMesh = class {
         departureMerged = true;
       }
     }
-    for (const raw of incoming) {
+    for (const raw of this.peerIdentity && this.identityMode === "required" ? [] : incoming) {
       const id = this.normalizePeerId(raw);
       if (!id || this.isSelfAlias(id) || this.retiredPeerIds.has(id)) continue;
       const existing = this.membershipRecordsById.get(id);
@@ -12474,7 +12716,9 @@ var PartialMesh = class {
       if (!Number.isSafeInteger(maxPeers) || maxPeers < 1 || !Number.isSafeInteger(connectedPeers) || connectedPeers < 0 || !Number.isSafeInteger(updatedAt) || updatedAt <= 0) continue;
       const existing = this.peerCapacityById.get(peerId);
       if (existing && existing.updatedAt >= updatedAt) continue;
-      this.peerCapacityById.set(peerId, { maxPeers, connectedPeers, updatedAt });
+      const sig = typeof rawState[3] === "string" ? rawState[3] : void 0;
+      if (!this.signedBy(peerId, capacityText(peerId, { maxPeers, connectedPeers, updatedAt }), sig)) continue;
+      this.peerCapacityById.set(peerId, { maxPeers, connectedPeers, updatedAt, ...sig ? { sig } : {} });
       capacityChanged = true;
     }
     for (const [rawPeerId, rawState] of Object.entries(topology || {})) {
@@ -12488,7 +12732,10 @@ var PartialMesh = class {
       )).sort();
       const existing = this.peerTopologyById.get(peerId);
       if (existing && existing.updatedAt >= updatedAt) continue;
-      this.peerTopologyById.set(peerId, { connectedPeerIds, updatedAt });
+      const sig = typeof rawState[2] === "string" ? rawState[2] : void 0;
+      const signedIds = rawState[0].filter((value) => typeof value === "string");
+      if (!this.signedBy(peerId, topologyText(peerId, { connectedPeerIds: signedIds, updatedAt }), sig)) continue;
+      this.peerTopologyById.set(peerId, { connectedPeerIds, updatedAt, ...sig ? { sig, signedIds } : {} });
       topologyChanged = true;
     }
     if (membershipChanged || capacityChanged || topologyChanged) {
@@ -12515,8 +12762,7 @@ var PartialMesh = class {
     if (!self || neighbours.length === 0 || !this.signalingClient) return false;
     this.membershipSequence += 1;
     const now3 = Date.now();
-    const left = [this.membershipIncarnation, this.membershipSequence, "left", now3, null];
-    this.membershipRecordsById.set(self, {
+    const record = this.signedOwnRecord({
       peerId: self,
       incarnation: this.membershipIncarnation,
       sequence: this.membershipSequence,
@@ -12524,6 +12770,15 @@ var PartialMesh = class {
       issuedAt: now3,
       validUntil: null
     });
+    this.membershipRecordsById.set(self, record);
+    const left = [
+      record.incarnation,
+      record.sequence,
+      "left",
+      now3,
+      null,
+      ...record.key && record.sig ? [record.key, record.sig] : []
+    ];
     const payload = JSON.stringify({
       __membership: true,
       peers: [],
