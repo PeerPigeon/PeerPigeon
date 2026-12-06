@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(scriptDir, '..');
 const packageRoots = [projectRoot, path.join(projectRoot, 'examples/vue3')];
-const repositoryUrl = 'https://github.com/draeder/freertc.git';
+const repositoryUrl = 'https://github.com/PeerPigeon/freertc.git';
 const resolveTimeoutMs = 15_000;
 const installTimeoutMs = 90_000;
 
@@ -100,7 +100,7 @@ if (!/^[a-f0-9]{40}$/i.test(commit)) {
 
 // Use the explicit HTTPS form so machines without GitHub SSH credentials do
 // not stall on an SSH authentication prompt.
-const dependencySpec = `git+https://github.com/draeder/freertc.git#${commit}`;
+const dependencySpec = `git+https://github.com/PeerPigeon/freertc.git#${commit}`;
 
 for (const packageRoot of packageRoots) {
   const label = path.relative(projectRoot, packageRoot) || '.';
