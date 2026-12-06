@@ -25,6 +25,10 @@ COPY . .
 RUN npx tsup src/index.ts --format esm,cjs --dts
 RUN cd examples/vue3 && npm ci --ignore-scripts --no-audit --no-fund && npx vite build
 
+# Run as the image's unprivileged user (Chromium keeps its sandbox).
+RUN chown -R pwuser:pwuser /app
+USER pwuser
+
 ENV PEERS=4 \
     NETWORK=network:test \
     ROOM=room-vsmtj78m \

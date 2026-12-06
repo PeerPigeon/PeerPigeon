@@ -15,8 +15,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write   # the version commit
-  id-token: write   # trusted publishing and provenance
+  contents: read
 
 concurrency:
   group: npm-release
@@ -24,10 +23,15 @@ concurrency:
 
 jobs:
   release:
+    permissions:
+      contents: write   # the version commit
+      id-token: write   # trusted publishing and provenance
     if: ${{ !contains(github.event.head_commit.message, '[skip ci]') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -52,6 +56,8 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
       - name: Record the version here
         if: steps.v.outputs.bumped == 'true'
+        env:
+          REPO_URL: https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git
         run: |
           git checkout -- package.json
           npm pkg set version=${{ steps.v.outputs.version }}
@@ -61,4 +67,4 @@ jobs:
           # What the build changed (PeerPigeon's rewrites its lockfiles) is not kept.
           git reset --hard HEAD
           git clean -fdq
-          git pull --rebase origin main && git push origin HEAD:main
+          git pull --rebase "$REPO_URL" main && git push "$REPO_URL" HEAD:main
