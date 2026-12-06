@@ -3,6 +3,8 @@ import test from 'node:test';
 
 import { GossipProtocol, PartialMesh, isMeshSignalPayload, MESH_SIGNAL_PAYLOAD_TYPE } from '../dist/index.js';
 import { FreeRTCClientAdapter } from '../src/freertc-client-adapter.ts';
+import { createPeerIdentity } from 'freertc/client';
+import { signEnvelope } from 'freertc/peer-identity';
 
 const SELF = '0'.repeat(64);
 const FAR = 'f'.repeat(64);
@@ -125,13 +127,16 @@ test('the adapter dials over the mesh before any relay registration and applies 
   globalThis.WebSocket = FakeWebSocket;
   globalThis.RTCPeerConnection = FakeRTCPeerConnection;
 
-  const local = '5'.repeat(64);
-  const remote = '6'.repeat(64);
+  // Peer IDs are hashes of keys (freertc): the remote signs its answer, the local peer proves its own ID.
+  const localIdentity = await createPeerIdentity();
+  const remoteIdentity = await createPeerIdentity();
+  const local = localIdentity.peerId;
+  const remote = remoteIdentity.peerId;
   const meshFrames = [];
   const adapter = new FreeRTCClientAdapter('wss://relay.example/ws', {
     networkId: 'mesh-network',
     roomId: 'mesh-room',
-    peerId: local,
+    identity: localIdentity,
     meshSignaling: {
       canRoute: (peerId) => peerId === remote,
       send: (envelope) => { meshFrames.push(envelope); return true; },
@@ -153,7 +158,7 @@ test('the adapter dials over the mesh before any relay registration and applies 
     assert.equal(offers[0].from, local);
     assert.equal(sockets[0].sent.filter((frame) => frame.type === 'offer').length, 0, 'the relay socket carried no offer');
 
-    const accepted = adapter.injectSignal({
+    const accepted = adapter.injectSignal(await signEnvelope(remoteIdentity, {
       psp_version: '1.0',
       type: 'answer',
       network: 'mesh-network',
@@ -165,7 +170,7 @@ test('the adapter dials over the mesh before any relay registration and applies 
       ttl_ms: 10000,
       reply_to: null,
       body: { sdp: 'v=0\r\na=ice-ufrag:remote\r\n' },
-    });
+    }));
     assert.equal(accepted, true);
     await new Promise((resolve) => setTimeout(resolve, 25));
     assert.equal(peerConnections[0].remoteDescription?.type, 'answer');

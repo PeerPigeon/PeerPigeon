@@ -1,5 +1,6 @@
 import { subtle } from './subtle.js';
-import { decryptMessageWithMeta, encryptMessageWithMeta, generateRandomPair, hasPostQuantumKeys, upgradePair } from 'unsea';
+import { decryptMessageWithMeta, encryptMessageWithMeta, generateRandomPair, hasPostQuantumKeys, signMessage, upgradePair, verifyMessage } from 'unsea';
+import { peerIdOf } from 'freertc/client';
 import type { DirectMessage, GossipBroadcastOptions, GossipMessage } from './gossip.js';
 
 export const CRYPTO_PUBLIC_INFO_TYPE = 'pp-crypto-public-info-v1';
@@ -107,6 +108,8 @@ interface CryptoMeshLike {
   off(event: 'signaling:connected', handler: (data: { clientId: string }) => void): void;
   getClientId(): string | null;
   getConnectedPeers(): string[];
+  /** The peer's identity (freertc): its peer ID is a hash of its key. Signs which keys are this peer's. */
+  getPeerIdentity?(): { peerId: string; publicKey: string; privateKey: string } | null;
 }
 
 interface CryptoGossipLike {
@@ -126,7 +129,15 @@ type CryptoPublicInfoPayload = {
   epub: string;
   kpub?: string;
   timestamp: number;
+  /** The peer's identity key (its peer ID is a hash of it) and its signature over these keys: nobody can
+   * hand out keys under another peer's ID (and read what is then encrypted to it). */
+  idKey?: string;
+  idSig?: string;
 };
+
+/** What a peer's identity signs to say these keys are its own. */
+const publicInfoText = (p: { from: string; pub: string; epub: string; kpub?: string; timestamp: number }): string =>
+  JSON.stringify(['peerpigeon-keys', 1, p.from, p.pub, p.epub, p.kpub ?? null, p.timestamp]);
 
 type CryptoPublicRequestPayload = {
   __ppType: typeof CRYPTO_PUBLIC_REQUEST_TYPE;
@@ -159,8 +170,37 @@ export class PeerPigeonCryptoProtocol {
   };
   private readonly onSignalingConnectedBound = (): void => {
     this.registerLocalKey();
-    this.announcePublicKey();
+    this.signLocalInfo().then(() => this.announcePublicKey()).catch((error) => this.emitError(error));
   };
+  /** This peer's keys, signed by its identity, for the peer ID they were signed for. */
+  private signedLocalInfo: CryptoPublicInfoPayload | null = null;
+  private async signLocalInfo(): Promise<void> {
+    const peerId = String(this.mesh.getClientId() ?? '').trim();
+    const identity = this.mesh.getPeerIdentity?.() ?? null;
+    if (!peerId || !this.keyPair || !identity || identity.peerId !== peerId) return;
+    if (this.signedLocalInfo?.from === peerId) return;
+    const info = {
+      __ppType: CRYPTO_PUBLIC_INFO_TYPE as typeof CRYPTO_PUBLIC_INFO_TYPE,
+      from: peerId,
+      pub: this.keyPair.pub,
+      epub: this.keyPair.epub,
+      ...(this.keyPair.kpub ? { kpub: this.keyPair.kpub } : {}),
+      timestamp: Date.now(),
+    };
+    this.signedLocalInfo = { ...info, idKey: identity.publicKey, idSig: await signMessage(publicInfoText(info), identity.privateKey) };
+  }
+  /** Keys another peer hands out count only when that peer's identity signed them. */
+  private async acceptPublicInfo(payload: CryptoPublicInfoPayload): Promise<void> {
+    if (payload.from === this.mesh.getClientId()) return;
+    if (typeof payload.idKey !== 'string' || typeof payload.idSig !== 'string' || !Number.isFinite(payload.timestamp)) return;
+    try {
+      if (await peerIdOf(payload.idKey) !== payload.from) return;
+      if (!await verifyMessage(publicInfoText(payload), payload.idSig, payload.idKey)) return;
+    } catch {
+      return;
+    }
+    this.upsertPublicKey(payload.from, payload);
+  }
 
   constructor(mesh: CryptoMeshLike, gossip: CryptoGossipLike, options: PeerPigeonCryptoOptions) {
     const roomId = String(options.roomId ?? '').trim();
@@ -191,6 +231,7 @@ export class PeerPigeonCryptoProtocol {
     this.mesh.on('peer:connected', this.onPeerConnectedBound);
     this.mesh.on('signaling:connected', this.onSignalingConnectedBound);
     this.registerLocalKey();
+    await this.signLocalInfo().catch(() => {});
     this.announcePublicKey();
     if (this.options.announceIntervalMs > 0) {
       this.announceTimer = setInterval(() => this.announcePublicKey(), this.options.announceIntervalMs);
@@ -422,11 +463,22 @@ export class PeerPigeonCryptoProtocol {
   }
 
   private registerLocalKey(): void {
-    const payload = this.localPublicInfoPayload();
+    const payload = this.ownPublicInfo();
     if (payload) this.upsertPublicKey(payload.from, payload);
   }
 
+  /** What this peer hands out: its keys signed by its identity (null until signed for its current ID). */
   private localPublicInfoPayload(): CryptoPublicInfoPayload | null {
+    const peerId = String(this.mesh.getClientId() ?? '').trim();
+    if (!peerId || this.signedLocalInfo?.from !== peerId) {
+      if (peerId) this.signLocalInfo().catch(() => {});
+      return null;
+    }
+    return this.signedLocalInfo;
+  }
+
+  /** This peer's own keys, as it keeps them for itself. */
+  private ownPublicInfo(): CryptoPublicInfoPayload | null {
     const peerId = String(this.mesh.getClientId() ?? '').trim();
     if (!peerId || !this.keyPair) return null;
     return {
@@ -507,7 +559,7 @@ export class PeerPigeonCryptoProtocol {
   private async handleGossipMessage(data: { message: GossipMessage; local: boolean; fromPeer?: string; receivedAt?: number }): Promise<void> {
     const payload = data.message.data;
     if (this.isPublicInfo(payload)) {
-      if (data.local || !data.message.sender || payload.from === data.message.sender) this.upsertPublicKey(payload.from, payload);
+      if (!data.local) await this.acceptPublicInfo(payload);
       return;
     }
     if (this.isPublicRequest(payload)) {
@@ -537,7 +589,7 @@ export class PeerPigeonCryptoProtocol {
   private async handleDirectMessage(message: DirectMessage): Promise<void> {
     const payload = message.data;
     if (this.isPublicInfo(payload)) {
-      if (payload.from === message.from) this.upsertPublicKey(payload.from, payload);
+      await this.acceptPublicInfo(payload);
       return;
     }
     if (this.isPublicRequest(payload)) {

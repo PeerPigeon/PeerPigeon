@@ -1,4 +1,4 @@
-import { isDirectRelayUrl, lookupDirectRelays, directRelayChannel, directoryRecordUrl, DEFAULT_DIRECTORY_NAME } from 'freertc/client';
+import { isDirectRelayUrl, lookupDirectRelays, directRelayChannel, directoryRecordUrl, DEFAULT_DIRECTORY_NAME, createPeerIdentity, isPeerIdentity, type PeerIdentity } from 'freertc/client';
 import FreeRTCClientAdapter, { type MeshSignaling, isAttentionChangeOnly } from './freertc-client-adapter.js';
 
 /** Payload type of a signaling envelope carried inside a gossip direct frame. */
@@ -836,6 +836,12 @@ export class PartialMesh {
   private signalingClient: any = null;
   private discoveredPeers: Set<string> = new Set();
   private clientId: string | null = null;
+  /** This peer's identity (freertc): its peer ID is a hash of its key. Set in init(). */
+  private peerIdentity: PeerIdentity | null = null;
+  /** This peer's identity, to sign as it (the crypto layer binds its keys to the peer ID with it). */
+  public getPeerIdentity(): PeerIdentity | null {
+    return this.peerIdentity;
+  }
   private selfAliases: Set<string> = new Set();
   private retiredPeerIds: Set<string> = new Set();
   // Relay choice (relay-choice.ts): measured joins per relay node ID, and the
@@ -1088,17 +1094,20 @@ export class PartialMesh {
     this.emit('mesh:graph', this.getGraphSnapshot());
   }
 
-  private loadOrCreateBrowserPeerId(signalingUrls: string[]): {
+  private async loadOrCreateBrowserPeerId(signalingUrls: string[]): Promise<{
+    identity: PeerIdentity;
     requestedPeerId: string;
     previousPeerId: string | null;
+    previousIdentity: PeerIdentity | null;
     previousPeerSignalUrls: string[];
     retiredPeerIds: string[];
-  } {
-    let requestedPeerId = Array.from(
-      (globalThis.window?.crypto ?? globalThis.crypto).getRandomValues(new Uint8Array(32)),
-      (value) => value.toString(16).padStart(2, '0')
-    ).join('');
+  }> {
+    // A peer ID is a hash of the peer's own key (freertc's peer identity): this document makes its key, proves
+    // the ID to its relay with it and signs its signaling. Nobody else can take or speak for the ID.
+    const identity = await createPeerIdentity();
+    const requestedPeerId = identity.peerId;
     let previousPeerId: string | null = null;
+    let previousIdentity: PeerIdentity | null = null;
     let previousPeerSignalUrls: string[] = [];
     let retiredPeerIds: string[] = [];
 
@@ -1123,6 +1132,13 @@ export class PartialMesh {
         // still-live source tab's identity.
         if (storedPeerId && isSameTabReturn) {
           previousPeerId = storedPeerId;
+          // Its key, to withdraw it: a relay takes a withdraw only from the key the ID is a hash of.
+          try {
+            const stored = JSON.parse(storage.getItem(`${key}:identity`) || 'null');
+            if (stored && stored.peerId === storedPeerId && await isPeerIdentity(stored)) previousIdentity = stored;
+          } catch {
+            previousIdentity = null;
+          }
           try {
             const storedSignalUrls = JSON.parse(storage.getItem(`${key}:relays`) || '[]');
             if (Array.isArray(storedSignalUrls)) {
@@ -1168,13 +1184,15 @@ export class PartialMesh {
         if (previousPeerId) retiredPeerIds.push(previousPeerId);
         retiredPeerIds = Array.from(new Set(retiredPeerIds)).filter((peerId) => peerId !== requestedPeerId).slice(-64);
         storage.setItem(key, requestedPeerId);
+        // This tab only (sessionStorage), and only so the next document in it can withdraw this ID.
+        storage.setItem(`${key}:identity`, JSON.stringify(identity));
         storage.setItem(retiredKey, JSON.stringify(retiredPeerIds));
       }
     } catch {
       // sessionStorage can be unavailable in privacy-restricted contexts.
     }
 
-    return { requestedPeerId, previousPeerId, previousPeerSignalUrls, retiredPeerIds };
+    return { identity, requestedPeerId, previousPeerId, previousIdentity, previousPeerSignalUrls, retiredPeerIds };
   }
 
   private rememberBrowserPeerSignalUrls(signalingUrls: string[]): void {
@@ -1901,11 +1919,14 @@ export class PartialMesh {
       this.config.signalingServers.map((url) => this.normalizeSignalingUrl(url))
     ));
     const {
+      identity,
       requestedPeerId,
       previousPeerId,
+      previousIdentity,
       previousPeerSignalUrls,
       retiredPeerIds,
-    } = this.loadOrCreateBrowserPeerId(signalingCandidates);
+    } = await this.loadOrCreateBrowserPeerId(signalingCandidates);
+    this.peerIdentity = identity;
     // Identity is local and authoritative. Do not make it wait for relay
     // discovery or registration; the same ID is used for relay ranking.
     this.clientId = requestedPeerId;
@@ -1945,8 +1966,10 @@ export class PartialMesh {
     this.signalingClient = new FreeRTCClientAdapter(signalingUrls, {
       networkId: this.config.networkId,
       roomId: this.config.sessionId,
+      identity,
       peerId: requestedPeerId,
       previousPeerId,
+      previousIdentity,
       previousPeerSignalUrls,
       retiredPeerIds,
       iceServers: this.config.iceServers,

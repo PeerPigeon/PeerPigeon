@@ -2,6 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { decryptMessageWithMeta, generateRandomPair } from 'unsea';
 import { PeerPigeonCryptoProtocol } from '../dist/index.js';
+import { createPeerIdentity } from 'freertc/client';
+
+// Each peer's ID is a hash of its key (freertc), and its crypto keys are signed by that identity.
+const A = await createPeerIdentity();
+const B = await createPeerIdentity();
+const identities = new Map([[A.peerId, A], [B.peerId, B]]);
 
 // Direct messages are post-quantum hybrid encrypted (unsea 3: ECDH + ML-KEM-768)
 // when the recipient announced an ML-KEM key, and ECDH alone otherwise.
@@ -11,6 +17,7 @@ function makeMesh(id) {
     on(event, cb) { if (!listeners.has(event)) listeners.set(event, new Set()); listeners.get(event).add(cb); },
     off(event, cb) { listeners.get(event)?.delete(cb); },
     getClientId() { return id; },
+    getPeerIdentity() { return identities.get(id) ?? null; },
     getConnectedPeers() { return []; },
   };
 }
@@ -39,10 +46,10 @@ function makeGossip(id) {
 const settle = (ms = 150) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function pair(options = {}) {
-  const meshA = makeMesh('peer-a');
-  const meshB = makeMesh('peer-b');
-  const gossipA = makeGossip('peer-a');
-  const gossipB = makeGossip('peer-b');
+  const meshA = makeMesh(A.peerId);
+  const meshB = makeMesh(B.peerId);
+  const gossipA = makeGossip(A.peerId);
+  const gossipB = makeGossip(B.peerId);
   gossipA.other = gossipB;
   gossipB.other = gossipA;
   const a = new PeerPigeonCryptoProtocol(meshA, gossipA, { roomId: 'r', persistKeyPair: false, announceIntervalMs: 0, ...options.a });
@@ -56,10 +63,10 @@ test('direct messages between post-quantum peers are hybrid encrypted', async ()
   await b.init();
   try {
     await settle();
-    assert.ok(a.getPublicKey('peer-b')?.kpub, 'b announced its ML-KEM key');
+    assert.ok(a.getPublicKey(B.peerId)?.kpub, 'b announced its ML-KEM key');
     const got = [];
     b.on('encryptedDirectReceived', (data) => got.push(data.plaintext));
-    await a.sendEncryptedDirect('peer-b', 'secret move');
+    await a.sendEncryptedDirect(B.peerId, 'secret move');
     await settle();
     assert.deepEqual(got, ['secret move']);
     const sent = gossipA.sent.find((p) => p.__ppType === 'pp-encrypted-direct-v1');
