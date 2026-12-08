@@ -1049,11 +1049,13 @@ export class StorageServerLink {
 /** Where a server keeps records: memory by default, a disk or a database in a real server. */
 export interface ServerRecordStore {
   get(room: string, slot: string): Promise<ServerRecord | null>;
+  /** May reject (full, as putBlob): the record is answered not ok, why "full". */
   put(rec: ServerRecord): Promise<void>;
   list(room: string, tag?: string): Promise<ServerRecord[]>;
   rooms(): Promise<string[]>;
   /** Sealed blobs by address (a store without them keeps records only). */
   getBlob?(address: string): Promise<Uint8Array | null>;
+  /** May reject (a server keeping no more than it was set to, and full): the put is answered not ok. */
   putBlob?(address: string, sealed: Uint8Array): Promise<void>;
   blobs?(): Promise<string[]>;
   blobUsage?(): Promise<{ count: number; bytes: number }>;
@@ -1376,7 +1378,8 @@ export class StorageServer {
     // again. Answered ok, so the one sending it does not keep trying.
     if (this.store.clearedAt && rec.at <= await this.store.clearedAt(rec.room, rec.slot)) return { ok: true, why: 'cleared' };
     rec.seen = Date.now();
-    await this.store.put(rec);
+    // A store can refuse (a server that keeps no more than its owner set, and is full): said so, not thrown.
+    try { await this.store.put(rec); } catch { return { ok: false, why: 'full' }; }
     this.onChange?.(rec);
     return { ok: true };
   }
@@ -1446,13 +1449,15 @@ export class StorageServer {
         // A blob, from a peer or another server (as bytes, or base64 in 'd'): kept if it fits, and passed
         // to the other closest servers.
         const sealed = data.bytes instanceof Uint8Array ? data.bytes : typeof data.d === 'string' && data.d.length <= Math.ceil(MAX_BLOB_BYTES / 3) * 4 + 64 ? fromB64(data.d) : null;
-        const ok = !!this.store.putBlob && validId(data.addr) && !!sealed && sealed.length <= MAX_BLOB_BYTES + 64;
+        let ok = !!this.store.putBlob && validId(data.addr) && !!sealed && sealed.length <= MAX_BLOB_BYTES + 64;
         if (ok) {
           const have = await this.store.getBlob!(data.addr);
           const lease = data.lease === 1;
           if (!have) {
-            await this.store.putBlob!(data.addr, sealed!);
-            if (lease) await this.store.leaseBlob?.(data.addr, Date.now());
+            // Refused (a full server): answered not ok, and still passed on to the other closest servers.
+            const kept = await this.store.putBlob!(data.addr, sealed!).then(() => true, () => false);
+            if (!kept) ok = false;
+            else if (lease) await this.store.leaseBlob?.(data.addr, Date.now());
             if (this.node.getPeerRole(from) !== STORAGE_SERVER_ROLE) {
               const selfId = this.node.getClientId();
               for (const id of closestIds(data.addr, await this.servers(), this.hashed)) {

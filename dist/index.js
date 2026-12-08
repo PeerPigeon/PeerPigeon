@@ -4614,7 +4614,11 @@ var StorageServer = class {
     }
     if (this.store.clearedAt && rec.at <= await this.store.clearedAt(rec.room, rec.slot)) return { ok: true, why: "cleared" };
     rec.seen = Date.now();
-    await this.store.put(rec);
+    try {
+      await this.store.put(rec);
+    } catch {
+      return { ok: false, why: "full" };
+    }
     this.onChange?.(rec);
     return { ok: true };
   }
@@ -4685,13 +4689,14 @@ var StorageServer = class {
       }
       case "bput": {
         const sealed = data.bytes instanceof Uint8Array ? data.bytes : typeof data.d === "string" && data.d.length <= Math.ceil(MAX_BLOB_BYTES / 3) * 4 + 64 ? fromB64(data.d) : null;
-        const ok = !!this.store.putBlob && validId(data.addr) && !!sealed && sealed.length <= MAX_BLOB_BYTES + 64;
+        let ok = !!this.store.putBlob && validId(data.addr) && !!sealed && sealed.length <= MAX_BLOB_BYTES + 64;
         if (ok) {
           const have = await this.store.getBlob(data.addr);
           const lease = data.lease === 1;
           if (!have) {
-            await this.store.putBlob(data.addr, sealed);
-            if (lease) await this.store.leaseBlob?.(data.addr, Date.now());
+            const kept = await this.store.putBlob(data.addr, sealed).then(() => true, () => false);
+            if (!kept) ok = false;
+            else if (lease) await this.store.leaseBlob?.(data.addr, Date.now());
             if (this.node.getPeerRole(from) !== STORAGE_SERVER_ROLE) {
               const selfId = this.node.getClientId();
               for (const id of closestIds(data.addr, await this.servers(), this.hashed)) {

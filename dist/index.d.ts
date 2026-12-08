@@ -375,11 +375,13 @@ declare class StorageServerLink {
 /** Where a server keeps records: memory by default, a disk or a database in a real server. */
 interface ServerRecordStore {
     get(room: string, slot: string): Promise<ServerRecord | null>;
+    /** May reject (full, as putBlob): the record is answered not ok, why "full". */
     put(rec: ServerRecord): Promise<void>;
     list(room: string, tag?: string): Promise<ServerRecord[]>;
     rooms(): Promise<string[]>;
     /** Sealed blobs by address (a store without them keeps records only). */
     getBlob?(address: string): Promise<Uint8Array | null>;
+    /** May reject (a server keeping no more than it was set to, and full): the put is answered not ok. */
     putBlob?(address: string, sealed: Uint8Array): Promise<void>;
     blobs?(): Promise<string[]>;
     blobUsage?(): Promise<{

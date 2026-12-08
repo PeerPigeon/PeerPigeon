@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { PeerPigeonStorage, StorageServerLink, StorageServer, STORAGE_SERVER_ROLE } from '../dist/index.js';
+import { PeerPigeonStorage, StorageServerLink, StorageServer, STORAGE_SERVER_ROLE, MemoryServerRecordStore } from '../dist/index.js';
 
 // A scope of fake nodes: each can see every other node's role, dial any, and
 // send direct frames to the ones it is linked to — the parts of
@@ -727,4 +727,24 @@ test('an owned room\'s owner erases it from the servers: its records go, the own
   assert.equal((await other.storage.get('public', 't/x'))?.value, 'elsewhere');
   assert.equal(await b.storage.get('public', 't/1'), null, 'a reader trusts its room\'s owner to erase');
   await a.link.close(); await b.link.close(); await other.link.close(); await s.close();
+});
+
+test('a full server says so at once: a blob or a new record it refuses is answered not ok, not left to time out', async () => {
+  const scope = makeScope();
+  class Full extends MemoryServerRecordStore {
+    async put(rec) { if (!(await this.get(rec.room, rec.slot))) throw new Error('full'); return super.put(rec); }
+    async putBlob() { throw new Error('full'); }
+  }
+  const s = new StorageServer(scope.node(hex('1'), STORAGE_SERVER_ROLE), new Full());
+  await s.start();
+  const a = await peer(scope, 'a');
+  await settle();
+  const t = Date.now();
+  assert.equal(await a.link.putBlob(new TextEncoder().encode('more than it keeps')), 0);
+  assert.ok(Date.now() - t < 3_000, `answered in ${Date.now() - t} ms`);
+  assert.equal((await s.stats()).blobs, 0);
+  await a.storage.put('public', 'notes/1', { text: 'no room' });
+  await settle(100);
+  assert.equal((await s.stats()).records, 0);
+  await a.link.close(); await s.close();
 });
