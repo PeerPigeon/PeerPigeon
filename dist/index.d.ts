@@ -224,6 +224,9 @@ declare class StorageServerLink {
     private readonly following;
     private timer;
     private closed;
+    /** The link's own relay socket closed, links kept (PeerPigeonNode.pauseRelay), and back. */
+    pauseRelay(): void;
+    resumeRelay(): void;
     constructor(node: PeerPigeonNode);
     start(): Promise<void>;
     close(): Promise<void>;
@@ -3085,6 +3088,22 @@ declare class PeerPigeonNode {
     /** Dial this peer now, whatever its role. */
     connectToPeer(peerId: string): void;
     getActiveSignalingPeers(): string[];
+    /**
+     * Leave the relays without leaving the mesh: this node's relay socket is closed, and its storage
+     * link's, and none is opened again until resumeRelay(). Open peer links (and the storage servers
+     * already linked) stay; peers this one reaches through the mesh can still be dialed, but nobody new
+     * finds the room. For showing what a room does when its relays are gone.
+     */
+    pauseRelay(): boolean;
+    /** Back to the relays after pauseRelay(). */
+    resumeRelay(): boolean;
+    /** Whether pauseRelay() is in force. */
+    relayPaused(): boolean;
+    private relayPausedNow;
+    private emitRelayPaused;
+    private readonly relayPauseListeners;
+    /** Told when pauseRelay() or resumeRelay() takes effect. Returns a function that stops it. */
+    onRelayPaused(listener: (paused: boolean) => void): () => void;
     getGlobalPeers(): string[];
     broadcast(data: unknown, metadata?: Record<string, unknown>, options?: GossipBroadcastOptions): string;
     broadcastReliable(data: unknown, metadata?: Record<string, unknown>, options?: Omit<GossipBroadcastOptions, 'trackDelivery'>): string;

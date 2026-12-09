@@ -474,6 +474,10 @@ export class StorageServerLink {
   private timer: ReturnType<typeof setInterval> | null = null;
   private closed = false;
 
+  /** The link's own relay socket closed, links kept (PeerPigeonNode.pauseRelay), and back. */
+  pauseRelay(): void { this.node.pauseRelay(); }
+  resumeRelay(): void { this.node.resumeRelay(); }
+
   constructor(private readonly node: PeerPigeonNode) {
     node.on('message', (m) => { if (m.kind === 'direct' && m.fromPeerId) this.onMessage(m.fromPeerId, m.data); });
     node.on('peerConnected', () => void this.refresh());

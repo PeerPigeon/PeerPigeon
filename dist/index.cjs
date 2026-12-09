@@ -178,6 +178,7 @@ var FreeRTCClientAdapter = class {
     this.handlePageShow = () => {
       this.recoverAfterInactivity("pageshow");
     };
+    this.signalingPaused = false;
     const normalizedSignalUrls = Array.from(new Set(
       (Array.isArray(signalUrls) ? signalUrls : [signalUrls]).map((url) => String(url || "").trim()).filter(Boolean)
     ));
@@ -227,8 +228,29 @@ var FreeRTCClientAdapter = class {
    * Signal through another relay from now on (it goes first in the list).
    * Open peer channels stay up; only the signaling connection moves.
    */
+  /**
+   * Leave the relay without leaving the mesh (freertc's pauseSignaling): no relay socket, and none opened
+   * by any recovery here, until resumeSignaling(). Open peer links stay.
+   */
+  pauseSignaling() {
+    this.signalingPaused = true;
+    this.stopSignalingHealthLoop();
+    this.clearRecoveryProbeTimer();
+    return this.client?.pauseSignaling?.() === true;
+  }
+  resumeSignaling() {
+    if (!this.signalingPaused) return false;
+    this.signalingPaused = false;
+    const resumed = this.client?.resumeSignaling?.() === true;
+    this.ensureRegistrationRecoveryProbe("relay resumed");
+    return resumed;
+  }
+  get isSignalingPaused() {
+    return this.signalingPaused;
+  }
   switchSignalUrl(signalUrl, reason = "relay_switch") {
     const url = String(signalUrl || "").trim();
+    if (this.signalingPaused) return false;
     if (!url || url === this.activeSignalUrl) return false;
     this.signalUrls = [url, ...this.signalUrls.filter((existing) => existing !== url)];
     this.activeSignalIndex = 0;
@@ -501,7 +523,7 @@ var FreeRTCClientAdapter = class {
    * or the browser reports that the network is online again.
    */
   recoverAfterInactivity(reason = "resume") {
-    if (this.intentionallyDisconnected) return false;
+    if (this.intentionallyDisconnected || this.signalingPaused) return false;
     this.clearRecoveryProbeTimer();
     this.recoveringPeerIds.clear();
     this.pendingTransportRestorePeerIds.clear();
@@ -917,7 +939,7 @@ var FreeRTCClientAdapter = class {
     this.signalingHealthTimer = null;
   }
   recycleStaleSignalingTransport(reason) {
-    if (this.intentionallyDisconnected || this.recyclingSignalingTransport || !this.client) return;
+    if (this.intentionallyDisconnected || this.signalingPaused || this.recyclingSignalingTransport || !this.client) return;
     if (this.client.signalingOpening === true) {
       this.emitter.emit("signaling:log", { message: `[signal] ${reason}: relay connection still opening; waiting for it` });
       return;
@@ -3853,6 +3875,13 @@ var StorageServerLink = class {
       } catch {
       }
     }
+  }
+  /** The link's own relay socket closed, links kept (PeerPigeonNode.pauseRelay), and back. */
+  pauseRelay() {
+    this.node.pauseRelay();
+  }
+  resumeRelay() {
+    this.node.resumeRelay();
   }
   async start() {
     await this.node.start();
@@ -12982,6 +13011,8 @@ var PeerPigeonNode = class _PeerPigeonNode {
     this.swarmHandler = null;
     this.mediaStreams = null;
     this.fileShares = null;
+    this.relayPausedNow = false;
+    this.relayPauseListeners = /* @__PURE__ */ new Set();
     const { gossip = {}, crypto: crypto2 = {}, storage = false, listApp = {}, ...meshOptions } = options;
     this.listAppOption = listApp;
     this.mesh = new PartialMesh(meshOptions);
@@ -13177,6 +13208,7 @@ var PeerPigeonNode = class _PeerPigeonNode {
     this.serverLink.swarm(this.swarmHost());
     await this.storage.attachServers(this.serverLink);
     await this.serverLink.start();
+    if (this.relayPausedNow) this.serverLink.pauseRelay();
   }
   getConfig() {
     return this.mesh.getConfig();
@@ -13255,6 +13287,49 @@ var PeerPigeonNode = class _PeerPigeonNode {
   }
   getActiveSignalingPeers() {
     return this.mesh.getActiveSignalingPeers();
+  }
+  /**
+   * Leave the relays without leaving the mesh: this node's relay socket is closed, and its storage
+   * link's, and none is opened again until resumeRelay(). Open peer links (and the storage servers
+   * already linked) stay; peers this one reaches through the mesh can still be dialed, but nobody new
+   * finds the room. For showing what a room does when its relays are gone.
+   */
+  pauseRelay() {
+    this.relayPausedNow = true;
+    const adapter = this.mesh.signalingClient;
+    const paused = adapter?.pauseSignaling?.() === true;
+    this.serverLink?.pauseRelay();
+    this.emitRelayPaused();
+    return paused;
+  }
+  /** Back to the relays after pauseRelay(). */
+  resumeRelay() {
+    if (!this.relayPausedNow) return false;
+    this.relayPausedNow = false;
+    const adapter = this.mesh.signalingClient;
+    const resumed = adapter?.resumeSignaling?.() === true;
+    this.serverLink?.resumeRelay();
+    this.emitRelayPaused();
+    return resumed;
+  }
+  /** Whether pauseRelay() is in force. */
+  relayPaused() {
+    return this.relayPausedNow;
+  }
+  emitRelayPaused() {
+    for (const l of this.relayPauseListeners) {
+      try {
+        l(this.relayPausedNow);
+      } catch {
+      }
+    }
+  }
+  /** Told when pauseRelay() or resumeRelay() takes effect. Returns a function that stops it. */
+  onRelayPaused(listener) {
+    this.relayPauseListeners.add(listener);
+    return () => {
+      this.relayPauseListeners.delete(listener);
+    };
   }
   getGlobalPeers() {
     return this.mesh.getGlobalPeers();

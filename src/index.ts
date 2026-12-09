@@ -4416,6 +4416,7 @@ export class PeerPigeonNode {
     this.serverLink.swarm(this.swarmHost());
     await this.storage.attachServers(this.serverLink);
     await this.serverLink.start();
+    if (this.relayPausedNow) this.serverLink.pauseRelay();
   }
 
   getConfig(): Readonly<Required<PartialMeshConfig>> {
@@ -4495,6 +4496,46 @@ export class PeerPigeonNode {
   /** Dial this peer now, whatever its role. */
   connectToPeer(peerId: string): void { this.mesh.connectToPeer(peerId); }
   getActiveSignalingPeers(): string[] { return this.mesh.getActiveSignalingPeers(); }
+
+  /**
+   * Leave the relays without leaving the mesh: this node's relay socket is closed, and its storage
+   * link's, and none is opened again until resumeRelay(). Open peer links (and the storage servers
+   * already linked) stay; peers this one reaches through the mesh can still be dialed, but nobody new
+   * finds the room. For showing what a room does when its relays are gone.
+   */
+  pauseRelay(): boolean {
+    this.relayPausedNow = true;
+    const adapter = (this.mesh as unknown as { signalingClient?: { pauseSignaling?: () => boolean } }).signalingClient;
+    const paused = adapter?.pauseSignaling?.() === true;
+    this.serverLink?.pauseRelay();
+    this.emitRelayPaused();
+    return paused;
+  }
+
+  /** Back to the relays after pauseRelay(). */
+  resumeRelay(): boolean {
+    if (!this.relayPausedNow) return false;
+    this.relayPausedNow = false;
+    const adapter = (this.mesh as unknown as { signalingClient?: { resumeSignaling?: () => boolean } }).signalingClient;
+    const resumed = adapter?.resumeSignaling?.() === true;
+    this.serverLink?.resumeRelay();
+    this.emitRelayPaused();
+    return resumed;
+  }
+
+  /** Whether pauseRelay() is in force. */
+  relayPaused(): boolean { return this.relayPausedNow; }
+
+  private relayPausedNow = false;
+  private emitRelayPaused(): void {
+    for (const l of this.relayPauseListeners) { try { l(this.relayPausedNow); } catch { /* a listener's error is its own */ } }
+  }
+  private readonly relayPauseListeners = new Set<(paused: boolean) => void>();
+  /** Told when pauseRelay() or resumeRelay() takes effect. Returns a function that stops it. */
+  onRelayPaused(listener: (paused: boolean) => void): () => void {
+    this.relayPauseListeners.add(listener);
+    return () => { this.relayPauseListeners.delete(listener); };
+  }
   getGlobalPeers(): string[] { return this.mesh.getGlobalPeers(); }
 
   broadcast(data: unknown, metadata: Record<string, unknown> = {}, options: GossipBroadcastOptions = {}): string {

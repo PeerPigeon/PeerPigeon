@@ -247,8 +247,34 @@ export class FreeRTCClientAdapter {
    * Signal through another relay from now on (it goes first in the list).
    * Open peer channels stay up; only the signaling connection moves.
    */
+  /**
+   * Leave the relay without leaving the mesh (freertc's pauseSignaling): no relay socket, and none opened
+   * by any recovery here, until resumeSignaling(). Open peer links stay.
+   */
+  pauseSignaling(): boolean {
+    this.signalingPaused = true;
+    this.stopSignalingHealthLoop();
+    this.clearRecoveryProbeTimer();
+    return this.client?.pauseSignaling?.() === true;
+  }
+
+  resumeSignaling(): boolean {
+    if (!this.signalingPaused) return false;
+    this.signalingPaused = false;
+    const resumed = this.client?.resumeSignaling?.() === true;
+    this.ensureRegistrationRecoveryProbe('relay resumed');
+    return resumed;
+  }
+
+  get isSignalingPaused(): boolean {
+    return this.signalingPaused;
+  }
+
+  private signalingPaused = false;
+
   switchSignalUrl(signalUrl: string, reason = 'relay_switch'): boolean {
     const url = String(signalUrl || '').trim();
+    if (this.signalingPaused) return false;
     if (!url || url === this.activeSignalUrl) return false;
     this.signalUrls = [url, ...this.signalUrls.filter((existing) => existing !== url)];
     this.activeSignalIndex = 0;
@@ -537,7 +563,7 @@ export class FreeRTCClientAdapter {
    * or the browser reports that the network is online again.
    */
   recoverAfterInactivity(reason = 'resume'): boolean {
-    if (this.intentionallyDisconnected) return false;
+    if (this.intentionallyDisconnected || this.signalingPaused) return false;
 
     // A suspended browser can wake after every prior deadline has expired.
     // Clear all recovery guards and retry delays before inspecting transports.
@@ -1048,7 +1074,7 @@ export class FreeRTCClientAdapter {
   }
 
   private recycleStaleSignalingTransport(reason: string): void {
-    if (this.intentionallyDisconnected || this.recyclingSignalingTransport || !this.client) return;
+    if (this.intentionallyDisconnected || this.signalingPaused || this.recyclingSignalingTransport || !this.client) return;
     // A relay connection still opening is left to finish (see freertc's
     // SOCKET_OPEN_DEADLINE_MS): replacing it put the next attempt at the back
     // of a busy relay's queue, again and again, and the peer never got a relay.
