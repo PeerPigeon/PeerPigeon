@@ -1,0 +1,284 @@
+# PeerPigeon storage
+
+**Revision 1** (2026-12-10). Normative. Section numbers are stable: a later revision adds sections or
+words, it does not renumber or reuse them.
+
+The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are as in RFC 2119.
+
+This spec covers the storage a PeerPigeon node keeps for a room: the record spaces and who may write
+them (§2), signed changes (§3), versions and conflicts (§4), deletes (§5), the mesh sync messages and
+their encryption (§6), and the storage servers that keep a room's records while nobody is in it (§7–§10).
+A room's pages store (folding records into pages) is in `pages.md`; files and blobs shared by hash are in
+`files.md`. The code is `src/storage.ts` (the node) and `src/storage-servers.ts` (the servers).
+
+Every MUST below is held by a test that names its section (`§3.2` in the test's name or a comment). A
+MUST with no test is a bug in this spec or in the tests.
+
+---
+
+## §0 Post-quantum is required
+
+§0.1 Every signature a node makes for storage (a signed change, §3; an owner signature for a server,
+§7.4; a clear, §9; a stats or follow ask and a pass, §10) MUST be an UnSea hybrid signature
+(`pq1.<ecdsa>.<mldsa>`, UnSea spec §3), and a node or server MUST verify it against both the signer's
+`pub` and `qpub`.
+
+§0.2 A classic signature (ECDSA alone) MAY be read for records written before this revision, and MUST
+NOT be made for a new write.
+
+§0.3 Symmetric encryption here (AES-256-GCM with keys from SHA-256, §6 and §8) is post-quantum enough
+and stays.
+
+**Known gaps (revision 1).** These are where the code does not yet meet §0; they are the work that
+follows this spec.
+
+- A signer is identified by its `pub` alone (`mutation.signer`, a record's `owner`), and changes are
+  signed with `signMessage(text, priv)`: classic ECDSA. §0.1 needs the signer's `qpub` carried (or
+  found from its `pub`) and hybrid signing.
+- `verifyMessage(text, sig, pub)` is called with a `pub` string, so a server cannot check the ML-DSA half.
+- Waiting for the servers to be found is a local check every 200 ms (no network). It SHOULD wait on the
+  event that says they are linked, as §6.5 asks of everything else.
+
+---
+
+## §1 Terms
+
+- **room**: what a set of peers shares: a `sessionId` and a `syncSecret`. Nobody without the secret can
+  read the room's records or find them on a server.
+- **record**: one value under a `(space, key)` in a room.
+- **signer**: the UnSea key (`pub`, and `qpub` per §0) that signed a change.
+- **node**: a peer running PeerPigeon with storage on.
+- **server**: a node with the role `storage` in the network `peerpigeon-storage`, room `servers`, that
+  keeps records and blobs for rooms it cannot read (§7).
+
+---
+
+## §2 Spaces
+
+§2.1 A record lives in exactly one space:
+
+| Space | Who may write or delete | Sent to peers | Notes |
+|---|---|---|---|
+| `public` | anyone in the room | yes | |
+| `user` | its owner only | yes | owner = the signer of its first write (§2.2) |
+| `frozen` | the first writer, once | yes | never replaced, never deleted (§2.3) |
+| `private` | this user only | **no** | encrypted per user (§6.4) |
+| `epublic` | system writes only (`putSystem`) | yes | |
+
+§2.2 A `user` record's owner MUST be the signer of its first write. A node MUST refuse a later change to
+it, or a delete of it, not signed by that owner. A first write that names an `ownerId` other than its
+signer MUST be refused.
+
+§2.3 A `frozen` record MUST NOT be replaced or deleted once written, by anyone.
+
+§2.4 A `private` record MUST NOT leave the node except encrypted for its own user (§6.4), and MUST NOT be
+sent in a mutation, digest or answer to another peer.
+
+**Known gap.** `resolveOwnerId` lets a signed writer take over a `user` record whose owner is in the old
+peer-id format, when the node has no signing keys. §2.2 has no such exception; it goes.
+
+---
+
+## §3 Signed changes
+
+§3.1 The text signed for a change is exactly:
+
+```
+JSON.stringify(['pp-storage-signed-v1', op, space, key, ownerId ?? null, value ?? null, version, updatedAt])
+```
+
+where `op` is `'upsert'` or `'delete'`. A delete signs `value` null, `version` 0 and `updatedAt` equal
+to the mutation's `timestamp`.
+
+§3.2 A node with signing keys MUST sign every change it makes, and MUST accept from others only changes
+whose signature verifies against the signer (§0.1). For an accepted change the actor MUST be the signer;
+an `actorId` that differs from `signer` MUST be ignored in favour of the signer.
+
+§3.3 An unsigned change, or one whose signature does not verify, MUST be dropped without changing
+anything.
+
+§3.4 A change goes between peers as a mutation:
+
+```
+{ type: 'pp-storage-op-v1', opId, op, space, key, actorId, timestamp, record, signer, sig, ownerId }
+```
+
+---
+
+## §4 Versions and conflicts
+
+§4.1 A version is the text `major.minor.patch.build.source`. A write MUST set the next major
+(`previous major + 1`) with `.0.0.0.` and a source token for the writer.
+
+§4.2 A node MUST take an incoming change only when its version is higher (compared on the four numbers,
+left to right; the source does not count), or equal with a later `timestamp`. Anything else MUST be
+dropped.
+
+§4.3 A node MUST check the space's rules (§2) after the version and before storing; a change that wins
+on version but breaks §2 MUST be dropped.
+
+---
+
+## §5 Deletes
+
+§5.1 A delete MUST leave a tombstone in the space `~deleted` for that `(space, key)`, kept 180 days.
+
+§5.2 While a tombstone is kept, a node MUST refuse a copy of the record that is not newer than the
+delete (§4.2), from a peer or a server. A post deleted while a peer was away MUST stay deleted when that
+peer comes back.
+
+§5.3 A tombstone older than 180 days MAY be dropped.
+
+---
+
+## §6 Sync on the mesh
+
+§6.1 Messages between nodes in a room:
+
+| Type | What |
+|---|---|
+| `pp-storage-op-v1` | a change (§3.4) |
+| `pp-storage-req-v1` | ask for a key |
+| `pp-storage-res-v1` | the answer, addressed to the asker |
+| `pp-storage-digest-v1` | what this node holds, sent when a peer connects |
+| `pp-storage-cross-tab-v1` | the same between tabs of one browser |
+
+§6.2 On a new peer link a node MUST send a digest of the mutable keys it subscribes to (or the
+namespaces it replicates). Its neighbour MUST push what the sender lacks or holds older, and ask for what
+it holds newer, and MUST NOT push what the sender already holds as new.
+
+§6.3 Every message in §6.1 MUST go inside the sync envelope:
+
+```
+{ type: 'pp-storage-sync-v1', from, timestamp, cipher: { alg: 'A256GCM', iv, ct } }
+```
+
+with the AES-256-GCM key `SHA-256("peerpigeon:storage-sync:v1:" + sessionId + ":" + syncSecret)`, a
+random 12-byte IV, and base64url `iv` and `ct`.
+
+§6.4 A `private` value MUST be encrypted with the key
+`SHA-256("peerpigeon:storage-private:v1:" + userId + ":" + sessionId + ":" + syncSecret)`.
+
+§6.5 A node MUST NOT poll for changes. Changes are pushed when they happen; a server tells the peers
+watching a room (§8.3).
+
+---
+
+## §7 Storage servers: records
+
+§7.1 Everything a node puts on a server MUST be derived from the seed
+`"peerpigeon:storage-servers:v1:" + sessionId + ":" + syncSecret` (all hashes SHA-256, hex):
+
+| Field | Value |
+|---|---|
+| room | `sha256(seed + ":room")`, or `ownedRoomOf(owner)` for an owned room (§7.5) |
+| slot | `sha256(seed + ":slot:" + space + ":" + key)` |
+| tag | first 16 hex of `sha256(seed + ":space:" + space)` |
+| write token | `sha256(seed + ":write:" + slot)` |
+
+§7.2 A server record is `{ room, slot, tag, at, blob, wh, once?, seen?, owner?, osig? }`: `blob` is the
+room-encrypted mutation (§6.3), `at` its timestamp, and `wh = sha256(write token)`. A server MUST keep
+only `wh`, never the token, and MUST NOT be able to read `blob`.
+
+§7.3 A server MUST take a record only when all hold, and answer `ack` with the reason otherwise:
+
+1. its owner signature holds, when it has an owner (§7.4) (else `bad-signature`);
+2. for an owned room, its `owner` is the room's owner (else `not-owner`);
+3. when the slot already has a record: the same `wh` (else `not-yours`); the same `owner` when the kept
+   one has one (else `not-owner`); and, when the kept one is `once`, the same `at` (else `frozen`);
+4. it is newer than what the slot holds (an older or equal one is answered ok and not stored);
+5. it is newer than the slot's last clear (§9.2) (an older one is answered ok, `cleared`, not stored).
+
+A store that is full MUST answer not ok, `full`, at once, not leave the ask to time out.
+
+§7.4 A `user` record, and every record in an owned room, MUST carry `owner` (the signer's key) and
+`osig`, its signature (§0.1) of
+
+```
+"pp-ss-owner-v1:" + room + ":" + slot + ":" + at + ":" + sha256(JSON.stringify(blob))
+```
+
+§7.5 `ownedRoomOf(owner) = "o" + sha256("pp-ss-owned-room-v1:" + owner)`. A room id MUST be 64 hex (a
+shared room) or `o` and 64 hex (an owned room); a server MUST refuse any other. Nobody but the owner MUST
+be able to put a record in an owned room, whether or not they know the room's secret.
+
+§7.6 `frozen` records MUST be put with `once`. A `once` slot MUST NOT take a record with another `at`.
+
+---
+
+## §8 Storage servers: placement, reading and watching
+
+§8.1 A room's records MUST go to the `STORAGE_REPLICAS` (3) servers whose `sha256(peer id)` is closest
+to the room id by XOR (an owned room's leading `o` dropped). When a closer server joins, records MUST
+move to it.
+
+§8.2 A put MUST resolve no later than `PUT_GRACE_MS` (1.5 s) after the first server took it, not wait for
+a server that never answers.
+
+§8.3 A node watching a room (`watch`) MUST be told of each record a server takes for it (`changed`),
+without asking again.
+
+§8.4 `list` MAY carry `tag` (one space) and `since` (records the server took after that time, by its
+own clock, `seen`). A server MUST answer with records and `more`, and `now`, its clock. A list that
+waits for the servers MUST include a record that arrived while it waited.
+
+§8.5 Messages to servers are `{ pp: 'pp-ss-v1', t, ... }`; the types are listed in
+`src/storage-servers.ts` (`Msg`). Records go in batches of at most 64 records or 96 KiB.
+
+---
+
+## §9 Clearing records off servers
+
+§9.1 A server's owner (not a pass) MAY clear up to 200 slots of a room at once, signed (§0.1), within 5
+minutes of `at`, over
+
+```
+JSON.stringify(['pp-ss-clear', 1, serverId, room, sortedSlots, at])            // moved aside
+JSON.stringify(['pp-ss-clear', 2, serverId, room, sortedSlots, at, 'erase'])   // deleted outright
+```
+
+An owned room's owner MAY clear (or erase) their own room the same way (`by`: their key).
+
+§9.2 After a clear a server MUST NOT take that slot's record again at or before `at`, from anyone.
+
+A server MUST refuse any other clear (`not-owner`).
+
+§9.3 A server MUST tell the room's watchers (`cleared`, with the signature and `by`). A node MUST drop
+its own copies only when it trusts `by` as a clearer for that room.
+
+---
+
+## §10 Server owners and passes
+
+§10.1 A server MUST tell anyone who runs it (`owner`), and MUST give its stats, history and follows only
+to an ask signed, within 5 minutes, over `"pp-ss-stats-v1:" + serverId + ":" + at` by its owner or by
+someone holding the owner's pass.
+
+§10.2 A pass is the owner's signature over `JSON.stringify(['pp-console-grant', 1, owner, member,
+until])`, `until` 0 for no end. A server MUST refuse a pass past `until`, and one the owner took back
+(`JSON.stringify(['pp-ss-revoke', 1, serverId, member, at, restore])`).
+
+§10.3 A server MUST count a room's visitors by `sha256("peerpigeon:visitor:v1:" + room + ":" + key)`,
+so it cannot tell who they are, nor link them across rooms.
+
+---
+
+## §11 What relays never do
+
+§11.1 A relay (freertc) MUST NOT store records or blobs; it introduces peers only. Storage is on nodes
+and on storage servers, which are nodes.
+
+---
+
+## §12 Tests
+
+| § | Test |
+|---|---|
+| §2.2, §3.2, §3.3 | `tests/storage-signed.test.mjs` |
+| §2.3, §7.5, §7.6 | `tests/storage-servers.test.mjs` (frozen slot), `tests/storage-rejoin.test.mjs` (owned room) |
+| §5 | `tests/storage-delete-stays.test.mjs` |
+| §6.2 | `tests/storage-digest.test.mjs` |
+| §6.1 cross-tab | `tests/storage-cross-tab.test.mjs` |
+| §7–§10 | `tests/storage-servers.test.mjs` |
+| §7.1, §7.4, §7.5, §10.2, §10.3 formats | `tests/storage-conformance.test.mjs` |
+| §0 | not yet: added with the hybrid-signature change |
