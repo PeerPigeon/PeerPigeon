@@ -1,5 +1,7 @@
 # How PeerPigeon chooses a relay
 
+The rules are normative in `spec/relays.md`; this page explains them.
+
 With automatic relay selection (no `signalingServer` given), a peer reads the
 relay registry (`/api/v1/relays`) from one bootstrap and chooses relays for its
 room (`src/relay-choice.ts`):

@@ -7,27 +7,24 @@ and signs and seals through UnSea.
 
 ## The specs
 
-**Normative now:**
-- **PSP** (signaling; https://docs.peerpigeon.io/blocks/psp, implemented by freertc): used, not redefined here.
+All normative. Read the section that covers your change before touching code.
+
+- **PSP** (signaling; https://docs.peerpigeon.io/blocks/psp, implemented by freertc): used, not
+  redefined here.
 - **CECR**, Convergent Extremal Coordinate Routing (https://docs.peerpigeon.io/blocks/cecr): how a
-  message crosses a partly connected mesh. `tests/cecr-conformance.test.mjs` is its conformance test,
-  and the model for the others.
+  message crosses a partly connected mesh. `tests/cecr-conformance.test.mjs` is its conformance test.
+- `spec/mesh.md`: peer ids from keys, what a peer signs, gossip and direct messages, encryption on the
+  mesh, reserved messages, `pauseRelay`.
+- `spec/storage.md`: the spaces and who may write each, signed changes, versions, tombstones, mesh
+  sync, and the storage server protocol (records, owned rooms, placement, clears, owners and passes).
+- `spec/pages.md`: the pages store (layout, encryption, search, leases) and a room's pages store (who
+  folds, when, what a reader checks).
+- `spec/files.md`: file shares by hash, and blobs sealed by their hash on the servers.
+- `spec/relays.md`: what a relay is for, and how a peer picks one.
 
-**To write**, in `spec/` (`RELAYS.md` and the GitPigeon project's design notes are where they start):
-
-1. `mesh.md`: peer IDs from keys, how peers choose neighbours (partial mesh, limits), gossip (message
-   format, signing, deduplication, time to live), direct messages, membership and capacity frames,
-   what is sealed and what isn't.
-2. `storage.md`: rooms; the spaces (`public`, `user`, `frozen`, `private`, `epublic`) and who may
-   write each; records and their signatures; owned rooms; deletes and tombstones; replication between
-   peers; the storage server protocol (put, get, list since, blob put/get, leases, and the answers,
-   including `full`).
-3. `pages.md`: folding a room's records into its pages store (who folds, when: 200 changes or 5
-   minutes), what a reader MUST check in a page, expiry and renewal, search. Records stay the source of
-   truth; a fold never removes anyone's record.
-4. `files.md`: chunks by hash, sizes, sealing, which never expire.
-5. `relays.md`: how a peer picks and switches relays, relay on demand, pausing the relay
-   (`pauseRelay`/`resumeRelay`: links stay, nobody new is found).
+Each spec's §0 lists where the code does not yet meet post-quantum (the known gaps); closing them is
+code work that follows the spec, not a change to it. Each spec's last section maps sections to tests;
+a `*-conformance.test.mjs` file holds the formats.
 
 ## Rules specific to PeerPigeon
 

@@ -1,0 +1,165 @@
+# PeerPigeon mesh
+
+**Revision 1** (2026-12-10). Normative. Section numbers are stable: a later revision adds sections or
+words, it does not renumber or reuse them.
+
+The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are as in RFC 2119.
+
+This spec covers what a PeerPigeon peer is on the mesh: its identity (§2), what it signs (§3), gossip
+and direct messages (§4), encryption on the mesh (§5), reserved messages (§6) and leaving the relays
+(§7). Two specs it builds on are normative and are not repeated here:
+
+- **PSP**, the Peer Signaling Protocol (draeder/peer-signaling-protocol-specification, rev 3): how
+  peers find each other through relays and set up WebRTC.
+- **CECR**, membership, overlay repair and delivery (docs.peerpigeon.io/blocks/cecr), held by
+  `tests/cecr-conformance.test.mjs`.
+
+The code is `src/index.ts` (`PartialMesh`, `PeerPigeonNode`), `src/gossip.ts`, `src/peer-sign.ts` and
+`src/crypto.ts`. Relays are in `relays.md`; storage in `storage.md`.
+
+Every MUST below is held by a test that names its section. A MUST with no test is a bug in this spec or
+in the tests.
+
+---
+
+## §0 Post-quantum is required
+
+§0.1 A peer's identity MUST include an ML-DSA-65 key, and everything a peer signs (§3) MUST be an UnSea
+hybrid signature (`pq1.<ecdsa>.<mldsa>`), verified against both halves.
+
+§0.2 A direct message encrypted to a peer (§5.2) MUST use the UnSea hybrid seal (ECDH P-256 and
+ML-KEM-768). A peer MUST NOT send ECDH alone; it MAY read an ECDH-only message from an older peer.
+
+§0.3 Symmetric room encryption (AES-256-GCM, §5.1) stays.
+
+**Known gaps (revision 1).** These are where the code does not yet meet §0.
+
+- A peer's identity is a P-256 key only (`peer-sign.ts`), and its peer id is the hash of that key
+  (§2.1). Frames are signed with `signAsPeer`: ECDSA alone. §0.1 needs the identity to carry a `qpub`,
+  the peer id to name both keys, and frames signed hybrid. Because a frame's signature has to exist
+  before a synchronous send, the ML-DSA signing must stay synchronous (`@noble/post-quantum`).
+- `crypto.ts` sends a direct message with ECDH alone to a peer that has not announced a `kpub`.
+  §0.2 has it wait for the `kpub` (or refuse) instead.
+- The key announcement (§5.3) is signed classic.
+- `tests/crypto-pq.test.mjs` asserts the ECDH-only fallback that §0.2 forbids; that test changes with
+  the code.
+
+---
+
+## §1 Terms
+
+- **peer**: one running PeerPigeon node, with one peer id for as long as it runs.
+- **network**: the namespace peers meet in (`networkId`); peers in different networks never meet.
+- **room**: a group within a network that shares a room key (§5.1).
+- **neighbour**: a peer this peer has an open WebRTC data channel with.
+- **relay**: a freertc signaling server (`relays.md`); it introduces peers and nothing more.
+
+---
+
+## §2 Identity
+
+§2.1 A peer id is 64 lower-case hex: `sha256(JSON.stringify(['freertc-peer', 1, publicKey]))`, where
+`publicKey` is the peer's P-256 public key as UnSea writes it (`x.y`, base64url). (Revision 1; §0.1
+changes what it names.)
+
+§2.2 A signature "by a peer id" MUST be checked by both: the key's hash is the id (§2.1), and the
+signature verifies against the key. Either failing MUST refuse the frame.
+
+§2.3 The short form shown to people is the first four characters of the id, exactly; an id of four
+characters or fewer is shown as it is.
+
+---
+
+## §3 What a peer signs
+
+§3.1 A peer signs every frame it originates that speaks for it, over these texts:
+
+| Frame | Signed text |
+|---|---|
+| gossip | `JSON.stringify(['pp-gossip', 1, id, timestamp, sender, maxHops, data ?? null, metadata ?? {}])` |
+| routed direct | `JSON.stringify(['pp-direct', 1, id, from, to, timestamp, maxHops, originConfigId ?? null, originViewId ?? null, data ?? null])` |
+| membership record | `JSON.stringify(['pp-member', 1, peerId, incarnation, sequence, state, issuedAt, validUntil])` |
+| capacity | `JSON.stringify(['pp-capacity', 1, peerId, maxPeers, connectedPeers, updatedAt])` |
+| topology | `JSON.stringify(['pp-topology', 1, peerId, connectedPeerIds, updatedAt])` |
+
+Fields that change on the way (`hops`, `path`, `sentAt`, travel time) are not signed.
+
+§3.2 A peer MUST refuse a gossip or direct message whose signature is not by its `sender` / `from`
+(§2.2), and MUST refuse a membership, capacity or topology statement not signed by the peer it is
+about: no peer can say another is alive, has left, or has given links.
+
+§3.3 Link-local frames (CECR state, delivery receipts, echoes, anti-entropy) are not signed; they MUST
+be taken only from the neighbour on that link, and MUST NOT be passed on as from anyone else.
+
+§3.4 Identity mode `transition` (revision 1 default): an unsigned frame from a peer that has never
+signed MAY be taken; once a peer has signed anything, nothing unsigned is taken as from it. A bad
+signature is never taken. Mode `required`: only signed frames.
+
+**Known gap.** §3.4's `transition` exists for peers older than signing. It goes when `required`
+becomes the default; that is a code change after this spec.
+
+---
+
+## §4 Gossip and direct messages
+
+§4.1 A broadcast MUST reach every peer in the network that is connected to the sender through the
+mesh, once each (by its `id`), within `maxHops`. A peer that missed it while away MAY get it again by
+anti-entropy (CECR), but only within the broadcast's first-spread window and never into a later
+membership view.
+
+§4.2 A direct message MUST be delivered only to `to`, routed through neighbours when not one itself.
+
+§4.3 A message's travel time MUST be worked out from local measurements on each link (link round trips
+and time held), never by comparing clocks of different peers.
+
+---
+
+## §5 Encryption on the mesh
+
+§5.1 Room broadcasts are `{ __ppType: 'pp-encrypted-broadcast-v1', from, roomCipher: { alg: 'A256GCM',
+iv, ct }, ... }` with the AES-256-GCM key `SHA-256("peerpigeon:room-broadcast:v1:" + roomId)`, or
+`SHA-256("peerpigeon:room-broadcast:v1:" + roomId + ":" + roomSecret)` when the room has a secret. A
+room's broadcasts MUST NOT be read in another room; a broadcast for another room is counted, not
+reported as an error.
+
+§5.2 Direct messages are `pp-encrypted-direct-v1`, sealed to the recipient with UnSea (§0.2).
+
+§5.3 A peer announces its keys (`pp-crypto-public-info-v1`; asked with `pp-crypto-public-request-v1`)
+signed by its identity over `JSON.stringify(['peerpigeon-keys', 1, from, pub, epub, kpub ?? null,
+timestamp])`. A `kpub` MUST be refused unless it is 1579 base64url characters (1184 bytes). An
+announcement not signed by the peer id it names MUST be refused.
+
+---
+
+## §6 Reserved messages
+
+§6.1 Payloads whose `__ppType` starts with `pp-storage-`, `pp-signal-`, `pp-relay-`, `pp-media-`,
+`pp-files-` or `pp-blob-`, and the crypto protocol's own payloads, are PeerPigeon's. They MUST NOT reach
+the app's message handlers, and an app MUST NOT send them.
+
+---
+
+## §7 Leaving the relays
+
+§7.1 `pauseRelay()` MUST close this peer's relay links and open none until `resumeRelay()`. Open peer
+links MUST stay up and keep carrying gossip, direct messages and storage. `relayPaused` says which it
+is, and `onRelayPaused` hears each change (pushed, not polled).
+
+§7.2 While paused, nobody new finds the room through this peer's relays; peers it reaches through the
+mesh MAY still be dialled (signaling over the mesh, PSP).
+
+---
+
+## §8 Tests
+
+| § | Test |
+|---|---|
+| §2.1, §2.2, §3.1–§3.4 | `tests/peer-signatures.test.mjs` |
+| §2.3 | `tests/peer-id.test.mjs` |
+| §4 | `tests/gossip-delivery.test.mjs`, `tests/cecr-conformance.test.mjs` |
+| §5.1 | `tests/room-isolation.test.mjs` |
+| §5.2, §5.3 | `tests/crypto-pq.test.mjs`, `tests/gossip-delivery.test.mjs` (crypto API) |
+| §6 | `tests/gossip-delivery.test.mjs` (reserved payloads) |
+| §7 | not yet in this repo (PigeonChess's end-to-end test covers it): a unit test is added with the next mesh change |
+| §2.1, §3.1 formats | `tests/mesh-conformance.test.mjs` |
+| §0 | not yet: added with the hybrid identity change |
