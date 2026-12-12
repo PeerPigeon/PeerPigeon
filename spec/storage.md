@@ -1,13 +1,22 @@
 # PeerPigeon storage
 
-**Revision 1** (2026-12-10). Normative. Section numbers are stable: a later revision adds sections or
+**Revision 2** (2026-12-11). Normative. Section numbers are stable: a later revision adds sections or
 words, it does not renumber or reuse them.
+
+Changelog:
+
+- Revision 2 (2026-12-11): §13 added, the directory of apps. A node lists its app there only when the
+  app asks (`listApp`); until now the code listed every app on an https site unless it passed
+  `listApp: false`. Nothing on the wire changes: an older peer still lists itself until it is updated,
+  and its records are read as before.
+- Revision 1 (2026-12-10): first revision.
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are as in RFC 2119.
 
 This spec covers the storage a PeerPigeon node keeps for a room: the record spaces and who may write
 them (§2), signed changes (§3), versions and conflicts (§4), deletes (§5), the mesh sync messages and
-their encryption (§6), and the storage servers that keep a room's records while nobody is in it (§7–§10).
+their encryption (§6), the storage servers that keep a room's records while nobody is in it (§7–§10),
+and the directory where an app may list itself (§13).
 A room's pages store (folding records into pages) is in `pages.md`; files and blobs shared by hash are in
 `files.md`. The code is `src/storage.ts` (the node) and `src/storage-servers.ts` (the servers).
 
@@ -282,3 +291,33 @@ and on storage servers, which are nodes.
 | §7–§10 | `tests/storage-servers.test.mjs` |
 | §7.1, §7.4, §7.5, §10.2, §10.3 formats | `tests/storage-conformance.test.mjs` |
 | §0 | not yet: added with the hybrid-signature change |
+| §13.1, §13.2, §13.3 | `tests/app-listing.test.mjs` |
+
+---
+
+## §13 The directory of apps
+
+The directory is the storage room `pigeon-apps`, space `public`: a place where an app can say that it
+exists, with its network and its address. It is open: anyone can write to it, and its records are not
+signed.
+
+§13.1 A node MUST NOT write to the directory unless its app asked to be listed (the `listApp` option,
+`true` or `{ name }`). With the option left out, or `false`, the node writes nothing there and does
+not open the room.
+
+§13.2 A node that was asked to list MUST NOT do so unless it runs in a page on an `https` address
+that is not a local or test one (`localhost`, a name ending in `.localhost`, `.test`, `.local` or
+`.internal`, or an IP address in a loopback or private range), with storage on.
+
+§13.3 A listing is one record a month for each network and site. Its key MUST be
+`app/<network>/<host>/<YYYY-MM>` (`host` as in the page's address, with its port if it has one; the
+month in UTC), and its value MUST be `{ v: 1, network, url, name, at }`, where `url` is the page's
+origin, `name` is at most 80 characters (the name the app gave, else the page's title, else the
+network) and `at` is the time in milliseconds. A listing MUST NOT name a room.
+
+§13.4 A node SHOULD NOT write a listing where one with the same key is already there, and SHOULD NOT
+look again for the rest of that month on the same device.
+
+§13.5 A listing proves nothing about who made or owns an app: anyone can write one for any network.
+A reader SHOULD NOT show a listing as belonging to the person reading, nor add it to anything of theirs
+without that person choosing it.
