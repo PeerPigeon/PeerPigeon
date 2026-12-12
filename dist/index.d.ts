@@ -2949,16 +2949,45 @@ type PeerPigeonNodeOptions = PartialMeshConfig & {
     /** Disabled by default. Pass options to attach encrypted synchronized storage. */
     storage?: false | PeerPigeonNodeStorageOptions;
     /**
-     * In a browser, on an https site with storage on: the app lists itself in the mesh's directory of apps
-     * (APPS_ROOM on the storage servers), so consoles find it. Its network, its address and a name (the
-     * page's title, or this name); never a room. Once a month at most, from the first visitor. false: not listed.
+     * Not listed by default (spec/storage.md §13). true or { name }: in a browser, on an https site with
+     * storage on, the app lists itself in the mesh's directory of apps (APPS_ROOM on the storage servers):
+     * its network, its address and a name (this name, or the page's title); never a room. Once a month at
+     * most, from the first visitor. Anyone can read the directory, and a listing proves nothing about who
+     * owns the app.
      */
-    listApp?: false | {
+    listApp?: boolean | {
         name?: string;
     };
 };
 /** The storage room where apps list themselves: app/<network>/<host>/<YYYY-MM> → { network, url, name, at }. */
 declare const APPS_ROOM = "pigeon-apps";
+type AppListing = {
+    key: string;
+    value: {
+        v: 1;
+        network: string;
+        url: string;
+        name: string;
+        at: number;
+    };
+};
+/**
+ * The directory record for an app, or null when it is not to be listed (spec/storage.md §13): only an app
+ * that asked (listApp true or { name }), with storage on, in a page on an https address that is not a local
+ * or test one. `where` is the page's location, `title` its title.
+ */
+declare function appListing(listApp: boolean | {
+    name?: string;
+} | undefined, page: {
+    where?: {
+        protocol?: string;
+        host?: string;
+        hostname?: string;
+        origin?: string;
+    } | null;
+    title?: string;
+    storage: boolean;
+}, network: string, now?: number): AppListing | null;
 type PeerPigeonNodeMessage = {
     kind: 'broadcast' | 'direct';
     data: unknown;
@@ -3026,9 +3055,9 @@ declare class PeerPigeonNode {
         search?: boolean;
     }): Promise<PeerPigeonStorage>;
     /**
-     * List this app in the mesh's directory (APPS_ROOM), so consoles find it: one record a month per network and
-     * site, written by the first visitor who finds none (a record belongs to whoever wrote it first). Browsers on
-     * https sites only: not a local or test address, not Node.
+     * List this app in the mesh's directory (APPS_ROOM), only if the app asked (spec/storage.md §13): one record
+     * a month per network and site, written by the first visitor who finds none (a record belongs to whoever
+     * wrote it first). Browsers on https sites only: not a local or test address, not Node.
      */
     private listInDirectory;
     /** Swarm messages (BLOB_SWARM_TYPE) go here, not to the app's 'message' listeners. */
@@ -3148,4 +3177,4 @@ declare class PeerPigeonNode {
     private emit;
 }
 
-export { APPS_ROOM, BLOB_SWARM_TYPE, type CecrConfigSnapshot, type CecrMembershipRecordSnapshot, type CecrOverlaySnapshot, type CecrStateSnapshot, DEFAULT_CLOSE_SIGNALING_RELAY_COUNT, DEFAULT_SIGNALING_SERVERS, type DaySummary, type EncryptedBroadcastPayload, type EncryptedDirectPayload, type FileDownload, FileShares, type GossipAggregateDeliveryStatus, type GossipBroadcastOptions, type GossipDeliveryStatus, type GossipMessage, GossipProtocol, type GossipProtocolOptions, type GossipStats, type HourSummary, IndexedDbBlobCache, MAX_BLOB_BYTES, MESH_SIGNAL_PAYLOAD_TYPE, type MediaPublishOptions, type MediaStats, type MediaStreamInfo, MediaStreams, MemoryBlobCache, MemoryRoomStatsStore, MemoryServerRecordStore, type MinuteSample, NEGOTIATION_ACTIVE_ICE_DEADLINE_MS, NEGOTIATION_DEAD_TRANSPORT_DEADLINE_MS, NEGOTIATION_OFFER_DEADLINE_MS, type PagesBlobs, type PagesHit, type PagesOptions, type PagesProgress, type PagesRange, type PagesRoom, type PagesSearchResult, PartialMesh, type PartialMeshConfig, type PartialMeshEvents, type PartialMeshRuntimeConfig, type PeerCapacityAdvertisement, type PeerCapacitySnapshot, type PeerConnection, type PeerGraphEdge, type PeerGraphNode, type PeerGraphSnapshot, type PeerPigeonCryptoEvents, type PeerPigeonCryptoOptions, PeerPigeonCryptoProtocol, type PeerPigeonKeyPair, PeerPigeonNode, type PeerPigeonNodeEvents, type PeerPigeonNodeMessage, type PeerPigeonNodeOptions, type PeerPigeonNodeStorageOptions, PeerPigeonPages, PeerPigeonStorage, type PeerPublicKey, RELAY_CANDIDATES, RELAY_SCORE_STORAGE_KEY, RELAY_SWITCH_MARGIN, RELAY_VIRTUAL_IDS, type RelayInfo, type RelayKind, type RelayMeasurement, RelayScoreBook, type RoomCipher, type RoomHistory, type RoomNow, RoomStats, type RoomStatsPoint, type RoomStatsStore, STORAGE_REPLICAS, STORAGE_SERVER_NETWORK, STORAGE_SERVER_ROLE, STORAGE_SERVER_ROOM, type ServerRecord, type ServerRecordStore, type SharedFileInfo, type SharedRelayScore, type SignalingRelayCandidate, type StatsPass, type StorageChangeOrigin, type StorageEvents, type StorageOptions, type StoragePutOptions, type StorageRecord, type StorageRetrieveOptions, type StorageSearchHit, StorageServer, StorageServerLink, type StorageServerOptions, type StorageServerStats, type StorageSpace, type StorageSyncFilterContext, type StorageSyncOptions, type StorageUnsubscribe, blobAddress, chooseRelays, PartialMesh as default, directRelaySupported, discoverClosestSignalingServer, discoverClosestSignalingServers, discoverSignalingRelays, grantText, isHealthy, isMeshSignalPayload, openBlob, ownedRoomOf, packPoints, pagesTerm, pagesWords, rankSignalingServersByDistance, reachableFromThisPage, relayDisplayName, relayNameOf, relayScore, revokeText, roomRoutingKey, sealBlob, selectClosestSignalingServer, sha1Hex, statsText, unpackPoints, validRoom, visitorOf };
+export { APPS_ROOM, type AppListing, BLOB_SWARM_TYPE, type CecrConfigSnapshot, type CecrMembershipRecordSnapshot, type CecrOverlaySnapshot, type CecrStateSnapshot, DEFAULT_CLOSE_SIGNALING_RELAY_COUNT, DEFAULT_SIGNALING_SERVERS, type DaySummary, type EncryptedBroadcastPayload, type EncryptedDirectPayload, type FileDownload, FileShares, type GossipAggregateDeliveryStatus, type GossipBroadcastOptions, type GossipDeliveryStatus, type GossipMessage, GossipProtocol, type GossipProtocolOptions, type GossipStats, type HourSummary, IndexedDbBlobCache, MAX_BLOB_BYTES, MESH_SIGNAL_PAYLOAD_TYPE, type MediaPublishOptions, type MediaStats, type MediaStreamInfo, MediaStreams, MemoryBlobCache, MemoryRoomStatsStore, MemoryServerRecordStore, type MinuteSample, NEGOTIATION_ACTIVE_ICE_DEADLINE_MS, NEGOTIATION_DEAD_TRANSPORT_DEADLINE_MS, NEGOTIATION_OFFER_DEADLINE_MS, type PagesBlobs, type PagesHit, type PagesOptions, type PagesProgress, type PagesRange, type PagesRoom, type PagesSearchResult, PartialMesh, type PartialMeshConfig, type PartialMeshEvents, type PartialMeshRuntimeConfig, type PeerCapacityAdvertisement, type PeerCapacitySnapshot, type PeerConnection, type PeerGraphEdge, type PeerGraphNode, type PeerGraphSnapshot, type PeerPigeonCryptoEvents, type PeerPigeonCryptoOptions, PeerPigeonCryptoProtocol, type PeerPigeonKeyPair, PeerPigeonNode, type PeerPigeonNodeEvents, type PeerPigeonNodeMessage, type PeerPigeonNodeOptions, type PeerPigeonNodeStorageOptions, PeerPigeonPages, PeerPigeonStorage, type PeerPublicKey, RELAY_CANDIDATES, RELAY_SCORE_STORAGE_KEY, RELAY_SWITCH_MARGIN, RELAY_VIRTUAL_IDS, type RelayInfo, type RelayKind, type RelayMeasurement, RelayScoreBook, type RoomCipher, type RoomHistory, type RoomNow, RoomStats, type RoomStatsPoint, type RoomStatsStore, STORAGE_REPLICAS, STORAGE_SERVER_NETWORK, STORAGE_SERVER_ROLE, STORAGE_SERVER_ROOM, type ServerRecord, type ServerRecordStore, type SharedFileInfo, type SharedRelayScore, type SignalingRelayCandidate, type StatsPass, type StorageChangeOrigin, type StorageEvents, type StorageOptions, type StoragePutOptions, type StorageRecord, type StorageRetrieveOptions, type StorageSearchHit, StorageServer, StorageServerLink, type StorageServerOptions, type StorageServerStats, type StorageSpace, type StorageSyncFilterContext, type StorageSyncOptions, type StorageUnsubscribe, appListing, blobAddress, chooseRelays, PartialMesh as default, directRelaySupported, discoverClosestSignalingServer, discoverClosestSignalingServers, discoverSignalingRelays, grantText, isHealthy, isMeshSignalPayload, openBlob, ownedRoomOf, packPoints, pagesTerm, pagesWords, rankSignalingServersByDistance, reachableFromThisPage, relayDisplayName, relayNameOf, relayScore, revokeText, roomRoutingKey, sealBlob, selectClosestSignalingServer, sha1Hex, statsText, unpackPoints, validRoom, visitorOf };

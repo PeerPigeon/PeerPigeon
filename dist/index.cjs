@@ -53,6 +53,7 @@ __export(index_exports, {
   STORAGE_SERVER_ROOM: () => STORAGE_SERVER_ROOM,
   StorageServer: () => StorageServer,
   StorageServerLink: () => StorageServerLink,
+  appListing: () => appListing,
   blobAddress: () => blobAddress,
   chooseRelays: () => chooseRelays,
   default: () => index_default,
@@ -12994,6 +12995,18 @@ var PartialMesh = class {
   }
 };
 var APPS_ROOM = "pigeon-apps";
+function appListing(listApp, page, network, now3 = Date.now()) {
+  if (!listApp || !page.storage) return null;
+  const where = page.where;
+  if (!where || where.protocol !== "https:" || !where.host || !where.origin) return null;
+  const host = String(where.hostname ?? "").toLowerCase();
+  if (!host || host === "localhost" || /\.(localhost|test|local|internal)$/.test(host) || /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|0\.0\.0\.0$|\[)/.test(host)) return null;
+  if (!network) return null;
+  const asked = listApp === true ? {} : listApp;
+  const name = String(asked.name ?? page.title ?? network).trim().slice(0, 80) || network;
+  const month = new Date(now3).toISOString().slice(0, 7);
+  return { key: `app/${network}/${where.host}/${month}`, value: { v: 1, network, url: where.origin, name, at: now3 } };
+}
 var RELAY_SCORES_PAYLOAD_TYPE = "pp-relay-scores";
 var RELAY_SCORE_SHARE_MS = 10 * 6e4;
 var PeerPigeonNode = class _PeerPigeonNode {
@@ -13013,7 +13026,7 @@ var PeerPigeonNode = class _PeerPigeonNode {
     this.fileShares = null;
     this.relayPausedNow = false;
     this.relayPauseListeners = /* @__PURE__ */ new Set();
-    const { gossip = {}, crypto: crypto2 = {}, storage = false, listApp = {}, ...meshOptions } = options;
+    const { gossip = {}, crypto: crypto2 = {}, storage = false, listApp = false, ...meshOptions } = options;
     this.listAppOption = listApp;
     this.mesh = new PartialMesh(meshOptions);
     this.gossip = new GossipProtocol(this.mesh, gossip);
@@ -13133,34 +13146,27 @@ var PeerPigeonNode = class _PeerPigeonNode {
     return storage;
   }
   /**
-   * List this app in the mesh's directory (APPS_ROOM), so consoles find it: one record a month per network and
-   * site, written by the first visitor who finds none (a record belongs to whoever wrote it first). Browsers on
-   * https sites only: not a local or test address, not Node.
+   * List this app in the mesh's directory (APPS_ROOM), only if the app asked (spec/storage.md §13): one record
+   * a month per network and site, written by the first visitor who finds none (a record belongs to whoever
+   * wrote it first). Browsers on https sites only: not a local or test address, not Node.
    */
   async listInDirectory() {
-    if (this.listAppOption === false || !this.storage || !this.serverLink) return;
-    const where = globalThis.location;
-    if (!where || where.protocol !== "https:" || !where.host || !where.origin) return;
-    const host = String(where.hostname ?? "").toLowerCase();
-    if (!host || host === "localhost" || /\.(localhost|test|local|internal)$/.test(host) || /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|0\.0\.0\.0$|\[)/.test(host)) return;
-    const network = String(this.mesh.getConfig().networkId ?? "");
-    if (!network) return;
-    const month = (/* @__PURE__ */ new Date()).toISOString().slice(0, 7);
-    const key = `app/${network}/${where.host}/${month}`;
-    const mark = `peerpigeon:listed:${key}`;
-    const store = globalThis.localStorage;
+    if (!this.listAppOption || !this.storage || !this.serverLink) return;
+    const g = globalThis;
+    const listing = appListing(this.listAppOption, { where: g.location, title: g.document?.title, storage: true }, String(this.mesh.getConfig().networkId ?? ""));
+    if (!listing) return;
+    const mark = `peerpigeon:listed:${listing.key}`;
+    const store = g.localStorage;
     try {
       if (store?.getItem(mark)) return;
     } catch {
     }
     const until = Date.now() + 3e4;
     while (!await this.serverLink.hasServers().catch(() => false) && Date.now() < until) await new Promise((r) => setTimeout(r, 1e3));
-    const doc = globalThis.document;
-    const name = String(this.listAppOption.name ?? doc?.title ?? network).trim().slice(0, 80) || network;
     const room = await this.openStorage(APPS_ROOM);
     try {
-      const there = await room.retrieve("public", key, { timeoutMs: 5e3 }).catch(() => null);
-      if (!there) await room.put("public", key, { v: 1, network, url: where.origin, name, at: Date.now() }, { waitForServers: true });
+      const there = await room.retrieve("public", listing.key, { timeoutMs: 5e3 }).catch(() => null);
+      if (!there) await room.put("public", listing.key, listing.value, { waitForServers: true });
       try {
         store?.setItem(mark, String(Date.now()));
       } catch {
@@ -13616,6 +13622,7 @@ var index_default = PartialMesh;
   STORAGE_SERVER_ROOM,
   StorageServer,
   StorageServerLink,
+  appListing,
   blobAddress,
   chooseRelays,
   directRelaySupported,

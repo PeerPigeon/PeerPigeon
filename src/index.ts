@@ -4143,15 +4143,42 @@ export type PeerPigeonNodeOptions = PartialMeshConfig & {
   /** Disabled by default. Pass options to attach encrypted synchronized storage. */
   storage?: false | PeerPigeonNodeStorageOptions;
   /**
-   * In a browser, on an https site with storage on: the app lists itself in the mesh's directory of apps
-   * (APPS_ROOM on the storage servers), so consoles find it. Its network, its address and a name (the
-   * page's title, or this name); never a room. Once a month at most, from the first visitor. false: not listed.
+   * Not listed by default (spec/storage.md §13). true or { name }: in a browser, on an https site with
+   * storage on, the app lists itself in the mesh's directory of apps (APPS_ROOM on the storage servers):
+   * its network, its address and a name (this name, or the page's title); never a room. Once a month at
+   * most, from the first visitor. Anyone can read the directory, and a listing proves nothing about who
+   * owns the app.
    */
-  listApp?: false | { name?: string };
+  listApp?: boolean | { name?: string };
 };
 
 /** The storage room where apps list themselves: app/<network>/<host>/<YYYY-MM> → { network, url, name, at }. */
 export const APPS_ROOM = 'pigeon-apps';
+
+export type AppListing = { key: string; value: { v: 1; network: string; url: string; name: string; at: number } };
+
+/**
+ * The directory record for an app, or null when it is not to be listed (spec/storage.md §13): only an app
+ * that asked (listApp true or { name }), with storage on, in a page on an https address that is not a local
+ * or test one. `where` is the page's location, `title` its title.
+ */
+export function appListing(
+  listApp: boolean | { name?: string } | undefined,
+  page: { where?: { protocol?: string; host?: string; hostname?: string; origin?: string } | null; title?: string; storage: boolean },
+  network: string,
+  now: number = Date.now(),
+): AppListing | null {
+  if (!listApp || !page.storage) return null;
+  const where = page.where;
+  if (!where || where.protocol !== 'https:' || !where.host || !where.origin) return null;
+  const host = String(where.hostname ?? '').toLowerCase();
+  if (!host || host === 'localhost' || /\.(localhost|test|local|internal)$/.test(host) || /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|0\.0\.0\.0$|\[)/.test(host)) return null;
+  if (!network) return null;
+  const asked = listApp === true ? {} : listApp;
+  const name = String(asked.name ?? page.title ?? network).trim().slice(0, 80) || network;
+  const month = new Date(now).toISOString().slice(0, 7);
+  return { key: `app/${network}/${where.host}/${month}`, value: { v: 1, network, url: where.origin, name, at: now } };
+}
 
 export type PeerPigeonNodeMessage = {
   kind: 'broadcast' | 'direct';
@@ -4199,7 +4226,7 @@ export class PeerPigeonNode {
   private readonly signalingOptions: Pick<PartialMeshConfig, 'signalingServer' | 'signalingServers' | 'automaticSignalingServer' | 'relayDirectory' | 'iceServers'>;
   private serverLink: StorageServerLink | null = null;
   private linking: Promise<void> | null = null;
-  private readonly listAppOption: false | { name?: string };
+  private readonly listAppOption: boolean | { name?: string };
   private storageUserId = '';
   private readonly openedStorages = new Set<PeerPigeonStorage>();
   private readonly callbacks: Partial<Record<keyof PeerPigeonNodeEvents, Set<Function>>> = {};
@@ -4207,7 +4234,7 @@ export class PeerPigeonNode {
   private relayScoreTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(options: PeerPigeonNodeOptions = {}) {
-    const { gossip = {}, crypto = {}, storage = false, listApp = {}, ...meshOptions } = options;
+    const { gossip = {}, crypto = {}, storage = false, listApp = false, ...meshOptions } = options;
     this.listAppOption = listApp;
     this.mesh = new PartialMesh(meshOptions);
     this.gossip = new GossipProtocol(this.mesh, gossip);
@@ -4346,32 +4373,25 @@ export class PeerPigeonNode {
   }
 
   /**
-   * List this app in the mesh's directory (APPS_ROOM), so consoles find it: one record a month per network and
-   * site, written by the first visitor who finds none (a record belongs to whoever wrote it first). Browsers on
-   * https sites only: not a local or test address, not Node.
+   * List this app in the mesh's directory (APPS_ROOM), only if the app asked (spec/storage.md §13): one record
+   * a month per network and site, written by the first visitor who finds none (a record belongs to whoever
+   * wrote it first). Browsers on https sites only: not a local or test address, not Node.
    */
   private async listInDirectory(): Promise<void> {
-    if (this.listAppOption === false || !this.storage || !this.serverLink) return;
-    const where = (globalThis as { location?: { protocol?: string; host?: string; hostname?: string; origin?: string } }).location;
-    if (!where || where.protocol !== 'https:' || !where.host || !where.origin) return;
-    const host = String(where.hostname ?? '').toLowerCase();
-    if (!host || host === 'localhost' || /\.(localhost|test|local|internal)$/.test(host) || /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|0\.0\.0\.0$|\[)/.test(host)) return;
-    const network = String(this.mesh.getConfig().networkId ?? '');
-    if (!network) return;
-    const month = new Date().toISOString().slice(0, 7);
-    const key = `app/${network}/${where.host}/${month}`;
-    const mark = `peerpigeon:listed:${key}`;
-    const store = (globalThis as { localStorage?: Storage }).localStorage;
+    if (!this.listAppOption || !this.storage || !this.serverLink) return;
+    const g = globalThis as { location?: { protocol?: string; host?: string; hostname?: string; origin?: string }; document?: { title?: string }; localStorage?: Storage };
+    const listing = appListing(this.listAppOption, { where: g.location, title: g.document?.title, storage: true }, String(this.mesh.getConfig().networkId ?? ''));
+    if (!listing) return;
+    const mark = `peerpigeon:listed:${listing.key}`;
+    const store = g.localStorage;
     try { if (store?.getItem(mark)) return; } catch { /* no storage: list anyway */ }
     // Once the servers are linked (they hold the directory).
     const until = Date.now() + 30_000;
     while (!(await this.serverLink.hasServers().catch(() => false)) && Date.now() < until) await new Promise((r) => setTimeout(r, 1_000));
-    const doc = (globalThis as { document?: { title?: string } }).document;
-    const name = String(this.listAppOption.name ?? doc?.title ?? network).trim().slice(0, 80) || network;
     const room = await this.openStorage(APPS_ROOM);
     try {
-      const there = await room.retrieve('public', key, { timeoutMs: 5_000 }).catch(() => null);
-      if (!there) await room.put('public', key, { v: 1, network, url: where.origin, name, at: Date.now() }, { waitForServers: true });
+      const there = await room.retrieve('public', listing.key, { timeoutMs: 5_000 }).catch(() => null);
+      if (!there) await room.put('public', listing.key, listing.value, { waitForServers: true });
       try { store?.setItem(mark, String(Date.now())); } catch { /* not kept: once more next visit */ }
     } finally {
       await room.close().catch(() => {});
