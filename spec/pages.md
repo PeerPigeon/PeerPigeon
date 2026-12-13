@@ -1,7 +1,14 @@
 # PeerPigeon pages
 
-**Revision 1** (2026-12-10). Normative. Section numbers are stable: a later revision adds sections or
+**Revision 2** (2026-12-13). Normative. Section numbers are stable: a later revision adds sections or
 words, it does not renumber or reuse them.
+
+Changelog:
+
+- Revision 2 (2026-12-13): §6.8 added, how a node finds its own records to write again (§6.4): from a
+  list it keeps of what it wrote, never by listing every record of the room. Listing the room each hour,
+  and on a page's first fold, filled the link to the server and held up every other ask behind it.
+  Nothing on the wire changes.
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are as in RFC 2119.
 
@@ -131,7 +138,8 @@ in a signed room is ignored.
 
 §6.4 Any peer MAY fold: when 200 records arrived since the last fold, or 5 minutes passed with at least
 one (both settable). A fold MUST NOT remove anyone's records from the servers. A node MUST, at least
-hourly, write again any record of its own that a fold left out or replaced with an older one.
+hourly, write again any record of its own that a fold left out or replaced with an older one (how it
+finds them: §6.8).
 
 §6.5 A reader MUST list a room as its pages store plus what the servers took after `seen` (`list` with
 `since`, `storage.md` §8.4). A server that does not know `since` returns everything, which MUST be merged
@@ -143,6 +151,17 @@ with the pages store and give the same list.
 the records and match them the same way (§4.1, §4.6). Only a record's value is indexed, not who signed
 it or when.
 
+§6.8 To find its own records for §6.4, a node MUST keep on the device a list of the records it wrote in
+the spaces a pages store holds (each one's space, key and time; not its value), and MUST NOT list every
+record of the room for this. For each listed record that the pages store left out or holds older, and
+that was written before the pages store's `seen` (§6.5), it reads that one record from the servers and
+writes it again only if the servers' newest is still its own upsert from that time or later. A record the
+servers hold deleted, or newer from someone else, is dropped from the list and not written; one they don't
+answer for is not written. A node SHOULD add to the list, once, the records of its own it already keeps on the device.
+
+Note (not normative): a record written only by a device that is gone is not written again this way; it
+stays on the servers and is read from them as any record not in the pages store.
+
 ---
 
 ## §7 Tests
@@ -151,4 +170,5 @@ it or when.
 |---|---|
 | §1, §2, §3, §4 | `tests/pages.test.mjs` |
 | §5, §6 | `tests/storage-pages.test.mjs` |
+| §6.8 | `tests/storage-heal.test.mjs` |
 | §2.2, §2.3, §3.1–§3.4, §4.1, §4.2 formats | `tests/pages-conformance.test.mjs` |
