@@ -1376,6 +1376,7 @@ declare class PeerPigeonStorage {
     private healEveryMs;
     private lastRenew;
     private lastHeal;
+    private healSeeded;
     private folding;
     private foldTimer;
     private lastFold;
@@ -1540,6 +1541,9 @@ declare class PeerPigeonStorage {
      * (and on the first fold here), every record of the room's servers that this node signed, and that the
      * pages store doesn't have as it is, is written again, so the servers take it as new and every reader lists it.
      */
+    private writtenPk;
+    /** pages.md §6.8: notes that this node wrote a record (not its value), for §6.4. */
+    private noteWritten;
     private healOwn;
     /** Whether the pages store was folded after this time (a record written before it should be in it). */
     private pagesHasPassed;

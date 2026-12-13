@@ -219,6 +219,10 @@ type Tombstone = { space: StorageSpace; key: string; ownerId: string | null; act
 const TOMBSTONE_SPACE = '~deleted' as StorageSpace;
 /** The spaces a room's pages store keeps (pages-storage.md): not frozen (write-once records), never private. */
 const PAGES_SPACES = ['public', 'user', 'epublic'] as StorageSpace[];
+/** pages.md §6.8: the device's own list of what it wrote (space, key, time; no value), kept beside its records
+ * under a space no app lists. */
+const WRITTEN_SPACE = 'pp-written' as StorageSpace;
+type WrittenRow = { pk: string; space: StorageSpace; key: string; wrote: StorageSpace; at: number };
 const TOMBSTONE_KEEP_MS = 180 * 24 * 60 * 60 * 1000;
 
 type StorageRetrieveRequest = {
@@ -481,6 +485,7 @@ export class PeerPigeonStorage {
   private healEveryMs = 3_600_000;
   private lastRenew = 0;
   private lastHeal = 0;
+  private healSeeded = false;
   private folding: Promise<number | null> | null = null;
   private foldTimer: ReturnType<typeof setTimeout> | null = null;
   private lastFold = 0;
@@ -1436,31 +1441,55 @@ export class PeerPigeonStorage {
    * (and on the first fold here), every record of the room's servers that this node signed, and that the
    * pages store doesn't have as it is, is written again, so the servers take it as new and every reader lists it.
    */
+  private writtenPk(space: StorageSpace, key: string): string {
+    return `${WRITTEN_SPACE}:${space}:${key}`;
+  }
+
+  /** pages.md §6.8: notes that this node wrote a record (not its value), for §6.4. */
+  private async noteWritten(space: StorageSpace, key: string, at: number): Promise<void> {
+    const row: WrittenRow = { pk: this.writtenPk(space, key), space: WRITTEN_SPACE, key, wrote: space, at };
+    await this.requireDriver().put(row as unknown as PersistedRecord);
+  }
+
   private async healOwn(pages: PeerPigeonPages, force = false): Promise<number> {
     const me = this.signingKeys?.pub;
     if (!me || !this.servers || !this.serverIds) return 0;
     if (!force && Date.now() - this.lastHeal < this.healEveryMs) return 0;
     this.lastHeal = Date.now();
-    const mine = new Map<string, StorageMutation>();
-    for (const space of PAGES_SPACES) {
-      const { tag } = await this.slotOf(space, '');
-      const { recs } = await this.servers.listSince(this.serverIds.room, tag, {});
-      for (const rec of recs) {
-        const m = await this.decryptSyncEnvelope(rec.blob as CipherPayload);
-        if (!this.isStorageMutation(m) || m.space !== space || m.op !== 'upsert' || m.record?.signer !== me) continue;
-        if (!(await this.pagesEntryOk(m))) continue;
-        const k = `${space} ${m.key}`;
-        const had = mine.get(k);
-        if (!had || had.timestamp < m.timestamp) mine.set(k, m);
+    const driver = this.requireDriver();
+    // §6.8 SHOULD: once, what this node already keeps of its own goes on the list (devices from before it).
+    if (!this.healSeeded) {
+      this.healSeeded = true;
+      for (const space of PAGES_SPACES) {
+        for (const rec of await driver.listBySpace(space)) {
+          if (rec.signer !== me || await driver.get(this.writtenPk(space, rec.key))) continue;
+          await this.noteWritten(space, rec.key, rec.updatedAt);
+        }
       }
     }
+    // §6.8: from the list of what it wrote, never a listing of the room.
+    const rows = (await driver.listBySpace(WRITTEN_SPACE)) as unknown as WrittenRow[];
     let healed = 0;
-    for (const [k, m] of mine) {
+    for (const row of rows) {
       if (this.closed) break;
+      if (!PAGES_SPACES.includes(row.wrote)) continue;
+      const k = `${row.wrote} ${row.key}`;
       const inPages = await pages.get<StorageMutation>(k).catch(() => undefined);
-      if (inPages && this.isStorageMutation(inPages) && inPages.timestamp >= m.timestamp && await this.pagesEntryOk(inPages)) continue;
+      if (inPages && this.isStorageMutation(inPages) && inPages.timestamp >= row.at && await this.pagesEntryOk(inPages)) continue;
       // Not folded yet (written since the last fold) is not missing: only what is older than the pages store.
-      if (!(await this.pagesHasPassed(m.timestamp))) continue;
+      if (!(await this.pagesHasPassed(row.at))) continue;
+      // That one record, from the servers: written again only if their newest is still this node's own.
+      const { slot } = await this.slotOf(row.wrote, row.key);
+      const rec = await this.servers.get(this.serverIds.room, slot).catch(() => null);
+      const m = rec ? await this.decryptSyncEnvelope(rec.blob as CipherPayload).catch(() => null) : null;
+      const mine = this.isStorageMutation(m) && m.space === row.wrote && m.key === row.key && m.op === 'upsert'
+        && m.record?.signer === me && m.timestamp >= row.at && await this.pagesEntryOk(m);
+      if (!mine) {
+        // Deleted, or newer from someone else: off the list, nothing written. No answer (gone from the
+        // servers, or an ask that timed out) can't tell those apart: the row stays and nothing is written.
+        if (rec) await driver.delete(row.pk);
+        continue;
+      }
       const value = await this.decodeValueForRead(m.record!, this.userId).catch(() => undefined);
       if (value === undefined) continue;
       await this.put(m.space, m.key, value, { waitForServers: true }).catch(() => {});
@@ -1585,6 +1614,7 @@ export class PeerPigeonStorage {
 
     await driver.put(persisted);
     if (space !== 'private') await driver.delete(this.tombstonePk(space, normalizedKey));
+    if (persisted.signer && PAGES_SPACES.includes(space)) await this.noteWritten(space, normalizedKey, now);
 
     const opId = this.makeMutationId(actorId);
     const mutation: StorageMutation = {

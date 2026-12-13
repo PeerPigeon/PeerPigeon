@@ -5534,6 +5534,7 @@ var PeerPigeonPages = class {
 // src/storage.ts
 var TOMBSTONE_SPACE = "~deleted";
 var PAGES_SPACES = ["public", "user", "epublic"];
+var WRITTEN_SPACE = "pp-written";
 var TOMBSTONE_KEEP_MS = 180 * 24 * 60 * 60 * 1e3;
 var MemoryStorageDriver = class {
   constructor() {
@@ -5662,6 +5663,7 @@ var PeerPigeonStorage = class {
     this.healEveryMs = 36e5;
     this.lastRenew = 0;
     this.lastHeal = 0;
+    this.healSeeded = false;
     this.folding = null;
     this.foldTimer = null;
     this.lastFold = 0;
@@ -6565,30 +6567,46 @@ var PeerPigeonStorage = class {
    * (and on the first fold here), every record of the room's servers that this node signed, and that the
    * pages store doesn't have as it is, is written again, so the servers take it as new and every reader lists it.
    */
+  writtenPk(space, key) {
+    return `${WRITTEN_SPACE}:${space}:${key}`;
+  }
+  /** pages.md §6.8: notes that this node wrote a record (not its value), for §6.4. */
+  async noteWritten(space, key, at) {
+    const row = { pk: this.writtenPk(space, key), space: WRITTEN_SPACE, key, wrote: space, at };
+    await this.requireDriver().put(row);
+  }
   async healOwn(pages, force = false) {
     const me = this.signingKeys?.pub;
     if (!me || !this.servers || !this.serverIds) return 0;
     if (!force && Date.now() - this.lastHeal < this.healEveryMs) return 0;
     this.lastHeal = Date.now();
-    const mine = /* @__PURE__ */ new Map();
-    for (const space of PAGES_SPACES) {
-      const { tag } = await this.slotOf(space, "");
-      const { recs } = await this.servers.listSince(this.serverIds.room, tag, {});
-      for (const rec of recs) {
-        const m = await this.decryptSyncEnvelope(rec.blob);
-        if (!this.isStorageMutation(m) || m.space !== space || m.op !== "upsert" || m.record?.signer !== me) continue;
-        if (!await this.pagesEntryOk(m)) continue;
-        const k = `${space} ${m.key}`;
-        const had = mine.get(k);
-        if (!had || had.timestamp < m.timestamp) mine.set(k, m);
+    const driver = this.requireDriver();
+    if (!this.healSeeded) {
+      this.healSeeded = true;
+      for (const space of PAGES_SPACES) {
+        for (const rec of await driver.listBySpace(space)) {
+          if (rec.signer !== me || await driver.get(this.writtenPk(space, rec.key))) continue;
+          await this.noteWritten(space, rec.key, rec.updatedAt);
+        }
       }
     }
+    const rows = await driver.listBySpace(WRITTEN_SPACE);
     let healed = 0;
-    for (const [k, m] of mine) {
+    for (const row of rows) {
       if (this.closed) break;
+      if (!PAGES_SPACES.includes(row.wrote)) continue;
+      const k = `${row.wrote} ${row.key}`;
       const inPages = await pages.get(k).catch(() => void 0);
-      if (inPages && this.isStorageMutation(inPages) && inPages.timestamp >= m.timestamp && await this.pagesEntryOk(inPages)) continue;
-      if (!await this.pagesHasPassed(m.timestamp)) continue;
+      if (inPages && this.isStorageMutation(inPages) && inPages.timestamp >= row.at && await this.pagesEntryOk(inPages)) continue;
+      if (!await this.pagesHasPassed(row.at)) continue;
+      const { slot } = await this.slotOf(row.wrote, row.key);
+      const rec = await this.servers.get(this.serverIds.room, slot).catch(() => null);
+      const m = rec ? await this.decryptSyncEnvelope(rec.blob).catch(() => null) : null;
+      const mine = this.isStorageMutation(m) && m.space === row.wrote && m.key === row.key && m.op === "upsert" && m.record?.signer === me && m.timestamp >= row.at && await this.pagesEntryOk(m);
+      if (!mine) {
+        if (rec) await driver.delete(row.pk);
+        continue;
+      }
       const value = await this.decodeValueForRead(m.record, this.userId).catch(() => void 0);
       if (value === void 0) continue;
       await this.put(m.space, m.key, value, { waitForServers: true }).catch(() => {
@@ -6709,6 +6727,7 @@ var PeerPigeonStorage = class {
     }
     await driver.put(persisted);
     if (space !== "private") await driver.delete(this.tombstonePk(space, normalizedKey));
+    if (persisted.signer && PAGES_SPACES.includes(space)) await this.noteWritten(space, normalizedKey, now3);
     const opId = this.makeMutationId(actorId);
     const mutation = {
       __ppType: "pp-storage-op-v1",
