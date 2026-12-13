@@ -5862,12 +5862,18 @@ var PeerPigeonStorage = class {
     if (space !== "private" && !options.silent) {
       await this.broadcastMutation(mutation);
     }
+    const waits = !!(options.waitForServers || options.requireServers);
+    let taken = 0;
     if (space !== "private") {
-      if (options.waitForServers) {
-        if (await this.serversLinked()) await this.pushToServers(mutation);
+      if (waits) {
+        if (await this.serversLinked()) taken = await this.pushToServers(mutation);
       } else void this.pushToServers(mutation);
     }
-    return await this.get(space, key);
+    if (options.requireServers && taken < 1) {
+      throw Object.assign(new Error("No storage server took the write: it is in this node alone"), { code: "no-servers" });
+    }
+    const record = await this.get(space, key);
+    return waits && record ? { ...record, servers: taken } : record;
   }
   async putSystem(space, key, value, options = {}) {
     if (space !== "epublic") {

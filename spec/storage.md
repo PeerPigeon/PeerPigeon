@@ -1,10 +1,14 @@
 # PeerPigeon storage
 
-**Revision 2** (2026-12-11). Normative. Section numbers are stable: a later revision adds sections or
+**Revision 3** (2026-12-12). Normative. Section numbers are stable: a later revision adds sections or
 words, it does not renumber or reuse them.
 
 Changelog:
 
+- Revision 3 (2026-12-12): §14 added, a write that waits for the servers says how many took it, and
+  one that requires them fails without. Until now a write that waited resolved the same whether a server
+  took it or none was linked, and read back at once it was the node's own copy: PigeonIdP accounts made
+  that way were on no server (PigeonIdP spec §4.5). Nothing on the wire changes.
 - Revision 2 (2026-12-11): §13 added, the directory of apps. A node lists its app there only when the
   app asks (`listApp`); until now the code listed every app on an https site unless it passed
   `listApp: false`. Nothing on the wire changes: an older peer still lists itself until it is updated,
@@ -292,6 +296,7 @@ and on storage servers, which are nodes.
 | §7.1, §7.4, §7.5, §10.2, §10.3 formats | `tests/storage-conformance.test.mjs` |
 | §0 | not yet: added with the hybrid-signature change |
 | §13.1, §13.2, §13.3 | `tests/app-listing.test.mjs` |
+| §14.1, §14.2, §14.3 | `tests/storage-wait-servers.test.mjs` |
 
 ---
 
@@ -321,3 +326,17 @@ look again for the rest of that month on the same device.
 §13.5 A listing proves nothing about who made or owns an app: anyone can write one for any network.
 A reader SHOULD NOT show a listing as belonging to the person reading, nor add it to anything of theirs
 without that person choosing it.
+
+---
+
+## §14 A write that waits for the servers
+
+§14.1 A `put` with `waitForServers` MUST resolve only after the room's linked storage servers have
+answered it (or at once when none is linked), with the record carrying `servers`: how many of them took
+it (answered ok, §7.3). `servers` is 0 when no server is linked or none took it.
+
+§14.2 A `put` with `requireServers` MUST do the same and, when `servers` would be 0, MUST reject with an
+error whose `code` is `no-servers`. The write is then kept in this node alone, as any write is first
+(§6); the caller learns that no server has it.
+
+§14.3 A `put` with neither option MUST NOT wait for the servers: it sends the write on and resolves.

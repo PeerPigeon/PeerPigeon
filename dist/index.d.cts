@@ -1164,6 +1164,8 @@ interface StorageRecord<T = unknown> {
     createdAt: number;
     updatedAt: number;
     version: StorageVersion;
+    /** With put's waitForServers or requireServers: how many storage servers took this write (§14.1). */
+    servers?: number;
 }
 interface StoragePutOptions {
     /**
@@ -1181,8 +1183,14 @@ interface StoragePutOptions {
     /**
      * Wait for the room's storage servers to take it (resolves once they have, or found none): for a page
      * that closes the room right after writing, which would otherwise drop the write on its way to them.
+     * The record put resolves with carries `servers`, how many took it (spec/storage.md §14).
      */
     waitForServers?: boolean;
+    /**
+     * As waitForServers, and rejects (code `no-servers`) when no storage server took it: the write is then
+     * in this node alone (spec/storage.md §14.2). For what must not exist only here, an account say.
+     */
+    requireServers?: boolean;
 }
 interface StorageSyncOptions {
     /**
