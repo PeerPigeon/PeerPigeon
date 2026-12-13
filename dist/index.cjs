@@ -6284,13 +6284,38 @@ var PeerPigeonStorage = class {
    */
   async pullFromServers() {
     if (!this.servers || !this.serverIds) return;
+    const pages = await this.roomPages().catch(() => null);
     for (const space of ["public", "user"]) {
+      if (this.closed) return;
+      const watched = [...this.subscribedKeys].filter((pk) => pk.startsWith(`${space}:`)).map((pk) => pk.slice(space.length + 1));
+      if (!this.replicate.length && !watched.length) continue;
+      const newest = /* @__PURE__ */ new Map();
+      const take = async (m) => {
+        if (!this.isStorageMutation(m) || m.space !== space || !this.usesLocally(space, m.key)) return;
+        const had = newest.get(m.key);
+        if (!had || had.timestamp < m.timestamp) newest.set(m.key, m);
+      };
+      let since = {};
+      if (pages) {
+        try {
+          for (const prefix of this.replicate) {
+            for await (const [, m] of pages.range({ prefix: `${space} ${prefix}` })) {
+              if (this.isStorageMutation(m) && await this.pagesEntryOk(m)) await take(m);
+            }
+          }
+          const got = await pages.getMany(watched.map((key) => `${space} ${key}`));
+          for (const m of got) if (m && this.isStorageMutation(m) && await this.pagesEntryOk(m)) await take(m);
+          since = this.pagesSeen;
+        } catch {
+          newest.clear();
+          since = {};
+        }
+      }
       const { tag } = await this.slotOf(space, "");
-      for (const rec of await this.servers.list(this.serverIds.room, tag)) {
+      const { recs } = await this.servers.listSince(this.serverIds.room, tag, since);
+      for (const rec of recs) await take(await this.decryptSyncEnvelope(rec.blob).catch(() => null));
+      for (const mutation of newest.values()) {
         if (this.closed) return;
-        const mutation = await this.decryptSyncEnvelope(rec.blob).catch(() => null);
-        if (!this.isStorageMutation(mutation) || mutation.space !== space) continue;
-        if (!this.usesLocally(space, mutation.key)) continue;
         await this.applyRemoteMutation(mutation).catch(() => false);
       }
     }

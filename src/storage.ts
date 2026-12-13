@@ -1070,13 +1070,40 @@ export class PeerPigeonStorage {
    */
   private async pullFromServers(): Promise<void> {
     if (!this.servers || !this.serverIds) return;
+    // §15.1: from the room's pages store, only the pages under what this node replicates or watches, then
+    // what the servers took after it was folded. Listing every record of the room instead filled the link
+    // to the server for seconds after a page linked (10 s on 4G for PigeonChess), and every other ask to
+    // that server (a name check, a save) waited behind it or timed out.
+    const pages = await this.roomPages().catch(() => null);
     for (const space of ['public', 'user'] as StorageSpace[]) {
+      if (this.closed) return;
+      const watched = [...this.subscribedKeys].filter((pk) => pk.startsWith(`${space}:`)).map((pk) => pk.slice(space.length + 1));
+      // §15.2: nothing replicated or watched in this space, nothing to bring in.
+      if (!this.replicate.length && !watched.length) continue;
+      const newest = new Map<string, StorageMutation>();
+      const take = async (m: unknown) => {
+        if (!this.isStorageMutation(m) || m.space !== space || !this.usesLocally(space, m.key)) return;
+        const had = newest.get(m.key);
+        if (!had || had.timestamp < m.timestamp) newest.set(m.key, m);
+      };
+      let since: Record<string, number> = {};
+      if (pages) {
+        try {
+          for (const prefix of this.replicate) {
+            for await (const [, m] of pages.range<StorageMutation>({ prefix: `${space} ${prefix}` })) {
+              if (this.isStorageMutation(m) && await this.pagesEntryOk(m)) await take(m);
+            }
+          }
+          const got = await pages.getMany<StorageMutation>(watched.map((key) => `${space} ${key}`));
+          for (const m of got) if (m && this.isStorageMutation(m) && await this.pagesEntryOk(m)) await take(m);
+          since = this.pagesSeen;
+        } catch { newest.clear(); since = {}; }
+      }
       const { tag } = await this.slotOf(space, '');
-      for (const rec of await this.servers.list(this.serverIds.room, tag)) {
+      const { recs } = await this.servers.listSince(this.serverIds.room, tag, since);
+      for (const rec of recs) await take(await this.decryptSyncEnvelope(rec.blob as CipherPayload).catch(() => null));
+      for (const mutation of newest.values()) {
         if (this.closed) return;
-        const mutation = await this.decryptSyncEnvelope(rec.blob as CipherPayload).catch(() => null);
-        if (!this.isStorageMutation(mutation) || mutation.space !== space) continue;
-        if (!this.usesLocally(space, mutation.key)) continue;
         await this.applyRemoteMutation(mutation).catch(() => false);
       }
     }
