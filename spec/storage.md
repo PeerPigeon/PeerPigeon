@@ -1,10 +1,14 @@
 # PeerPigeon storage
 
-**Revision 3** (2026-12-12). Normative. Section numbers are stable: a later revision adds sections or
+**Revision 4** (2026-12-13). Normative. Section numbers are stable: a later revision adds sections or
 words, it does not renumber or reuse them.
 
 Changelog:
 
+- Revision 4 (2026-12-13): §15 added, what a node brings in when its room's servers link comes from the
+  room's pages store and only what came after it, under what the node replicates or watches. Until now
+  it listed every record of the room; on a phone that held the link to the server for seconds, and
+  every other ask (a name check, a save) waited behind it or timed out. Nothing on the wire changes.
 - Revision 3 (2026-12-12): §14 added, a write that waits for the servers says how many took it, and
   one that requires them fails without. Until now a write that waited resolved the same whether a server
   took it or none was linked, and read back at once it was the node's own copy: PigeonIdP accounts made
@@ -297,6 +301,7 @@ and on storage servers, which are nodes.
 | §0 | not yet: added with the hybrid-signature change |
 | §13.1, §13.2, §13.3 | `tests/app-listing.test.mjs` |
 | §14.1, §14.2, §14.3 | `tests/storage-wait-servers.test.mjs` |
+| §15.1, §15.2, §15.3 | `tests/storage-pull.test.mjs` |
 
 ---
 
@@ -340,3 +345,24 @@ error whose `code` is `no-servers`. The write is then kept in this node alone, a
 (§6); the caller learns that no server has it.
 
 §14.3 A `put` with neither option MUST NOT wait for the servers: it sends the write on and resolves.
+
+---
+
+## §15 What a node brings in when its room's servers link
+
+§15.1 When a room's storage servers link, a node brings in the `public` and `user` records it keeps
+locally (under a `replicate` prefix, or a key it watches). It MUST read them from the room's pages store
+(`pages.md` §6), only the pages under those prefixes and keys, plus what the servers took after the pages
+store's `seen` (`list` with `since`, §8.4). It MUST NOT list every record the room's servers hold, except
+when the room has no pages store, or it can't be read just now: then it lists the records, as before.
+
+§15.2 A node that replicates nothing and watches no key in a space MUST NOT ask the servers for that
+space's records when they link.
+
+§15.3 What comes in this way MUST pass the checks a change from a peer passes (§2, §3; `pages.md` §6.3):
+a forged or unsigned pages entry in a signed room is not applied.
+
+Note (not normative): the rule behind this, set by the maintainer on 2026-12-13, is that every lookup
+and search goes through pages. Write-once records (`frozen`, name claims) are the exception, since a
+folder could leave out the first claim (`pages.md` §6.3); each such exception is reviewed when it comes up.
+
