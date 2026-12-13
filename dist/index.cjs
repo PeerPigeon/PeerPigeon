@@ -210,6 +210,17 @@ var FreeRTCClientAdapter = class {
     this.addSelfAlias(this.previousPeerId);
     for (const peerId of this.retiredPeerIds) this.addSelfAlias(peerId);
   }
+  /** Bytes waiting in the data channel to a peer, not yet sent; null without an open channel to it. */
+  bufferedAmount(peerId) {
+    try {
+      const channel = this.client?.mesh?.connections?.get?.(this.normalizePeerId(peerId))?.channel;
+      if (!channel || channel.readyState !== "open") return null;
+      const n = Number(channel.bufferedAmount);
+      return Number.isFinite(n) ? n : null;
+    } catch {
+      return null;
+    }
+  }
   /** Another data channel on the WebRTC link to a peer (unordered, no retransmits by default); null without one. */
   openSideChannel(peerId, name, init) {
     try {
@@ -3558,6 +3569,8 @@ var BLOB_SWARM_TYPE = "pp-blob-swarm";
 var BYTES_WAIT_MS = 1500;
 var BATCH_RECORDS = 64;
 var BATCH_BYTES = 96 * 1024;
+var LISTING_LOW_WATER = 64 * 1024;
+var LISTING_STALL_MS = 3e4;
 var PP = "pp-ss-v1";
 async function ownerText(rec) {
   return `pp-ss-owner-v1:${rec.room}:${rec.slot}:${rec.at}:${await sha256Hex(JSON.stringify(rec.blob))}`;
@@ -4040,6 +4053,15 @@ var StorageServerLink = class {
       got.push(...Array.isArray(data.recs) ? data.recs.filter(validRecord) : []);
       if (data.more) {
         this.listings.set(data.req, got);
+        const p2 = this.pending.get(data.req);
+        if (p2 && p2.from === from) {
+          clearTimeout(p2.timer);
+          p2.timer = setTimeout(() => {
+            this.pending.delete(data.req);
+            this.listings.delete(data.req);
+            p2.resolve(null);
+          }, REQUEST_TIMEOUT_MS);
+        }
         return;
       }
       this.listings.delete(data.req);
@@ -4583,6 +4605,8 @@ var StorageServer = class {
     this.followers = /* @__PURE__ */ new Map();
     this.sampler = null;
     this.sweeper = null;
+    /** §15.4: each peer's listing parts not yet in its link, in order, and whether they are being sent. */
+    this.listingQueues = /* @__PURE__ */ new Map();
     this.rebalancing = null;
     this.rebalanceAgain = false;
     const kept = /* @__PURE__ */ new Set();
@@ -4711,6 +4735,46 @@ var StorageServer = class {
     for (const id of ids) if (!this.hashed.has(id)) this.hashed.set(id, await sha256Hex(id));
     return [...ids];
   }
+  /**
+   * §15.4: a listing's parts, put into the link one at a time and only while its send buffer is low, so
+   * other answers to that peer (sent at once by send) never wait behind more than about one part.
+   */
+  sendListing(peerId, parts) {
+    let q = this.listingQueues.get(peerId);
+    if (!q) this.listingQueues.set(peerId, q = { parts: [], running: false });
+    q.parts.push(...parts);
+    if (!q.running) void this.pumpListing(peerId, q);
+  }
+  async pumpListing(peerId, q) {
+    q.running = true;
+    let wait = 10, stalledSince = 0;
+    try {
+      while (q.parts.length) {
+        if (!this.node.getConnectedPeers().includes(peerId)) {
+          q.parts.length = 0;
+          break;
+        }
+        const buffered = this.node.sendBuffered?.(peerId) ?? null;
+        const room = buffered === null || buffered <= LISTING_LOW_WATER;
+        if (room && this.node.sendDirect(peerId, q.parts[0]) !== null) {
+          q.parts.shift();
+          wait = 10;
+          stalledSince = 0;
+          continue;
+        }
+        if (!stalledSince) stalledSince = Date.now();
+        else if (Date.now() - stalledSince > LISTING_STALL_MS) {
+          q.parts.length = 0;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, wait));
+        wait = Math.min(200, wait * 2);
+      }
+    } finally {
+      q.running = false;
+      if (!q.parts.length) this.listingQueues.delete(peerId);
+    }
+  }
   send(peerId, msg) {
     if (this.node.sendDirect(peerId, msg) !== null) return true;
     void sendLater(this.node, peerId, msg);
@@ -4790,7 +4854,7 @@ var StorageServer = class {
         const recs = validRoom(data.room) ? (await this.store.list(data.room, typeof data.tag === "string" ? data.tag : void 0)).filter((r) => since === null || (r.seen ?? 0) > since).map(strip) : [];
         const parts = batches(recs);
         if (!parts.length) parts.push([]);
-        parts.forEach((part, i) => this.send(from, { pp: PP, t: "listed", req: data.req, recs: part, more: i < parts.length - 1, now: now3 }));
+        this.sendListing(from, parts.map((part, i) => ({ pp: PP, t: "listed", req: data.req, recs: part, more: i < parts.length - 1, now: now3 })));
         return;
       }
       case "watch": {
@@ -12250,6 +12314,14 @@ var PartialMesh = class {
     }
   }
   /**
+   * Bytes waiting in the data channel to a linked neighbour, not yet sent (its send buffer); null when the
+   * peer is not linked over a data channel this node can see.
+   */
+  sendBuffered(peerId) {
+    if (!this.peers.get(peerId)?.connected) return null;
+    return this.signalingClient?.bufferedAmount?.(peerId) ?? null;
+  }
+  /**
    * Another data channel on the WebRTC link to a linked neighbour, for traffic with its own delivery
    * rules (media: unordered, no retransmits, the default). Null when the peer is not linked over WebRTC.
    * The neighbour receives it as 'peer:sidechannel'. Relays never carry these.
@@ -13306,6 +13378,10 @@ var PeerPigeonNode = class _PeerPigeonNode {
    */
   sendBytes(peerId, meta, bytes) {
     return this.mesh.sendBytes(peerId, meta, bytes);
+  }
+  /** Bytes waiting in the data channel to a linked neighbour (its send buffer); null when not visible. */
+  sendBuffered(peerId) {
+    return this.mesh.sendBuffered(peerId);
   }
   getLinkLog() {
     return this.mesh.getLinkLog();

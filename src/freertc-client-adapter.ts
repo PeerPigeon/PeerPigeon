@@ -229,6 +229,16 @@ export class FreeRTCClientAdapter {
     for (const peerId of this.retiredPeerIds) this.addSelfAlias(peerId);
   }
 
+  /** Bytes waiting in the data channel to a peer, not yet sent; null without an open channel to it. */
+  bufferedAmount(peerId: string): number | null {
+    try {
+      const channel = this.client?.mesh?.connections?.get?.(this.normalizePeerId(peerId))?.channel;
+      if (!channel || channel.readyState !== 'open') return null;
+      const n = Number(channel.bufferedAmount);
+      return Number.isFinite(n) ? n : null;
+    } catch { return null; }
+  }
+
   /** Another data channel on the WebRTC link to a peer (unordered, no retransmits by default); null without one. */
   openSideChannel(peerId: string, name: string, init?: { ordered?: boolean; reliable?: boolean; maxRetransmits?: number; maxPacketLifeTime?: number }): RTCDataChannel | null {
     try { return this.client?.openSideChannel?.(peerId, name, init) ?? null; } catch { return null; }

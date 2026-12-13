@@ -3161,6 +3161,15 @@ export class PartialMesh {
   }
 
   /**
+   * Bytes waiting in the data channel to a linked neighbour, not yet sent (its send buffer); null when the
+   * peer is not linked over a data channel this node can see.
+   */
+  public sendBuffered(peerId: string): number | null {
+    if (!this.peers.get(peerId)?.connected) return null;
+    return (this.signalingClient as FreeRTCClientAdapter | null)?.bufferedAmount?.(peerId) ?? null;
+  }
+
+  /**
    * Another data channel on the WebRTC link to a linked neighbour, for traffic with its own delivery
    * rules (media: unordered, no retransmits, the default). Null when the peer is not linked over WebRTC.
    * The neighbour receives it as 'peer:sidechannel'. Relays never carry these.
@@ -4485,6 +4494,10 @@ export class PeerPigeonNode {
    */
   sendBytes(peerId: string, meta: Record<string, unknown>, bytes: Uint8Array): boolean {
     return this.mesh.sendBytes(peerId, meta, bytes);
+  }
+  /** Bytes waiting in the data channel to a linked neighbour (its send buffer); null when not visible. */
+  sendBuffered(peerId: string): number | null {
+    return this.mesh.sendBuffered(peerId);
   }
   getLinkLog() { return this.mesh.getLinkLog(); }
   getDiscoveredPeers(): string[] { return this.mesh.getDiscoveredPeers(); }

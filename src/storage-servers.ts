@@ -47,6 +47,10 @@ const BYTES_WAIT_MS = 1_500;
 /** Records per message, and roughly bytes, so one stays well under a data channel's limit. */
 const BATCH_RECORDS = 64;
 const BATCH_BYTES = 96 * 1024;
+/** §15.4: a listing's next part goes into a link only while its send buffer holds no more than this. */
+const LISTING_LOW_WATER = 64 * 1024;
+/** §15.4: a listing whose link takes nothing for this long is dropped (the peer asks again). */
+const LISTING_STALL_MS = 30_000;
 const PP = 'pp-ss-v1';
 
 /** One record as a server keeps it. Every field is a hash or ciphertext, except `at` and `once`. */
@@ -613,7 +617,16 @@ export class StorageServerLink {
     if (data.t === 'listed') {
       const got = this.listings.get(data.req) ?? [];
       got.push(...(Array.isArray(data.recs) ? data.recs.filter(validRecord) : []));
-      if (data.more) { this.listings.set(data.req, got); return; }
+      if (data.more) {
+        this.listings.set(data.req, got);
+        // §15.5: a part arrived, so the listing is still coming: its wait starts again.
+        const p = this.pending.get(data.req);
+        if (p && p.from === from) {
+          clearTimeout(p.timer);
+          p.timer = setTimeout(() => { this.pending.delete(data.req); this.listings.delete(data.req); p.resolve(null); }, REQUEST_TIMEOUT_MS);
+        }
+        return;
+      }
       this.listings.delete(data.req);
       const p = this.pending.get(data.req);
       if (p && p.from === from) { clearTimeout(p.timer); this.pending.delete(data.req); p.resolve({ ...data, recs: got }); }
@@ -1358,6 +1371,41 @@ export class StorageServer {
     return [...ids];
   }
 
+  /** §15.4: each peer's listing parts not yet in its link, in order, and whether they are being sent. */
+  private readonly listingQueues = new Map<string, { parts: Msg[]; running: boolean }>();
+
+  /**
+   * §15.4: a listing's parts, put into the link one at a time and only while its send buffer is low, so
+   * other answers to that peer (sent at once by send) never wait behind more than about one part.
+   */
+  private sendListing(peerId: string, parts: Msg[]): void {
+    let q = this.listingQueues.get(peerId);
+    if (!q) this.listingQueues.set(peerId, (q = { parts: [], running: false }));
+    q.parts.push(...parts);
+    if (!q.running) void this.pumpListing(peerId, q);
+  }
+
+  private async pumpListing(peerId: string, q: { parts: Msg[]; running: boolean }): Promise<void> {
+    q.running = true;
+    let wait = 10, stalledSince = 0;
+    try {
+      while (q.parts.length) {
+        if (!this.node.getConnectedPeers().includes(peerId)) { q.parts.length = 0; break; }
+        const buffered = this.node.sendBuffered?.(peerId) ?? null;
+        const room = buffered === null || buffered <= LISTING_LOW_WATER;
+        if (room && this.node.sendDirect(peerId, q.parts[0]) !== null) { q.parts.shift(); wait = 10; stalledSince = 0; continue; }
+        // The link is full (or refused the part): wait for it to drain, a little longer each time.
+        if (!stalledSince) stalledSince = Date.now();
+        else if (Date.now() - stalledSince > LISTING_STALL_MS) { q.parts.length = 0; break; }
+        await new Promise((r) => setTimeout(r, wait));
+        wait = Math.min(200, wait * 2);
+      }
+    } finally {
+      q.running = false;
+      if (!q.parts.length) this.listingQueues.delete(peerId);
+    }
+  }
+
   private send(peerId: string, msg: Msg): boolean {
     if (this.node.sendDirect(peerId, msg) !== null) return true;
     // Refused now (most often a full send buffer: blobs are large): again shortly, for a while.
@@ -1437,7 +1485,7 @@ export class StorageServer {
         const recs = validRoom(data.room) ? (await this.store.list(data.room, typeof data.tag === 'string' ? data.tag : undefined)).filter((r) => since === null || (r.seen ?? 0) > since).map(strip) : [];
         const parts = batches(recs);
         if (!parts.length) parts.push([]);
-        parts.forEach((part, i) => this.send(from, { pp: PP, t: 'listed', req: data.req, recs: part, more: i < parts.length - 1, now }));
+        this.sendListing(from, parts.map((part, i) => ({ pp: PP, t: 'listed', req: data.req, recs: part, more: i < parts.length - 1, now } as Msg)));
         return;
       }
       case 'watch': {

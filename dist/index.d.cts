@@ -557,6 +557,14 @@ declare class StorageServer {
     private self;
     /** Every server known in the scope, this one included. */
     private servers;
+    /** §15.4: each peer's listing parts not yet in its link, in order, and whether they are being sent. */
+    private readonly listingQueues;
+    /**
+     * §15.4: a listing's parts, put into the link one at a time and only while its send buffer is low, so
+     * other answers to that peer (sent at once by send) never wait behind more than about one part.
+     */
+    private sendListing;
+    private pumpListing;
     private send;
     /** Takes a record if it is new or newer, and its write token (or hash) is the slot's. */
     private take;
@@ -2812,6 +2820,11 @@ declare class PartialMesh {
      */
     sendBytes(peerId: string, meta: Record<string, unknown>, bytes: Uint8Array): boolean;
     /**
+     * Bytes waiting in the data channel to a linked neighbour, not yet sent (its send buffer); null when the
+     * peer is not linked over a data channel this node can see.
+     */
+    sendBuffered(peerId: string): number | null;
+    /**
      * Another data channel on the WebRTC link to a linked neighbour, for traffic with its own delivery
      * rules (media: unordered, no retransmits, the default). Null when the peer is not linked over WebRTC.
      * The neighbour receives it as 'peer:sidechannel'. Relays never carry these.
@@ -3096,6 +3109,8 @@ declare class PeerPigeonNode {
      * asked for bytes); false when it can't go (not linked: send without bytes instead).
      */
     sendBytes(peerId: string, meta: Record<string, unknown>, bytes: Uint8Array): boolean;
+    /** Bytes waiting in the data channel to a linked neighbour (its send buffer); null when not visible. */
+    sendBuffered(peerId: string): number | null;
     getLinkLog(): {
         at: number;
         peer: string;
