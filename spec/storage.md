@@ -1,10 +1,14 @@
 # PeerPigeon storage
 
-**Revision 4** (2026-12-13). Normative. Section numbers are stable: a later revision adds sections or
+**Revision 5** (2026-12-13). Normative. Section numbers are stable: a later revision adds sections or
 words, it does not renumber or reuse them.
 
 Changelog:
 
+- Revision 5 (2026-12-13): §15.4 and §15.5 added. A server put every part of a long listing into the link at
+  once (up to the link's 1 MiB send buffer), so any other answer to that peer (a name check, a save) waited
+  behind it; on 4G that is about 5 s, past a node's 4 s wait. A node also gave up on a listing 4 s after
+  asking, however many parts were still arriving. Nothing on the wire changes.
 - Revision 4 (2026-12-13): §15 added, what a node brings in when its room's servers link comes from the
   room's pages store and only what came after it, under what the node replicates or watches. Until now
   it listed every record of the room; on a phone that held the link to the server for seconds, and
@@ -302,6 +306,7 @@ and on storage servers, which are nodes.
 | §13.1, §13.2, §13.3 | `tests/app-listing.test.mjs` |
 | §14.1, §14.2, §14.3 | `tests/storage-wait-servers.test.mjs` |
 | §15.1, §15.2, §15.3 | `tests/storage-pull.test.mjs` |
+| §15.4, §15.5 | `tests/storage-server-pace.test.mjs` |
 
 ---
 
@@ -361,6 +366,15 @@ space's records when they link.
 
 §15.3 What comes in this way MUST pass the checks a change from a peer passes (§2, §3; `pages.md` §6.3):
 a forged or unsigned pages entry in a signed room is not applied.
+
+§15.4 A server answering a `list` with more than one part MUST NOT put a part into its link to that peer
+while the link's send buffer holds more than 64 KiB, when it can see that buffer; it puts the parts in one
+at a time, in order. Its other answers to that peer (`got`, `ack` and the rest) MUST NOT wait behind the
+listing's parts that are not yet in the link. A server that can't see the buffer sends the parts one at a
+time, each after the link took the one before.
+
+§15.5 A node waiting for a `list` answer MUST restart its wait when a part of it arrives (`more: true`), so
+a listing that keeps arriving is not given up on.
 
 Note (not normative): the rule behind this, set by the maintainer on 2026-12-13, is that every lookup
 and search goes through pages. Write-once records (`frozen`, name claims) are the exception, since a
