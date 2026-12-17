@@ -1,13 +1,13 @@
 # PeerPigeon mesh
 
-**Revision 1** (2026-12-10). Normative. Section numbers are stable: a later revision adds sections or
+**Revision 2** (2026-12-17). Normative. Section numbers are stable: a later revision adds sections or
 words, it does not renumber or reuse them.
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are as in RFC 2119.
 
 This spec covers what a PeerPigeon peer is on the mesh: its identity (§2), what it signs (§3), gossip
-and direct messages (§4), encryption on the mesh (§5), reserved messages (§6) and leaving the relays
-(§7). Two specs it builds on are normative and are not repeated here:
+and direct messages (§4), encryption on the mesh (§5), reserved messages (§6), leaving the relays
+(§7) and running in Node (§9). Two specs it builds on are normative and are not repeated here:
 
 - **PSP**, the Peer Signaling Protocol (draeder/peer-signaling-protocol-specification, rev 3): how
   peers find each other through relays and set up WebRTC.
@@ -163,3 +163,26 @@ mesh MAY still be dialled (signaling over the mesh, PSP).
 | §7 | not yet in this repo (PigeonChess's end-to-end test covers it): a unit test is added with the next mesh change |
 | §2.1, §3.1 formats | `tests/mesh-conformance.test.mjs` |
 | §0 | not yet: added with the hybrid identity change |
+| §9 | `tests/node-webrtc.test.mjs` |
+
+---
+
+## §9 Running in Node
+
+§9.1 In Node, when `globalThis.RTCPeerConnection` is not a function, `PartialMesh.init()` (and so
+`PeerPigeonNode.start()`) MUST load werift and install its WebRTC classes as the browser globals before
+connecting, so the same code runs in a browser and in Node with no setup. It MUST NOT replace an
+`RTCPeerConnection` that is already there (a browser's, or one the app installed).
+
+§9.2 When no WebRTC implementation can be had (werift is not installed), `init()` MUST reject with an
+error that says so and names the package to install, before any connection is tried. It MUST NOT fail
+later with `RTCPeerConnection is not defined`.
+
+§9.3 In Node without a global `WebSocket` (Node before 22), the same applies to `ws`.
+
+*Note:* an AI agent installing PeerPigeon in Node got `RTCPeerConnection is not defined` and had to find
+and wire up werift itself (Dec 17, 2026). werift is an optional dependency: it is installed with
+PeerPigeon in Node, and a browser build never loads it.
+
+### Revisions
+- Revision 2 (2026-12-17): §9 added (WebRTC in Node without setup).
