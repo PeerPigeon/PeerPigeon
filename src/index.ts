@@ -31,6 +31,7 @@ import { StorageServerLink, StorageServer, STORAGE_SERVER_NETWORK, STORAGE_SERVE
 export { StorageServerLink, StorageServer, MemoryServerRecordStore, MemoryBlobCache, IndexedDbBlobCache, BLOB_SWARM_TYPE, STORAGE_SERVER_NETWORK, STORAGE_SERVER_ROOM, STORAGE_SERVER_ROLE, STORAGE_REPLICAS, MAX_BLOB_BYTES, sealBlob, openBlob, blobAddress, ownedRoomOf, validRoom, statsText, grantText, revokeText, visitorOf } from './storage-servers.js';
 export type { ServerRecord, ServerRecordStore, StorageServerStats, StorageServerOptions, StatsPass, RoomNow } from './storage-servers.js';
 export { RoomStats, MemoryRoomStatsStore, packPoints, unpackPoints } from './room-stats.js';
+export { ensureNodeWebRtc } from './node-webrtc.js';
 export type { RoomStatsStore, RoomHistory, RoomStatsPoint, MinuteSample, HourSummary, DaySummary } from './room-stats.js';
 import type { StorageOptions } from './storage.js';
 import { PeerPigeonCryptoProtocol } from './crypto.js';
@@ -41,6 +42,7 @@ export { FileShares, type SharedFileInfo, type FileDownload } from './files.js';
 export { PeerPigeonPages, pagesWords, pagesTerm, type PagesOptions, type PagesRange, type PagesHit, type PagesSearchResult, type PagesProgress, type PagesBlobs, type PagesRoom } from './pages.js';
 import { PeerPigeonPages, type PagesOptions } from './pages.js';
 import { FileShares } from './files.js';
+import { ensureNodeWebRtc } from './node-webrtc.js';
 import type {
   PeerPigeonCryptoOptions,
   PeerPigeonKeyPair,
@@ -1943,6 +1945,9 @@ export class PartialMesh {
    * Initialize and connect to the signaling server
    */
   async init(): Promise<void> {
+    // In Node, WebRTC (werift) and WebSocket are installed as the browser globals first; a clear error
+    // if there is none, rather than "RTCPeerConnection is not defined" later (spec/mesh.md §9).
+    await ensureNodeWebRtc();
     const signalingCandidates = Array.from(new Set(
       this.config.signalingServers.map((url) => this.normalizeSignalingUrl(url))
     ));

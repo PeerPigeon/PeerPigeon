@@ -61,6 +61,7 @@ __export(index_exports, {
   discoverClosestSignalingServer: () => discoverClosestSignalingServer,
   discoverClosestSignalingServers: () => discoverClosestSignalingServers,
   discoverSignalingRelays: () => discoverSignalingRelays,
+  ensureNodeWebRtc: () => ensureNodeWebRtc,
   grantText: () => grantText,
   isHealthy: () => isHealthy,
   isMeshSignalPayload: () => isMeshSignalPayload,
@@ -7857,6 +7858,68 @@ var PeerPigeonStorage = class {
   }
 };
 
+// src/node-webrtc.ts
+var WEBRTC_GLOBALS = [
+  "RTCCertificate",
+  "RTCDataChannel",
+  "RTCDataChannelEvent",
+  "RTCDtlsTransport",
+  "RTCError",
+  "RTCIceCandidate",
+  "RTCIceTransport",
+  "RTCPeerConnection",
+  "RTCPeerConnectionIceEvent",
+  "RTCSctpTransport",
+  "RTCSessionDescription"
+];
+var isNode = () => {
+  const p = globalThis.process;
+  return typeof p?.versions?.node === "string" && typeof globalThis.window === "undefined";
+};
+var importByName = (name) => import(
+  /* @vite-ignore */
+  /* webpackIgnore: true */
+  name
+);
+var installing = null;
+function ensureNodeWebRtc(options = {}) {
+  if (!options.force && installing) return installing;
+  const run = install(options.importModule ?? importByName, options.force === true);
+  if (!options.force) installing = run.catch((error) => {
+    installing = null;
+    throw error;
+  });
+  return options.force ? run : installing;
+}
+async function install(importModule, forced) {
+  if (!forced && !isNode()) return;
+  const g = globalThis;
+  if (typeof g.WebSocket !== "function") {
+    try {
+      g.WebSocket = (await importModule("ws")).WebSocket;
+    } catch {
+      throw new Error("PeerPigeon needs WebSocket. This Node has none (it comes with Node 22 and later): use Node 22+, or run `npm install ws`.");
+    }
+  }
+  if (typeof g.RTCPeerConnection === "function") return;
+  let werift;
+  try {
+    werift = await importModule("werift");
+  } catch {
+    throw new Error(
+      "PeerPigeon needs WebRTC, and this Node has none. Install werift next to peerpigeon: `npm install werift` (or set globalThis.RTCPeerConnection to another WebRTC implementation before starting)."
+    );
+  }
+  if (typeof werift.RTCPeerConnection !== "function") throw new Error("PeerPigeon: werift loaded without RTCPeerConnection");
+  for (const name of WEBRTC_GLOBALS) if (g[name] === void 0 && werift[name] !== void 0) g[name] = werift[name];
+  const Base = werift.RTCPeerConnection;
+  g.RTCPeerConnection = class PeerPigeonNodePeerConnection extends Base {
+    constructor(config = {}) {
+      super({ ...config, iceCandidatePoolSize: 0 });
+    }
+  };
+}
+
 // src/crypto.ts
 var import_unsea4 = require("unsea");
 var import_client2 = require("freertc/client");
@@ -11444,6 +11507,7 @@ var PartialMesh = class {
    * Initialize and connect to the signaling server
    */
   async init() {
+    await ensureNodeWebRtc();
     const signalingCandidates = Array.from(new Set(
       this.config.signalingServers.map((url) => this.normalizeSignalingUrl(url))
     ));
@@ -13755,6 +13819,7 @@ var index_default = PartialMesh;
   discoverClosestSignalingServer,
   discoverClosestSignalingServers,
   discoverSignalingRelays,
+  ensureNodeWebRtc,
   grantText,
   isHealthy,
   isMeshSignalPayload,
