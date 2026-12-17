@@ -5,6 +5,9 @@
   "type": "module",
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
+  "bin": {
+    "peerpigeon": "bin/peerpigeon.mjs"
+  },
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
@@ -16,6 +19,7 @@
   },
   "files": [
     "dist",
+    "bin/",
     "README.md"
   ],
   "scripts": {

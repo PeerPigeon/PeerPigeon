@@ -23,6 +23,14 @@ const isNode = (): boolean => {
 const importByName: Importer = (name) => import(/* @vite-ignore */ /* webpackIgnore: true */ name);
 
 let installing: Promise<void> | null = null;
+let installedWerift = false;
+
+/** Where this runtime's WebRTC came from (for diagnose(), spec/mesh.md §10). */
+export function webRtcSource(): 'browser' | 'werift' | 'app' | 'none' {
+  if (typeof (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection !== 'function') return 'none';
+  if (installedWerift) return 'werift';
+  return isNode() ? 'app' : 'browser';
+}
 
 /** Make WebRTC (and WebSocket) available in Node; a no-op in a browser or when they are already there. */
 export function ensureNodeWebRtc(options: { importModule?: Importer; force?: boolean } = {}): Promise<void> {
@@ -59,6 +67,7 @@ async function install(importModule: Importer, forced: boolean): Promise<void> {
   // werift refuses a candidate pool ("iceCandidatePoolSize > 0 is not supported"), which PeerPigeon asks
   // for: without this no connection ever opens. PigeonFS does the same.
   const Base = werift.RTCPeerConnection as new (config?: Record<string, unknown>) => object;
+  installedWerift = true;
   g.RTCPeerConnection = class PeerPigeonNodePeerConnection extends Base {
     constructor(config: Record<string, unknown> = {}) {
       super({ ...config, iceCandidatePoolSize: 0 });

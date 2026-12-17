@@ -11,6 +11,8 @@ Relays only introduce peers. After that, everything goes straight between them.
 - [What it does](#what-it-does)
 - [Installation](#installation)
 - [Quick start](#quick-start)
+- [Running in Node](#running-in-node)
+- [When it doesn't connect](#when-it-doesnt-connect)
 - [The node](#the-node)
 - [Storage](#storage)
 - [How it works](#how-it-works)
@@ -71,6 +73,33 @@ FREERTC_FEDERATION=off npx freertc dev
 
 and use `signalingServer: 'ws://127.0.0.1:8788/ws'`.
 
+## Running in Node
+
+The same code runs in Node 22 and later with no setup. A browser has WebRTC built in; Node doesn't, so
+in Node PeerPigeon loads [werift](https://github.com/shinyoshiaki/werift-webrtc), which is installed with
+it, and puts it where a browser's WebRTC would be. If werift is missing (installed with
+`--omit=optional`, say), `start()` says so and names it: `npm install werift`. To use another WebRTC
+implementation, set `globalThis.RTCPeerConnection` before `start()`; PeerPigeon keeps it.
+
+## When it doesn't connect
+
+```
+npx peerpigeon self-test
+```
+
+starts a relay on your machine (federation off: nothing leaves it), runs two nodes, and checks that they
+link, that a broadcast and an encrypted direct message arrive, that a record replicates, and that a node
+leaving is noticed.
+
+```
+npx peerpigeon doctor
+```
+
+starts one node (on `wss://peer.ooo/ws`, or `--relay <url>`) and prints what it has and what is wrong:
+WebRTC, the relay, whether a public address can be found (STUN), encryption and peers. In code, the
+same report is `await node.diagnose()`. Both take `--json`. The report holds no IP address and no key,
+so it can be pasted into a chat or an issue.
+
 ## The node
 
 | Option | What it does |
@@ -89,6 +118,7 @@ and use `signalingServer: 'ws://127.0.0.1:8788/ws'`.
 | `broadcastEncrypted(text)`, `sendEncryptedDirect(peerId, text)` | The same, encrypted |
 | `getConnectedPeers()`, `getGlobalPeers()` | The peers linked to this one, and all known in the room |
 | `openStorage(sessionId, { owner })` | Another storage room, for example one only a single key may write |
+| `diagnose()` | What this node has and where it is stuck, as one report ([above](#when-it-doesnt-connect)) |
 
 Events, with `node.on(event, handler)`: `ready`, `peerConnected`, `peerDisconnected`, `message`,
 `keyDiscovered`, `graphChanged`, `deliveryComplete`, `error`, and more.

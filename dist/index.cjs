@@ -55,6 +55,7 @@ __export(index_exports, {
   StorageServerLink: () => StorageServerLink,
   appListing: () => appListing,
   blobAddress: () => blobAddress,
+  checkIce: () => checkIce,
   chooseRelays: () => chooseRelays,
   default: () => index_default,
   directRelaySupported: () => directRelaySupported,
@@ -83,7 +84,9 @@ __export(index_exports, {
   statsText: () => statsText,
   unpackPoints: () => unpackPoints,
   validRoom: () => validRoom,
-  visitorOf: () => visitorOf
+  visitorOf: () => visitorOf,
+  webRtcSource: () => webRtcSource,
+  withoutAddresses: () => withoutAddresses
 });
 module.exports = __toCommonJS(index_exports);
 var import_client3 = require("freertc/client");
@@ -7882,6 +7885,12 @@ var importByName = (name) => import(
   name
 );
 var installing = null;
+var installedWerift = false;
+function webRtcSource() {
+  if (typeof globalThis.RTCPeerConnection !== "function") return "none";
+  if (installedWerift) return "werift";
+  return isNode() ? "app" : "browser";
+}
 function ensureNodeWebRtc(options = {}) {
   if (!options.force && installing) return installing;
   const run = install(options.importModule ?? importByName, options.force === true);
@@ -7913,10 +7922,106 @@ async function install(importModule, forced) {
   if (typeof werift.RTCPeerConnection !== "function") throw new Error("PeerPigeon: werift loaded without RTCPeerConnection");
   for (const name of WEBRTC_GLOBALS) if (g[name] === void 0 && werift[name] !== void 0) g[name] = werift[name];
   const Base = werift.RTCPeerConnection;
+  installedWerift = true;
   g.RTCPeerConnection = class PeerPigeonNodePeerConnection extends Base {
     constructor(config = {}) {
       super({ ...config, iceCandidatePoolSize: 0 });
     }
+  };
+}
+
+// src/diagnose.ts
+var DEFAULT_STUN = [{ urls: "stun:stun.l.google.com:19302" }, { urls: "stun:stun1.l.google.com:19302" }];
+var IPV4 = /\b\d{1,3}(?:\.\d{1,3}){3}\b/g;
+var IPV6_HOST = /\[[0-9a-f:.]+\]/gi;
+function withoutAddresses(text) {
+  return String(text || "").replace(IPV6_HOST, "[address]").replace(IPV4, "<address>");
+}
+function runtime() {
+  const p = globalThis.process;
+  if (typeof globalThis.window !== "undefined") {
+    return { environment: "browser", version: globalThis.navigator?.userAgent ?? null };
+  }
+  if (typeof p?.versions?.node === "string") return { environment: "node", version: p.versions.node };
+  return { environment: "other", version: null };
+}
+async function checkIce(iceServers, timeoutMs = 5e3) {
+  const candidates = { host: 0, srflx: 0, prflx: 0, relay: 0 };
+  const started = Date.now();
+  const Pc = globalThis.RTCPeerConnection;
+  if (typeof Pc !== "function") return { checked: false, candidates, ms: 0, timedOut: false, error: "no WebRTC" };
+  let pc = null;
+  let timedOut = false;
+  try {
+    pc = new Pc({ iceServers: iceServers ?? DEFAULT_STUN });
+    const done = new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        timedOut = true;
+        resolve();
+      }, timeoutMs);
+      timer.unref?.();
+      pc.addEventListener("icecandidate", (event) => {
+        const line = event.candidate?.candidate ?? "";
+        if (!event.candidate || !line) {
+          clearTimeout(timer);
+          resolve();
+          return;
+        }
+        const kind = / typ (host|srflx|prflx|relay)\b/.exec(line)?.[1];
+        if (kind) candidates[kind] += 1;
+      });
+      pc.addEventListener("icegatheringstatechange", () => {
+        if (pc.iceGatheringState === "complete") {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+    });
+    pc.createDataChannel("peerpigeon-diagnose");
+    const gather = (async () => {
+      await pc.setLocalDescription(await pc.createOffer());
+      await done;
+    })();
+    gather.catch(() => {
+    });
+    await Promise.race([gather, done]);
+    return { checked: true, candidates, ms: Date.now() - started, timedOut, error: null };
+  } catch (error) {
+    return { checked: true, candidates, ms: Date.now() - started, timedOut, error: withoutAddresses(String(error?.message ?? error)) };
+  } finally {
+    try {
+      pc?.close();
+    } catch {
+    }
+  }
+}
+async function buildDiagnosis(input, options = {}) {
+  const g = globalThis;
+  const webrtcAvailable = typeof g.RTCPeerConnection === "function";
+  const ice = options.ice === false || !webrtcAvailable ? { checked: false, candidates: { host: 0, srflx: 0, prflx: 0, relay: 0 }, ms: 0, timedOut: false, error: null } : await checkIce(input.iceServers, options.iceTimeoutMs ?? 5e3);
+  const problems = [];
+  if (!input.started) problems.push("The node has not been started: call start() first.");
+  if (!webrtcAvailable) problems.push("No WebRTC here. In Node, install werift (npm install werift); in a browser, use one with WebRTC.");
+  if (typeof g.WebSocket !== "function") problems.push("No WebSocket here: use Node 22 or later, or install ws.");
+  if (input.started && !input.relayUrl) problems.push("No relay: check signalingServer, or that a relay answers.");
+  else if (input.started && !input.relayConnected && !input.relayPaused) problems.push(`Not connected to the relay ${withoutAddresses(input.relayName || input.relayUrl)}: it may be down or unreachable from here.`);
+  if (ice.checked && ice.error) problems.push(`WebRTC could not gather connection candidates: ${ice.error}.`);
+  else if (ice.checked && ice.candidates.host + ice.candidates.srflx + ice.candidates.prflx + ice.candidates.relay === 0) problems.push("WebRTC gathered no connection candidates: this network may block it.");
+  else if (ice.checked && ice.candidates.srflx === 0 && ice.candidates.relay === 0 && options.ice !== false) problems.push("No public address was found (no STUN answer): peers on other networks may not be able to connect. Peers on this network still can.");
+  if (input.cryptoEnabled && !input.cryptoReady) problems.push("Encryption is on but its keys are not ready yet.");
+  if (input.started && input.relayConnected && input.discovered.length > 0 && input.connected.length === 0) problems.push(`${input.discovered.length} peer(s) found through the relay, none connected: WebRTC between them is failing (firewall or network).`);
+  return {
+    ok: problems.length === 0,
+    at: (/* @__PURE__ */ new Date()).toISOString(),
+    runtime: runtime(),
+    webrtc: { available: webrtcAvailable, source: webRtcSource() },
+    websocket: { available: typeof g.WebSocket === "function" },
+    relay: { url: withoutAddresses(input.relayUrl), name: withoutAddresses(input.relayName), connected: input.relayConnected, paused: input.relayPaused },
+    ice,
+    encryption: { enabled: input.cryptoEnabled, ready: input.cryptoReady },
+    storage: { enabled: input.storageEnabled },
+    peers: { id: input.peerId, discovered: input.discovered.length, connected: input.connected.length, connectedIds: input.connected.slice() },
+    problems
   };
 }
 
@@ -13296,6 +13401,41 @@ var PeerPigeonNode = class _PeerPigeonNode {
     return relayDisplayName(this.currentRelay());
   }
   /**
+   * One report of what this node has and where it is stuck: runtime, WebRTC, the relay, an ICE check,
+   * encryption, storage and peers, with `problems` in plain sentences (spec/mesh.md §10). Never rejects.
+   * Safe to paste anywhere: it holds no IP address and no key.
+   */
+  async diagnose(options = {}) {
+    const client = this.mesh.signalingClient;
+    let cryptoReady = false;
+    try {
+      cryptoReady = !!this.crypto && !!this.crypto.getKeyPair()?.pub;
+    } catch {
+      cryptoReady = false;
+    }
+    const safe = (fn, fallback) => {
+      try {
+        return fn();
+      } catch {
+        return fallback;
+      }
+    };
+    return buildDiagnosis({
+      relayUrl: safe(() => this.currentRelay(), ""),
+      relayName: safe(() => this.currentRelayName(), ""),
+      relayConnected: safe(() => !!client?.isConnected?.(), false),
+      relayPaused: this.relayPausedNow,
+      cryptoEnabled: !!this.crypto,
+      cryptoReady,
+      storageEnabled: !!this.storage,
+      peerId: safe(() => this.getClientId(), null),
+      discovered: safe(() => this.getDiscoveredPeers(), []),
+      connected: safe(() => this.getConnectedPeers(), []),
+      iceServers: safe(() => this.mesh.getConfig().iceServers ?? null, null),
+      started: this.started
+    }, options);
+  }
+  /**
    * A storage room of its own (one person's records, say: name it after their key), kept on the
    * same storage servers as this node's room. Listing it reads only what is in it, however much
    * the node's room holds. Only the servers keep it: the mesh does not sync it.
@@ -13814,6 +13954,7 @@ var index_default = PartialMesh;
   StorageServerLink,
   appListing,
   blobAddress,
+  checkIce,
   chooseRelays,
   directRelaySupported,
   discoverClosestSignalingServer,
@@ -13841,5 +13982,7 @@ var index_default = PartialMesh;
   statsText,
   unpackPoints,
   validRoom,
-  visitorOf
+  visitorOf,
+  webRtcSource,
+  withoutAddresses
 });

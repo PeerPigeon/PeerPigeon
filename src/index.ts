@@ -31,7 +31,9 @@ import { StorageServerLink, StorageServer, STORAGE_SERVER_NETWORK, STORAGE_SERVE
 export { StorageServerLink, StorageServer, MemoryServerRecordStore, MemoryBlobCache, IndexedDbBlobCache, BLOB_SWARM_TYPE, STORAGE_SERVER_NETWORK, STORAGE_SERVER_ROOM, STORAGE_SERVER_ROLE, STORAGE_REPLICAS, MAX_BLOB_BYTES, sealBlob, openBlob, blobAddress, ownedRoomOf, validRoom, statsText, grantText, revokeText, visitorOf } from './storage-servers.js';
 export type { ServerRecord, ServerRecordStore, StorageServerStats, StorageServerOptions, StatsPass, RoomNow } from './storage-servers.js';
 export { RoomStats, MemoryRoomStatsStore, packPoints, unpackPoints } from './room-stats.js';
-export { ensureNodeWebRtc } from './node-webrtc.js';
+export { ensureNodeWebRtc, webRtcSource } from './node-webrtc.js';
+export { checkIce, withoutAddresses } from './diagnose.js';
+export type { PeerPigeonDiagnosis, IceKind } from './diagnose.js';
 export type { RoomStatsStore, RoomHistory, RoomStatsPoint, MinuteSample, HourSummary, DaySummary } from './room-stats.js';
 import type { StorageOptions } from './storage.js';
 import { PeerPigeonCryptoProtocol } from './crypto.js';
@@ -43,6 +45,7 @@ export { PeerPigeonPages, pagesWords, pagesTerm, type PagesOptions, type PagesRa
 import { PeerPigeonPages, type PagesOptions } from './pages.js';
 import { FileShares } from './files.js';
 import { ensureNodeWebRtc } from './node-webrtc.js';
+import { buildDiagnosis, type PeerPigeonDiagnosis } from './diagnose.js';
 import type {
   PeerPigeonCryptoOptions,
   PeerPigeonKeyPair,
@@ -4349,6 +4352,32 @@ export class PeerPigeonNode {
   /** The relay this node uses, as a person reads it (a direct relay by its name). */
   currentRelayName(): string {
     return relayDisplayName(this.currentRelay());
+  }
+
+  /**
+   * One report of what this node has and where it is stuck: runtime, WebRTC, the relay, an ICE check,
+   * encryption, storage and peers, with `problems` in plain sentences (spec/mesh.md §10). Never rejects.
+   * Safe to paste anywhere: it holds no IP address and no key.
+   */
+  async diagnose(options: { ice?: boolean; iceTimeoutMs?: number } = {}): Promise<PeerPigeonDiagnosis> {
+    const client = (this.mesh as unknown as { signalingClient?: { isConnected?: () => boolean } }).signalingClient;
+    let cryptoReady = false;
+    try { cryptoReady = !!this.crypto && !!this.crypto.getKeyPair()?.pub; } catch { cryptoReady = false; }
+    const safe = <T>(fn: () => T, fallback: T): T => { try { return fn(); } catch { return fallback; } };
+    return buildDiagnosis({
+      relayUrl: safe(() => this.currentRelay(), ''),
+      relayName: safe(() => this.currentRelayName(), ''),
+      relayConnected: safe(() => !!client?.isConnected?.(), false),
+      relayPaused: this.relayPausedNow,
+      cryptoEnabled: !!this.crypto,
+      cryptoReady,
+      storageEnabled: !!this.storage,
+      peerId: safe(() => this.getClientId(), null),
+      discovered: safe(() => this.getDiscoveredPeers(), []),
+      connected: safe(() => this.getConnectedPeers(), []),
+      iceServers: safe(() => (this.mesh.getConfig() as { iceServers?: RTCIceServer[] | null }).iceServers ?? null, null),
+      started: this.started,
+    }, options);
   }
 
   /**
