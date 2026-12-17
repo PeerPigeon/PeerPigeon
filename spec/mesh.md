@@ -1,13 +1,13 @@
 # PeerPigeon mesh
 
-**Revision 2** (2026-12-17). Normative. Section numbers are stable: a later revision adds sections or
+**Revision 3** (2026-12-17). Normative. Section numbers are stable: a later revision adds sections or
 words, it does not renumber or reuse them.
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are as in RFC 2119.
 
 This spec covers what a PeerPigeon peer is on the mesh: its identity (§2), what it signs (§3), gossip
 and direct messages (§4), encryption on the mesh (§5), reserved messages (§6), leaving the relays
-(§7) and running in Node (§9). Two specs it builds on are normative and are not repeated here:
+(§7), running in Node (§9) and diagnosis (§10). Two specs it builds on are normative and are not repeated here:
 
 - **PSP**, the Peer Signaling Protocol (draeder/peer-signaling-protocol-specification, rev 3): how
   peers find each other through relays and set up WebRTC.
@@ -164,6 +164,7 @@ mesh MAY still be dialled (signaling over the mesh, PSP).
 | §2.1, §3.1 formats | `tests/mesh-conformance.test.mjs` |
 | §0 | not yet: added with the hybrid identity change |
 | §9 | `tests/node-webrtc.test.mjs` |
+| §10 | `tests/diagnose.test.mjs` |
 
 ---
 
@@ -184,5 +185,25 @@ later with `RTCPeerConnection is not defined`.
 and wire up werift itself (Dec 17, 2026). werift is an optional dependency: it is installed with
 PeerPigeon in Node, and a browser build never loads it.
 
+## §10 Diagnosis
+
+§10.1 `PeerPigeonNode.diagnose()` MUST resolve, never reject, with one report of: the runtime, whether
+WebRTC and WebSocket are available and where WebRTC came from, the relay and whether it is connected, an
+ICE check (the kinds of candidate gathered and how long it took), whether encryption is ready, whether
+storage is on, the peers discovered and connected, and `problems`: plain sentences, empty when nothing
+is wrong. `ok` is true exactly when `problems` is empty.
+
+§10.2 The report MUST NOT contain an IP address or any key (public or secret): it is meant to be pasted
+into a chat or a bug report. ICE candidates are counted by kind (host, srflx, prflx, relay), never listed.
+Peers are given by peer id.
+
+§10.3 The ICE check MUST give up after its timeout (default 5 s) and close what it opened. With
+`{ ice: false }` it is not run.
+
+*Note:* the same AI agent found that when a connection stalled, finding out why took trial and error
+(Dec 17, 2026). `npx peerpigeon doctor` prints this report; `npx peerpigeon self-test` runs two nodes on a
+local relay and checks linking, messages, encryption, storage and disconnects.
+
 ### Revisions
 - Revision 2 (2026-12-17): §9 added (WebRTC in Node without setup).
+- Revision 3 (2026-12-17): §10 added (diagnosis).
