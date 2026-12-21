@@ -1324,10 +1324,13 @@ export class PeerPigeonStorage {
   private pagesRoom(): PagesRoom {
     const read = async (): Promise<{ value: unknown } | null> => {
       if (!this.servers || !this.serverIds) return null;
+      // pages.md §6.9: no root read (none there, or no answer just now) is read as a new, empty pages store,
+      // so it must leave no seen marks behind either: marks kept from an earlier read would have a fold
+      // write only what came after them over the empty store, and every reader would then miss the rest.
       const rec = await this.servers.get(this.serverIds.room, (await this.pagesSlot()).slot);
-      if (!rec) return null;
+      if (!rec) { this.pagesSeen = {}; return null; }
       const payload = await this.decryptSyncEnvelope(rec.blob as CipherPayload) as { __ppType?: string; root?: unknown; seen?: Record<string, number> } | null;
-      if (!payload || payload.__ppType !== 'pp-storage-pages-v1') return null;
+      if (!payload || payload.__ppType !== 'pp-storage-pages-v1') { this.pagesSeen = {}; return null; }
       this.pagesSeen = payload.seen && typeof payload.seen === 'object' ? payload.seen : {};
       return { value: payload.root };
     };

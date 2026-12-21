@@ -6514,9 +6514,15 @@ var PeerPigeonStorage = class {
     const read = async () => {
       if (!this.servers || !this.serverIds) return null;
       const rec = await this.servers.get(this.serverIds.room, (await this.pagesSlot()).slot);
-      if (!rec) return null;
+      if (!rec) {
+        this.pagesSeen = {};
+        return null;
+      }
       const payload = await this.decryptSyncEnvelope(rec.blob);
-      if (!payload || payload.__ppType !== "pp-storage-pages-v1") return null;
+      if (!payload || payload.__ppType !== "pp-storage-pages-v1") {
+        this.pagesSeen = {};
+        return null;
+      }
       this.pagesSeen = payload.seen && typeof payload.seen === "object" ? payload.seen : {};
       return { value: payload.root };
     };

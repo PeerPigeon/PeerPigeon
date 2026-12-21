@@ -332,3 +332,34 @@ test("a room pages store's pages expire unless renewed; files never do; a room w
   for (const p of [a, b, c]) { await p.storage.close(); await p.link.close(); }
   await s.close();
 });
+
+test('§6.9 a fold after the pages store\'s root could not be read leaves out no record (Jot notes, Dec 20)', async () => {
+  // Dan's notes: the pages store held 5 of 18 cards, marked as covering the rest, so a new device saw 5.
+  // A peer that had read the root once (and kept its seen marks) read it again when the servers didn't
+  // answer for it: taken as a new, empty pages store, its fold wrote only the records since the old marks
+  // over it. A root that can't be read must leave no marks behind, so the fold takes every record.
+  const scope = makeScope();
+  await server(scope, '1');
+  const a = await peer(scope, 'a');
+  await settle();
+  for (let i = 0; i < 20; i++) await a.storage.put('public', `c/${String(i).padStart(2, '0')}`, { i });
+  await settle(50);
+  assert.equal(await a.storage.fold(true), 20);
+  await a.storage.put('public', 'c/new', { i: 'new' });
+  await settle(50);
+  // The root's read gets no answer this once (a server slow to answer, a link just dropped).
+  const get = a.link.get.bind(a.link);
+  let missRoot = true;
+  a.link.get = async (room, slot) => (missRoot ? null : get(room, slot));
+  a.storage['pagesReadAt'] = 0;
+  await a.storage.fold(true);
+  missRoot = false;
+  a.link.get = get;
+  await settle(50);
+
+  const c = await peer(scope, 'c');
+  await settle();
+  const seen = await c.storage.list('public');
+  assert.equal(seen.length, 21, `a new device lists every record: ${keys(seen).join(' ')}`);
+  for (const p of [a, c]) { await p.storage.close(); await p.link.close(); }
+});

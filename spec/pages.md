@@ -1,10 +1,13 @@
 # PeerPigeon pages
 
-**Revision 2** (2026-12-13). Normative. Section numbers are stable: a later revision adds sections or
+**Revision 3** (2026-12-20). Normative. Section numbers are stable: a later revision adds sections or
 words, it does not renumber or reuse them.
 
 Changelog:
 
+- Revision 3 (2026-12-20): §6.9 added. A root that could not be read was taken as a new, empty pages
+  store while the reader kept the `seen` of an earlier read, so its fold wrote only the newer records over
+  it, and every new reader then missed the rest (a Jot workspace: 5 of 18 cards). Nothing on the wire changes.
 - Revision 2 (2026-12-13): §6.8 added, how a node finds its own records to write again (§6.4): from a
   list it keeps of what it wrote, never by listing every record of the room. Listing the room each hour,
   and on a page's first fold, filled the link to the server and held up every other ask behind it.
@@ -162,6 +165,11 @@ answer for is not written. A node SHOULD add to the list, once, the records of i
 Note (not normative): a record written only by a device that is gone is not written again this way; it
 stays on the servers and is read from them as any record not in the pages store.
 
+§6.9 A node that reads no root (none on the servers, or no answer, or one it cannot open) MUST take the
+pages store as new and empty AND MUST forget the `seen` of any earlier read: it lists the room from all the
+servers' records (§6.5), and its next fold (§6.4) folds them all. It MUST NOT fold with `seen` kept from a
+root it no longer has.
+
 ---
 
 ## §7 Tests
@@ -171,4 +179,5 @@ stays on the servers and is read from them as any record not in the pages store.
 | §1, §2, §3, §4 | `tests/pages.test.mjs` |
 | §5, §6 | `tests/storage-pages.test.mjs` |
 | §6.8 | `tests/storage-heal.test.mjs` |
+| §6.9 | `tests/storage-pages.test.mjs` ("a fold after the pages store's root could not be read") |
 | §2.2, §2.3, §3.1–§3.4, §4.1, §4.2 formats | `tests/pages-conformance.test.mjs` |
