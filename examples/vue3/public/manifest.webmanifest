@@ -1,6 +1,6 @@
 {
-  "name": "PeerPigeon",
-  "short_name": "PeerPigeon",
+  "name": "PeerPigeon Playground",
+  "short_name": "Playground",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#ffffff",

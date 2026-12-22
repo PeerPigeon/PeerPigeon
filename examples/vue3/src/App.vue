@@ -703,7 +703,7 @@
     </main>
 
     <footer class="foot">
-      <span>PeerPigeon demo</span>
+      <span>PeerPigeon Playground</span>
       <span class="build" :title="build" data-testid="build">{{ build.split(' ')[0] }}</span>
       <a href="https://peerpigeon.io">Built on PeerPigeon</a>
     </footer>

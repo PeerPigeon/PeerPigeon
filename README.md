@@ -174,7 +174,7 @@ npm install
 npm run build
 ```
 
-`dist/` gets the ES module, CommonJS and types. The demo, a room's mesh drawn live
+`dist/` gets the ES module, CommonJS and types. The PeerPigeon Playground, a room's mesh drawn live
 ([pigeon.peer.ooo](https://pigeon.peer.ooo)), is in `examples/vue3`:
 
 ```
@@ -184,7 +184,7 @@ npm run example:vue3
 ## Links
 
 [Docs](https://docs.peerpigeon.io) · [peerpigeon.io](https://peerpigeon.io) · [peer.ooo](https://peer.ooo) ·
-[Demo](https://pigeon.peer.ooo) · [npm](https://www.npmjs.com/package/peerpigeon) ·
+[Playground](https://pigeon.peer.ooo) · [npm](https://www.npmjs.com/package/peerpigeon) ·
 [Issues](https://github.com/PeerPigeon/PeerPigeon/issues)
 
 ## License
