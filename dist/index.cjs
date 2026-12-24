@@ -167,6 +167,9 @@ var FreeRTCClientAdapter = class {
     this.waitingForTransportClose = false;
     this.clientGeneration = 0;
     this.activeSignalIndex = 0;
+    // Relays that refused or closed before registering this peer, since it last registered anywhere. The
+    // next listed relay is tried at once for each, until every one has refused (then the usual timing).
+    this.refusedBeforeRegistering = 0;
     this.lifecycleListenersAttached = false;
     this.previousIdentityWithdrawalStarted = false;
     this.previousIdentityWithdrawalHandles = [];
@@ -340,6 +343,16 @@ var FreeRTCClientAdapter = class {
     const signalUrl = this.activeSignalUrl;
     let nextClient = null;
     const isCurrentClient = () => this.clientGeneration === generation && !this.intentionallyDisconnected;
+    let leftThisRelay = false;
+    const leaveIfRefused = () => {
+      if (leftThisRelay || !isCurrentClient() || this.intentionallyDisconnected || this.signalUrls.length < 2 || this.connectedPeers.size > 0 || this.refusedBeforeRegistering >= this.signalUrls.length - 1) return;
+      leftThisRelay = true;
+      this.refusedBeforeRegistering += 1;
+      queueMicrotask(() => {
+        if (!isCurrentClient() || this.intentionallyDisconnected || this.signalingConnected) return;
+        this.advanceToNextRelay(`${signalUrl} refused before registering`);
+      });
+    };
     nextClient = (0, import_client.createSignalingClient)({
       identity: this.identity,
       identityMode: this.identityMode,
@@ -382,6 +395,7 @@ var FreeRTCClientAdapter = class {
       },
       onRegistered: () => {
         if (!isCurrentClient()) return;
+        this.refusedBeforeRegistering = 0;
         this.emitConnectedIfNeeded(signalUrl);
         this.flushPendingTransportRestoreFailures();
         this.startRecoveryProbe("registration", false);
@@ -422,7 +436,11 @@ var FreeRTCClientAdapter = class {
         this.emitter.emit("signaling:log", {
           message: `[signal] FreeRTC ${normalizedStatus} on ${signalUrl}`
         });
-        if (normalizedStatus === "connected" || normalizedStatus === "connecting" || normalizedStatus === "error") return;
+        if (normalizedStatus === "connected" || normalizedStatus === "connecting") return;
+        if (normalizedStatus === "error") {
+          if (!this.signalingConnected) leaveIfRefused();
+          return;
+        }
         if (!normalizedStatus.startsWith("disconnected")) return;
         const wasConnected = this.signalingConnected;
         this.signalingConnected = false;
@@ -434,6 +452,7 @@ var FreeRTCClientAdapter = class {
         if (wasConnected && !this.intentionallyDisconnected) {
           this.emitter.emit("disconnected");
         }
+        if (!wasConnected) leaveIfRefused();
       }
     });
     this.client = nextClient;
@@ -862,6 +881,25 @@ var FreeRTCClientAdapter = class {
   clearRecoveryProbeTimer() {
     if (this.recoveryProbeTimer) clearTimeout(this.recoveryProbeTimer);
     this.recoveryProbeTimer = null;
+  }
+  /** Leave this relay for the next listed one now (it refused before registering this peer). */
+  advanceToNextRelay(reason) {
+    if (this.signalUrls.length < 2 || this.connectedPeers.size > 0) return;
+    const previousSignalUrl = this.activeSignalUrl;
+    const staleClient = this.client;
+    this.clientGeneration += 1;
+    this.client = null;
+    this.clearRecoveryProbeTimer();
+    this.activeSignalIndex = (this.activeSignalIndex + 1) % this.signalUrls.length;
+    this.recyclingSignalingTransport = false;
+    this.waitingForTransportClose = false;
+    try {
+      staleClient?.disconnect?.();
+    } catch {
+    }
+    this.emitter.emit("signaling:log", { message: `[signal] ${reason}; trying ${this.activeSignalUrl}` });
+    this.emitter.emit("relay:failed", { signalUrl: previousSignalUrl, reason });
+    this.connect();
   }
   startRecoveryProbe(reason, recycleOnTimeout) {
     this.clearRecoveryProbeTimer();

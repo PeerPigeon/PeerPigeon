@@ -147,6 +147,9 @@ export class FreeRTCClientAdapter {
   private waitingForTransportClose = false;
   private clientGeneration = 0;
   private activeSignalIndex = 0;
+  // Relays that refused or closed before registering this peer, since it last registered anywhere. The
+  // next listed relay is tried at once for each, until every one has refused (then the usual timing).
+  private refusedBeforeRegistering = 0;
   private lifecycleListenersAttached = false;
   private previousIdentityWithdrawalStarted = false;
   private previousIdentityWithdrawalHandles: Array<{ close(): void }> = [];
@@ -367,6 +370,22 @@ export class FreeRTCClientAdapter {
     const isCurrentClient = (): boolean => (
       this.clientGeneration === generation && !this.intentionallyDisconnected
     );
+    // A relay that refused or closed before registering this peer (Cloudflare's daily limit answers 429; a
+    // direct address that can't be reached closes): try the next listed relay now, not after
+    // RECOVERY_PROBE_TIMEOUT_MS. Dec 24, 2026: two such waits put 26 s before a page reached the relay
+    // that answered. Once every listed relay has refused, the usual timing applies, so refusing relays
+    // aren't asked again and again. Once per attempt: the error and the close of one refusal count once.
+    let leftThisRelay = false;
+    const leaveIfRefused = () => {
+      if (leftThisRelay || !isCurrentClient() || this.intentionallyDisconnected || this.signalUrls.length < 2
+        || this.connectedPeers.size > 0 || this.refusedBeforeRegistering >= this.signalUrls.length - 1) return;
+      leftThisRelay = true;
+      this.refusedBeforeRegistering += 1;
+      queueMicrotask(() => {
+        if (!isCurrentClient() || this.intentionallyDisconnected || this.signalingConnected) return;
+        this.advanceToNextRelay(`${signalUrl} refused before registering`);
+      });
+    };
     nextClient = createSignalingClient({
       identity: this.identity,
       identityMode: this.identityMode,
@@ -409,6 +428,7 @@ export class FreeRTCClientAdapter {
       },
       onRegistered: () => {
         if (!isCurrentClient()) return;
+        this.refusedBeforeRegistering = 0;
         this.emitConnectedIfNeeded(signalUrl);
         // The relay can accept offers as soon as registration is acknowledged;
         // do not wait for a later discovery snapshot to release replacement dials.
@@ -451,7 +471,13 @@ export class FreeRTCClientAdapter {
         this.emitter.emit('signaling:log', {
           message: `[signal] FreeRTC ${normalizedStatus} on ${signalUrl}`,
         });
-        if (normalizedStatus === 'connected' || normalizedStatus === 'connecting' || normalizedStatus === 'error') return;
+        if (normalizedStatus === 'connected' || normalizedStatus === 'connecting') return;
+        // Before this page registers, an error means the relay refused it. A browser reports the close
+        // right after; Node's WebSocket can report it seconds later, so the error is enough to move on.
+        if (normalizedStatus === 'error') {
+          if (!this.signalingConnected) leaveIfRefused();
+          return;
+        }
         if (!normalizedStatus.startsWith('disconnected')) return;
         const wasConnected = this.signalingConnected;
         this.signalingConnected = false;
@@ -463,6 +489,12 @@ export class FreeRTCClientAdapter {
         if (wasConnected && !this.intentionallyDisconnected) {
           this.emitter.emit('disconnected');
         }
+        // A relay that refused or closed before registering this peer (Cloudflare's daily limit answers
+        // 429; a direct address that can't be reached closes): try the next listed relay now, not after
+        // RECOVERY_PROBE_TIMEOUT_MS. Dec 24: two such waits put 26 s before a page reached the relay that
+        // answered. Once every listed relay has refused, the usual timing applies, so refusing relays
+        // aren't asked again and again.
+        if (!wasConnected) leaveIfRefused();
       }
     });
 
@@ -975,6 +1007,23 @@ export class FreeRTCClientAdapter {
   private clearRecoveryProbeTimer(): void {
     if (this.recoveryProbeTimer) clearTimeout(this.recoveryProbeTimer);
     this.recoveryProbeTimer = null;
+  }
+
+  /** Leave this relay for the next listed one now (it refused before registering this peer). */
+  private advanceToNextRelay(reason: string): void {
+    if (this.signalUrls.length < 2 || this.connectedPeers.size > 0) return;
+    const previousSignalUrl = this.activeSignalUrl;
+    const staleClient = this.client;
+    this.clientGeneration += 1;
+    this.client = null;
+    this.clearRecoveryProbeTimer();
+    this.activeSignalIndex = (this.activeSignalIndex + 1) % this.signalUrls.length;
+    this.recyclingSignalingTransport = false;
+    this.waitingForTransportClose = false;
+    try { staleClient?.disconnect?.(); } catch { /* best effort */ }
+    this.emitter.emit('signaling:log', { message: `[signal] ${reason}; trying ${this.activeSignalUrl}` });
+    this.emitter.emit('relay:failed', { signalUrl: previousSignalUrl, reason });
+    this.connect();
   }
 
   private startRecoveryProbe(reason: string, recycleOnTimeout: boolean): void {
