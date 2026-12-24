@@ -84,6 +84,9 @@ const BRIDGE_DIAL_INTERVAL_MS = 5_000;
 
 export const DEFAULT_SIGNALING_SERVERS = Object.freeze([
   'wss://peer.ooo/ws',
+  // A local relay (FreeRTC spec §13: reachable through its own open port, no tunnel), federated with the
+  // cloud ones: pages still find peers when the cloud relays are out of requests (Dan, Dec 24).
+  'wss://ef0d4c0a988ec0d2.decentralize.ooo:8443/ws',
   'wss://decentralize.ooo/ws',
   'wss://freertc-worker-dev.draeder.workers.dev/ws',
   'wss://oooooooooooooooooooooooooooo.ooo/ws',
