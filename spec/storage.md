@@ -1,9 +1,16 @@
 # PeerPigeon storage
 
-**Revision 5** (2026-12-13). Normative. Section numbers are stable: a later revision adds sections or
+**Revision 6** (2026-12-23). Normative. Section numbers are stable: a later revision adds sections or
 words, it does not renumber or reuse them.
 
 Changelog:
+
+- Revision 6 (2026-12-23): §16 added. A device keeps its own records, and a room opened with `openStorage`
+  syncs between the devices that have it open, as the node's own room always did (§6). Until now a room
+  was kept only by its storage servers: a device that had every record of it could not give them to
+  another device, so with the servers down a new device (a fresh PigeonOS install) found nothing. And
+  with servers up, a device dropped its own copy of what it wrote unless the app kept that prefix. On the
+  wire, a room's sync messages now travel on the mesh, in the §6.3 envelope keyed by that room's name.
 
 - Revision 5 (2026-12-13): §15.4 and §15.5 added. A server put every part of a long listing into the link at
   once (up to the link's 1 MiB send buffer), so any other answer to that peer (a name check, a save) waited
@@ -27,7 +34,7 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are as in RFC 2119.
 
 This spec covers the storage a PeerPigeon node keeps for a room: the record spaces and who may write
 them (§2), signed changes (§3), versions and conflicts (§4), deletes (§5), the mesh sync messages and
-their encryption (§6), the storage servers that keep a room's records while nobody is in it (§7–§10),
+their encryption (§6), what a device keeps and the sync of rooms between devices (§16), the storage servers that keep a room's records while nobody is in it (§7–§10),
 and the directory where an app may list itself (§13).
 A room's pages store (folding records into pages) is in `pages.md`; files and blobs shared by hash are in
 `files.md`. The code is `src/storage.ts` (the node) and `src/storage-servers.ts` (the servers).
@@ -307,6 +314,7 @@ and on storage servers, which are nodes.
 | §14.1, §14.2, §14.3 | `tests/storage-wait-servers.test.mjs` |
 | §15.1, §15.2, §15.3 | `tests/storage-pull.test.mjs` |
 | §15.4, §15.5 | `tests/storage-server-pace.test.mjs` |
+| §16.1, §16.2, §16.3, §16.4 | `tests/storage-own-data.test.mjs` |
 
 ---
 
@@ -379,4 +387,26 @@ a listing that keeps arriving is not given up on.
 Note (not normative): the rule behind this, set by the maintainer on 2026-12-13, is that every lookup
 and search goes through pages. Write-once records (`frozen`, name claims) are the exception, since a
 folder could leave out the first claim (`pages.md` §6.3); each such exception is reviewed when it comes up.
+
+---
+
+## §16 Devices keep their own data, and rooms sync between them
+
+§16.1 A node MUST keep, in its own store, every record it signed (its signing key is the record's
+`signer`) and every record of an owned room whose owner is its signing key, after the storage servers
+hold them too. `moveToServers` (§7) drops only other writers' records that the node neither replicates
+nor watches. Whoever signs in to an account on a device therefore keeps that account's data there.
+
+§16.2 A room opened with `openStorage` MUST sync on the mesh as the node's own room does: its changes are
+broadcast (§6.1), it sends a digest on each new peer link (§6.2), and it answers asks. Every message goes
+in the §6.3 envelope with that room's name as `sessionId`, so only nodes that have the room open (and its
+secret) read it; a message a room can't decrypt MUST be ignored.
+
+§16.3 A change from the mesh in an owned room MUST be applied only when its verified signer is the room's
+owner, as a server takes it (§7.5) and as a pages entry is read (§15.3). The other checks of §2 and §3
+apply as to any change from a peer.
+
+§16.4 A node that has a room's records MUST give them to another node with that room open over the mesh
+alone, with no storage server linked: a node that replicates a prefix of the room receives every record
+under it from a neighbour that holds them (§6.2).
 
