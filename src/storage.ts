@@ -176,6 +176,8 @@ interface GossipLike {
   off(event: 'messageReceived', callback: GossipMessageListener): void;
   off(event: 'directMessageReceived', callback: GossipDirectListener): void;
   off(event: 'peerConnected', callback: GossipPeerListener): void;
+  /** The peers linked now: a store opened after they linked sends them its digest too (§16.2). */
+  connectedPeers?(): string[];
 }
 
 type PersistedRecord = {
@@ -568,6 +570,10 @@ export class PeerPigeonStorage {
       this.gossip.on('messageReceived', this.onGossipMessageBound);
       this.gossip.on('directMessageReceived', this.onDirectMessageBound);
       this.gossip.on('peerConnected', this.onPeerConnectedBound);
+      // §16.2: a room opened after its peers linked still tells them what it holds.
+      for (const peerId of this.gossip.connectedPeers?.() ?? []) {
+        this.sendDigest(peerId).catch(() => { /* best effort; the peer's own digest still reaches us */ });
+      }
     }
   }
 
@@ -1570,12 +1576,22 @@ export class PeerPigeonStorage {
             record,
           };
           const took = await this.pushToServers(mutation);
-          if (took > 0 && this.moveToServers && !this.usesLocally(space, record.key)) {
+          if (took > 0 && this.moveToServers && !this.usesLocally(space, record.key) && !this.isOwnRecord(record)) {
             await driver.delete(record.pk);
           }
         }
       }
     })().finally(() => { this.migrating = null; }));
+  }
+
+  /**
+   * §16.1: a record this node signed, or any record of an owned room whose owner is this node's signing key
+   * (an account it is signed in to). Kept here even when the servers hold it.
+   */
+  private isOwnRecord(record: PersistedRecord): boolean {
+    const me = this.signingKeys?.pub;
+    if (!me) return false;
+    return record.signer === me || this.owner === me;
   }
 
   /** Whether this node keeps a record here even when servers hold it: one it subscribes to or replicates. */
@@ -1767,6 +1783,11 @@ export class PeerPigeonStorage {
       const signer = await this.verifiedSigner(mutation);
       if (!signer) return false;
       mutation = { ...mutation, actorId: signer };
+    }
+    // §16.3: in an owned room, only the owner's signed changes, from the mesh as from the servers.
+    if (this.owner) {
+      const signer = this.signingKeys ? mutation.actorId : await this.verifiedSigner(mutation);
+      if (signer !== this.owner) return false;
     }
     const existing = await driver.get(pk);
 

@@ -1061,6 +1061,8 @@ declare class GossipProtocol {
     private handleIncomingDirect;
     getCecrConfig(): Readonly<CecrConfigSnapshot>;
     getCecrState(): CecrStateSnapshot;
+    /** The peers linked to this one now (storage rooms opened later send them a digest, storage spec §16.2). */
+    connectedPeers(): string[];
     getStats(): GossipStats;
     cleanup(maxAgeMs?: number): void;
     private pruneRouteLearning;
@@ -1336,6 +1338,8 @@ interface GossipLike {
     off(event: 'messageReceived', callback: GossipMessageListener): void;
     off(event: 'directMessageReceived', callback: GossipDirectListener): void;
     off(event: 'peerConnected', callback: GossipPeerListener): void;
+    /** The peers linked now: a store opened after they linked sends them its digest too (§16.2). */
+    connectedPeers?(): string[];
 }
 declare class PeerPigeonStorage {
     private readonly userId;
@@ -1561,6 +1565,11 @@ declare class PeerPigeonStorage {
      * them, and, once they hold it, what this node does not use is dropped here.
      */
     private migrateToServers;
+    /**
+     * §16.1: a record this node signed, or any record of an owned room whose owner is this node's signing key
+     * (an account it is signed in to). Kept here even when the servers hold it.
+     */
+    private isOwnRecord;
     /** Whether this node keeps a record here even when servers hold it: one it subscribes to or replicates. */
     private usesLocally;
     private applyLocalUpsert;
@@ -3131,7 +3140,8 @@ declare class PeerPigeonNode {
     /**
      * A storage room of its own (one person's records, say: name it after their key), kept on the
      * same storage servers as this node's room. Listing it reads only what is in it, however much
-     * the node's room holds. Only the servers keep it: the mesh does not sync it.
+     * the node's room holds. It syncs on the mesh too, between the nodes that have it open (storage
+     * spec §16.2), so a device that has its records gives them to another with no server up.
      * signingKeys: whose changes these are (an account's, after sign-in); by default this node's.
      * owner: a key, for a room only that key writes to (the storage servers take nothing else in it);
      * writes here must then be signed by it.

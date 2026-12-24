@@ -4383,7 +4383,8 @@ export class PeerPigeonNode {
   /**
    * A storage room of its own (one person's records, say: name it after their key), kept on the
    * same storage servers as this node's room. Listing it reads only what is in it, however much
-   * the node's room holds. Only the servers keep it: the mesh does not sync it.
+   * the node's room holds. It syncs on the mesh too, between the nodes that have it open (storage
+   * spec §16.2), so a device that has its records gives them to another with no server up.
    * signingKeys: whose changes these are (an account's, after sign-in); by default this node's.
    * owner: a key, for a room only that key writes to (the storage servers take nothing else in it);
    * writes here must then be signed by it.
@@ -4404,6 +4405,7 @@ export class PeerPigeonNode {
       signingKeys: options.signingKeys !== undefined ? options.signingKeys : own,
       ...(options.owner ? { owner: options.owner } : {}),
       ...(options.search !== undefined ? { search: options.search } : {}),
+      gossip: this.gossip,
     });
     await storage.init();
     this.openedStorages.add(storage);

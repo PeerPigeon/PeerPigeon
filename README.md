@@ -117,7 +117,7 @@ so it can be pasted into a chat or an issue.
 | `broadcast(data)`, `sendDirect(peerId, data)` | To everyone, or to one peer |
 | `broadcastEncrypted(text)`, `sendEncryptedDirect(peerId, text)` | The same, encrypted |
 | `getConnectedPeers()`, `getGlobalPeers()` | The peers linked to this one, and all known in the room |
-| `openStorage(sessionId, { owner })` | Another storage room, for example one only a single key may write |
+| `openStorage(sessionId, { owner })` | Another storage room, for example one only a single key may write. It syncs between the devices that have it open as well as on the storage servers, and a device keeps the records it wrote (storage spec §16) |
 | `diagnose()` | What this node has and where it is stuck, as one report ([above](#when-it-doesnt-connect)) |
 
 Events, with `node.on(event, handler)`: `ready`, `peerConnected`, `peerDisconnected`, `message`,

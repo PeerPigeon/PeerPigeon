@@ -2522,6 +2522,11 @@ export class GossipProtocol {
     };
   }
 
+  /** The peers linked to this one now (storage rooms opened later send them a digest, storage spec §16.2). */
+  connectedPeers(): string[] {
+    try { return this.mesh.getConnectedPeers(); } catch { return []; }
+  }
+
   getStats(): GossipStats {
     const now = Date.now();
     const messages = Array.from(this.messageLog.entries()).map(([id, info]) => ({

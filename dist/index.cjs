@@ -2918,6 +2918,14 @@ var _GossipProtocol = class _GossipProtocol {
       ]
     };
   }
+  /** The peers linked to this one now (storage rooms opened later send them a digest, storage spec §16.2). */
+  connectedPeers() {
+    try {
+      return this.mesh.getConnectedPeers();
+    } catch {
+      return [];
+    }
+  }
   getStats() {
     const now3 = Date.now();
     const messages = Array.from(this.messageLog.entries()).map(([id, info]) => ({
@@ -5883,6 +5891,10 @@ var PeerPigeonStorage = class {
       this.gossip.on("messageReceived", this.onGossipMessageBound);
       this.gossip.on("directMessageReceived", this.onDirectMessageBound);
       this.gossip.on("peerConnected", this.onPeerConnectedBound);
+      for (const peerId of this.gossip.connectedPeers?.() ?? []) {
+        this.sendDigest(peerId).catch(() => {
+        });
+      }
     }
   }
   on(event, listener) {
@@ -6844,7 +6856,7 @@ var PeerPigeonStorage = class {
             record
           };
           const took = await this.pushToServers(mutation);
-          if (took > 0 && this.moveToServers && !this.usesLocally(space, record.key)) {
+          if (took > 0 && this.moveToServers && !this.usesLocally(space, record.key) && !this.isOwnRecord(record)) {
             await driver.delete(record.pk);
           }
         }
@@ -6852,6 +6864,15 @@ var PeerPigeonStorage = class {
     })().finally(() => {
       this.migrating = null;
     }));
+  }
+  /**
+   * §16.1: a record this node signed, or any record of an owned room whose owner is this node's signing key
+   * (an account it is signed in to). Kept here even when the servers hold it.
+   */
+  isOwnRecord(record) {
+    const me = this.signingKeys?.pub;
+    if (!me) return false;
+    return record.signer === me || this.owner === me;
   }
   /** Whether this node keeps a record here even when servers hold it: one it subscribes to or replicates. */
   usesLocally(space, key) {
@@ -7016,6 +7037,10 @@ var PeerPigeonStorage = class {
       const signer = await this.verifiedSigner(mutation);
       if (!signer) return false;
       mutation = { ...mutation, actorId: signer };
+    }
+    if (this.owner) {
+      const signer = this.signingKeys ? mutation.actorId : await this.verifiedSigner(mutation);
+      if (signer !== this.owner) return false;
     }
     const existing = await driver.get(pk);
     if (mutation.op === "delete") {
@@ -13444,7 +13469,8 @@ var PeerPigeonNode = class _PeerPigeonNode {
   /**
    * A storage room of its own (one person's records, say: name it after their key), kept on the
    * same storage servers as this node's room. Listing it reads only what is in it, however much
-   * the node's room holds. Only the servers keep it: the mesh does not sync it.
+   * the node's room holds. It syncs on the mesh too, between the nodes that have it open (storage
+   * spec §16.2), so a device that has its records gives them to another with no server up.
    * signingKeys: whose changes these are (an account's, after sign-in); by default this node's.
    * owner: a key, for a room only that key writes to (the storage servers take nothing else in it);
    * writes here must then be signed by it.
@@ -13464,7 +13490,8 @@ var PeerPigeonNode = class _PeerPigeonNode {
       dbName: `${String(dbName ?? "peerpigeon-storage-v1")}:${name}`,
       signingKeys: options.signingKeys !== void 0 ? options.signingKeys : own,
       ...options.owner ? { owner: options.owner } : {},
-      ...options.search !== void 0 ? { search: options.search } : {}
+      ...options.search !== void 0 ? { search: options.search } : {},
+      gossip: this.gossip
     });
     await storage.init();
     this.openedStorages.add(storage);
