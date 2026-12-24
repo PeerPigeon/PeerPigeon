@@ -65,7 +65,9 @@ node.sendDirect(peerId, { text: 'just you' })      // one peer, across the mesh
 Peers meet only when `networkId` and `sessionId` both match. A message reaches the peers in the room when it is
 sent; there is no message history. Anything a later peer needs goes in [storage](#storage).
 
-To try it with many peers, run a relay on your own machine that keeps to itself:
+To try it with many peers, run a relay on your own machine that keeps to itself (`off`; a relay's
+default, `mesh`, changes nothing on your router, and `full` opens its ports with UPnP: see
+[Run a relay](https://docs.peerpigeon.io/run/relay)):
 
 ```
 FREERTC_FEDERATION=off npx freertc dev
@@ -136,6 +138,10 @@ node.storage.subscribe((change) => console.log(change.op, change.key))
 Every change is signed with the node's keys and synced to the room. A peer that joins later is sent the records it
 missed. When the room's [storage servers](https://docs.peerpigeon.io/blocks/pigeonfs) are up, records go to them
 too, so they are there when no peer is online. The servers hold hashes and ciphertext only.
+
+With no storage server, storage still works across the mesh, but a record is there only while a peer that
+holds it is in the room, and a browser peer is in the room only while its page is active (on screen, not
+closed or asleep in a background tab).
 [Spaces, and who may write what](https://docs.peerpigeon.io/guide/storage).
 
 ## How it works
