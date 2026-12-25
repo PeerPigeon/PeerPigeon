@@ -57,6 +57,7 @@ __export(index_exports, {
   blobAddress: () => blobAddress,
   checkIce: () => checkIce,
   chooseRelays: () => chooseRelays,
+  clearRememberedLocalRelays: () => clearRememberedLocalRelays,
   default: () => index_default,
   directRelaySupported: () => directRelaySupported,
   discoverClosestSignalingServer: () => discoverClosestSignalingServer,
@@ -10612,13 +10613,44 @@ async function discoverSignalingRelays(options) {
   const localNames = options.directory === false ? [] : await (0, import_client3.lookupDirectRelays)({ name: options.directory || import_client3.DEFAULT_DIRECTORY_NAME, fetchImpl: options.fetchImpl }).then((records) => records.map((record) => canonicalSignalingUrl(String(record.name || "")) || "").filter((url) => url.startsWith("wss://"))).catch(() => []);
   const configured = [options.bootstrapServer, ...options.fallbackServers ?? []];
   const nearest2 = options.peerId && /^[0-9a-f]{40,64}$/i.test(options.peerId) ? await rankSignalingServersByDistance(options.peerId, configured) : configured;
-  const fromRegistry = (await discoverRegistryRelays({ ...options, askOrder: [...localNames, ...nearest2] })).filter((relay) => reachableFromThisPage(relay.url));
+  const remembered = rememberedLocalRelays();
+  const localFirst = [...localNames, ...nearest2.filter((url) => remembered.has(canonicalSignalingUrl(url) || "")), ...remembered];
+  const registry = await discoverRegistryRelays({ ...options, askOrder: [...localFirst, ...nearest2] });
+  rememberLocalRelays(registry.filter((relay) => relay.kind === "local" && !TUNNEL_NODE_ID_RE.test(new URL(relay.url).pathname)).map((relay) => relay.url));
+  const fromRegistry = registry.filter((relay) => reachableFromThisPage(relay.url));
   const mine = await onThisMachine;
   if (mine) fromRegistry.unshift(mine);
   const direct = await directLookup;
   if (direct.length === 0) return fromRegistry;
   const directIds = new Set(direct.map((relay) => relay.nodeId));
   return [...direct, ...fromRegistry.filter((relay) => !directIds.has(relay.nodeId))];
+}
+var LOCAL_RELAYS_KEY = "peerpigeon:local-relays";
+var localRelaysInMemory = [];
+function rememberedLocalRelays() {
+  let list = localRelaysInMemory;
+  try {
+    const stored = globalThis.localStorage?.getItem(LOCAL_RELAYS_KEY);
+    if (stored) list = JSON.parse(stored);
+  } catch {
+  }
+  return new Set((Array.isArray(list) ? list : []).map((url) => canonicalSignalingUrl(String(url)) || "").filter((url) => url.startsWith("wss://")));
+}
+function clearRememberedLocalRelays() {
+  localRelaysInMemory = [];
+  try {
+    globalThis.localStorage?.removeItem(LOCAL_RELAYS_KEY);
+  } catch {
+  }
+}
+function rememberLocalRelays(urls) {
+  if (urls.length === 0) return;
+  const merged = [.../* @__PURE__ */ new Set([...urls.map((url) => canonicalSignalingUrl(url) || "").filter((url) => url.startsWith("wss://")), ...rememberedLocalRelays()])].slice(0, 32);
+  localRelaysInMemory = merged;
+  try {
+    globalThis.localStorage?.setItem(LOCAL_RELAYS_KEY, JSON.stringify(merged));
+  } catch {
+  }
 }
 async function findRelayOnThisMachine(_fetchImpl) {
   const url = "ws://127.0.0.1:8788/ws";
@@ -10699,7 +10731,7 @@ async function discoverRegistryRelays(options) {
         if (!normalized) continue;
         const next = typeof record === "string" ? {} : record;
         const known = records.get(normalized);
-        if (!known || next.node_id && !known.node_id) records.set(normalized, next);
+        records.set(normalized, known ? { ...known, ...next, node_id: next.node_id || known.node_id } : next);
       }
       break;
     } catch {
@@ -14038,6 +14070,7 @@ var index_default = PartialMesh;
   blobAddress,
   checkIce,
   chooseRelays,
+  clearRememberedLocalRelays,
   directRelaySupported,
   discoverClosestSignalingServer,
   discoverClosestSignalingServers,

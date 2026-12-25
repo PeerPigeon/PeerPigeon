@@ -1,6 +1,6 @@
 # PeerPigeon and relays
 
-**Revision 2** (2026-12-25; revision 1 2026-12-10). Normative. Section numbers are stable: a later revision adds sections or
+**Revision 3** (2026-12-25; revision 2 the same day, revision 1 2026-12-10). Normative. Section numbers are stable: a later revision adds sections or
 words, it does not renumber or reuse them.
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are as in RFC 2119.
@@ -48,10 +48,14 @@ distance. A relay without a 64-hex node id MUST be ignored; a URL listed twice i
 on this machine), however far from the room, and then the `RELAY_CANDIDATES` (5) others nearest the
 room key. The rest follow as failover, nearest the peer id first.
 
-§2.4 (rev 2) The relay list (`/api/v1/relays`) MUST be asked of one relay at a time until one answers:
-first every local relay the DNS directory names (its `name`, a `wss://` URL), then the configured
-bootstrap and fallbacks nearest the peer id first (XOR distance, §2.2's ids; SHA-256 of the host
-when a relay's node id is unknown). A relay that does not answer, or answers with an error (429 when
+§2.4 (rev 2, rev 3) **Local relays first, XOR second** (the maintainer, Dec 25, 2026). Whenever a peer
+tries relays one after another, local relays MUST come first and the rest by XOR distance to the peer id
+(§2.2's ids; SHA-256 of the host when a relay's node id is unknown). A relay is local when the DNS
+directory lists it (freertc §14, an expired entry included), when a relay list said `relay_kind: local`
+for it at its own address (not a tunnel), or when an earlier relay list on this device said so: a peer
+MUST remember those (`peerpigeon:local-relays`, at most 32) so it asks them first before any list has
+answered. The relay list (`/api/v1/relays`) MUST be asked of one relay at a time in that order until one
+answers. A relay that does not answer, or answers with an error (429 when
 Cloudflare's daily limit is reached), is passed over. A tunnel URL (`/t/<node id>/ws`) is not asked:
 its path is not that relay's own list.
 

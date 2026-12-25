@@ -316,7 +316,8 @@ test('an https page never picks a plain ws:// relay away from this machine', asy
 });
 
 test('§2.4 the relay registry is asked of each fallback in turn when the bootstrap is down', async () => {
-  const { discoverSignalingRelays } = await import('../dist/index.js');
+  const { discoverSignalingRelays, clearRememberedLocalRelays } = await import('../dist/index.js');
+  clearRememberedLocalRelays();
   const asked = [];
   const fetchImpl = async (url) => {
     asked.push(String(url));
@@ -338,11 +339,34 @@ test('§2.4 the relay registry is asked of each fallback in turn when the bootst
 });
 
 test('§2.4 the relay registries are asked nearest first by XOR of node IDs', async () => {
-  const { discoverSignalingRelays, rankSignalingServersByDistance } = await import('../dist/index.js');
+  const { discoverSignalingRelays, rankSignalingServersByDistance, clearRememberedLocalRelays } = await import('../dist/index.js');
+  clearRememberedLocalRelays();
   const peerId = 'a'.repeat(63) + 'b';
   const relays = ['wss://peer.ooo/ws', 'wss://one.example/ws', 'wss://two.example/ws', 'wss://three.example/ws'];
   const asked = [];
   const fetchImpl = async (url) => { asked.push(`wss://${new URL(String(url)).host}/ws`); return { ok: false, status: 429, json: async () => ({}) }; };
   await discoverSignalingRelays({ bootstrapServer: relays[0], fallbackServers: relays.slice(1), fetchImpl, directory: false, peerId });
   assert.deepEqual(asked, await rankSignalingServersByDistance(peerId, relays));
+});
+
+test('§2.4 a relay a relay list called local is asked first next time, before XOR order', async () => {
+  const { discoverSignalingRelays, rankSignalingServersByDistance, clearRememberedLocalRelays } = await import('../dist/index.js');
+  clearRememberedLocalRelays();
+  const peerId = 'a'.repeat(63) + 'b';
+  const relays = ['wss://peer.ooo/ws', 'wss://one.example/ws', 'wss://two.example/ws', 'wss://mini.example:8443/ws'];
+  const xor = await rankSignalingServersByDistance(peerId, relays);
+  // Put the "local" relay last in XOR order, so asking it first can only come from §2.4's local rule.
+  const local = xor[xor.length - 1];
+  const asked = [];
+  const fetchImpl = async (url) => {
+    const relay = `wss://${new URL(String(url)).host}/ws`;
+    asked.push(relay);
+    if (relay === local) return { ok: true, json: async () => ({ relays: [{ url: local, relay_kind: 'local' }] }) };
+    return { ok: false, status: 429, json: async () => ({}) };
+  };
+  await discoverSignalingRelays({ bootstrapServer: relays[0], fallbackServers: relays.slice(1), fetchImpl, directory: false, peerId });
+  assert.equal(asked[asked.length - 1], local, 'first time: XOR order, the local one last');
+  asked.length = 0;
+  await discoverSignalingRelays({ bootstrapServer: relays[0], fallbackServers: relays.slice(1), fetchImpl, directory: false, peerId });
+  assert.deepEqual(asked, [local], 'next time: the remembered local relay first, and it answers');
 });

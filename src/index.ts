@@ -392,7 +392,13 @@ export async function discoverSignalingRelays(options: {
   const nearest = options.peerId && /^[0-9a-f]{40,64}$/i.test(options.peerId)
     ? await rankSignalingServersByDistance(options.peerId, configured)
     : configured;
-  const fromRegistry = (await discoverRegistryRelays({ ...options, askOrder: [...localNames, ...nearest] })).filter((relay) => reachableFromThisPage(relay.url));
+  // Local relays first, then XOR (relays spec §2.4): the DNS directory's, then those an earlier relay list
+  // on this device said were local, then the rest nearest the peer id.
+  const remembered = rememberedLocalRelays();
+  const localFirst = [...localNames, ...nearest.filter((url) => remembered.has(canonicalSignalingUrl(url) || '')), ...remembered];
+  const registry = await discoverRegistryRelays({ ...options, askOrder: [...localFirst, ...nearest] });
+  rememberLocalRelays(registry.filter((relay) => relay.kind === 'local' && !TUNNEL_NODE_ID_RE.test(new URL(relay.url).pathname)).map((relay) => relay.url));
+  const fromRegistry = registry.filter((relay) => reachableFromThisPage(relay.url));
   const mine = await onThisMachine;
   if (mine) fromRegistry.unshift(mine);
   const direct = await directLookup;
@@ -400,6 +406,30 @@ export async function discoverSignalingRelays(options: {
   // A relay listed both ways is kept once, as its direct entry.
   const directIds = new Set(direct.map((relay) => relay.nodeId));
   return [...direct, ...fromRegistry.filter((relay) => !directIds.has(relay.nodeId))];
+}
+
+// Relays a relay list said are local (relay_kind local, reached at their own address), kept on this device
+// so the next discovery asks them first even before any list answers (relays spec §2.4).
+const LOCAL_RELAYS_KEY = 'peerpigeon:local-relays';
+let localRelaysInMemory: string[] = [];
+function rememberedLocalRelays(): Set<string> {
+  let list = localRelaysInMemory;
+  try {
+    const stored = (globalThis as { localStorage?: Storage }).localStorage?.getItem(LOCAL_RELAYS_KEY);
+    if (stored) list = JSON.parse(stored);
+  } catch { /* no storage: memory only */ }
+  return new Set((Array.isArray(list) ? list : []).map((url) => canonicalSignalingUrl(String(url)) || '').filter((url) => url.startsWith('wss://')));
+}
+/** Forgets the remembered local relays (tests, or a person clearing what this device learnt). */
+export function clearRememberedLocalRelays(): void {
+  localRelaysInMemory = [];
+  try { (globalThis as { localStorage?: Storage }).localStorage?.removeItem(LOCAL_RELAYS_KEY); } catch { /* memory only */ }
+}
+function rememberLocalRelays(urls: string[]): void {
+  if (urls.length === 0) return;
+  const merged = [...new Set([...urls.map((url) => canonicalSignalingUrl(url) || '').filter((url) => url.startsWith('wss://')), ...rememberedLocalRelays()])].slice(0, 32);
+  localRelaysInMemory = merged;
+  try { (globalThis as { localStorage?: Storage }).localStorage?.setItem(LOCAL_RELAYS_KEY, JSON.stringify(merged)); } catch { /* memory only */ }
 }
 
 /**
@@ -487,7 +517,9 @@ async function discoverRegistryRelays(options: {
         if (!normalized) continue;
         const next = typeof record === 'string' ? {} : record;
         const known = records.get(normalized);
-        if (!known || (next.node_id && !known.node_id)) records.set(normalized, next);
+        // What the list says about a relay is kept, also for a configured one (its kind: §2.4), without losing a
+        // node id already known.
+        records.set(normalized, known ? { ...known, ...next, node_id: next.node_id || known.node_id } : next);
       }
       break;
     } catch {
