@@ -53,6 +53,7 @@ const JOIN_EMA = 0.3;
 const MAX_BOOK_ENTRIES = 256;
 
 const NODE_ID_RE = /^[0-9a-f]{64}$/;
+const TUNNEL_PATH_RE = /\/t\/[0-9a-f]{64}\/ws(?:[?#].*)?$/;
 
 function hexBytes(hex: string): Uint8Array {
   return Uint8Array.from({ length: hex.length / 2 }, (_, i) => Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16));
@@ -151,7 +152,10 @@ export async function chooseRelays(options: ChooseRelaysOptions): Promise<string
     const m = measure(entry.relay.nodeId);
     const healthy = isHealthy(entry.relay, m);
     const local = entry.relay.kind === 'local';
-    const tier = isDirect(entry) ? (healthy ? 0 : 1) : local ? (healthy ? 2 : 4) : healthy ? 3 : 5;
+    // A local relay at its own address before one reached through a cloud relay's tunnel: the tunnel is the
+    // cloud relay, and a refused cloud relay (Cloudflare's daily limit) refuses its tunnels too.
+    const tunnelled = TUNNEL_PATH_RE.test(entry.relay.url);
+    const tier = isDirect(entry) ? (healthy ? 0 : 1) : local ? (healthy ? (tunnelled ? 2.5 : 2) : 4) : healthy ? 3 : 5;
     return { ...entry, tier, score: relayScore(entry.relay, m) };
   }).sort((a, b) => a.tier - b.tier || compareDistance(a.toPeer, b.toPeer, peerKey) || a.score - b.score || a.relay.url.localeCompare(b.relay.url));
   const rest: typeof ranked = [];

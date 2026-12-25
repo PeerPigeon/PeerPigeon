@@ -84,9 +84,8 @@ const BRIDGE_DIAL_INTERVAL_MS = 5_000;
 
 export const DEFAULT_SIGNALING_SERVERS = Object.freeze([
   'wss://peer.ooo/ws',
-  // A local relay (FreeRTC spec §13: reachable through its own open port, no tunnel), federated with the
-  // cloud ones: pages still find peers when the cloud relays are out of requests (Dan, Dec 24).
-  'wss://ef0d4c0a988ec0d2.decentralize.ooo:8443/ws',
+  // No local relay is named here (Dan, Dec 25: hard-coding one is wrong): local relays are found, from the
+  // DNS directory and from the relay lists, and asked first (relays spec §2.4).
   'wss://decentralize.ooo/ws',
   'wss://freertc-worker-dev.draeder.workers.dev/ws',
   'wss://oooooooooooooooooooooooooooo.ooo/ws',
@@ -406,11 +405,22 @@ export async function discoverSignalingRelays(options: {
   const fromRegistry = registry.filter((relay) => reachableFromThisPage(relay.url));
   const mine = await onThisMachine;
   if (mine) fromRegistry.unshift(mine);
+  // The DNS directory's local relays at their own wss:// address too (its `name`), not only by WebRTC direct:
+  // a browser that can't open direct relays (Firefox), or whose direct path fails, still finds them, as
+  // PigeonOS's account lookup does (relays spec §2.4; Dan, Dec 25: local relays found, never named in code).
+  const named = (options.directory === false ? [] : await lookupDirectRelays({ name: options.directory || DEFAULT_DIRECTORY_NAME, fetchImpl: options.fetchImpl }).catch(() => []))
+    .map((record) => ({ url: canonicalSignalingUrl(String((record as { name?: unknown }).name || '')) || '', record }))
+    .filter(({ url }) => url.startsWith('wss://') && !fromRegistry.some((relay) => relay.url === url))
+    .map(({ url, record }) => ({ url, nodeId: record.node_id, kind: 'local' as RelayKind, connections: 0, capacity: Number(record.capacity || 0), tunnelOnly: false }));
   const direct = await directLookup;
-  if (direct.length === 0) return fromRegistry;
+  if (direct.length === 0) return [...fromRegistry, ...named];
   // A relay listed both ways is kept once, as its direct entry.
   const directIds = new Set(direct.map((relay) => relay.nodeId));
-  return [...direct, ...fromRegistry.filter((relay) => !directIds.has(relay.nodeId))];
+  // The named address stays beside the direct one: it is the way in when the direct path fails.
+  // A relay listed both ways keeps its direct entry and its own wss:// address (the way in when direct
+  // fails); only its tunnel entry goes. Dropping the wss:// one left Node, which may not open the direct
+  // path, with only refused cloud relays (Dan, Dec 25).
+  return [...direct, ...named, ...fromRegistry.filter((relay) => !directIds.has(relay.nodeId) || !TUNNEL_NODE_ID_RE.test(new URL(relay.url).pathname))];
 }
 
 // Relays a relay list said are local (relay_kind local, reached at their own address), kept on this device

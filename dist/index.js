@@ -3110,6 +3110,7 @@ var OWN_WEIGHT = 3;
 var JOIN_EMA = 0.3;
 var MAX_BOOK_ENTRIES = 256;
 var NODE_ID_RE = /^[0-9a-f]{64}$/;
+var TUNNEL_PATH_RE = /\/t\/[0-9a-f]{64}\/ws(?:[?#].*)?$/;
 function hexBytes(hex2) {
   return Uint8Array.from({ length: hex2.length / 2 }, (_, i) => Number.parseInt(hex2.slice(i * 2, i * 2 + 2), 16));
 }
@@ -3171,7 +3172,8 @@ async function chooseRelays(options) {
     const m = measure(entry.relay.nodeId);
     const healthy = isHealthy(entry.relay, m);
     const local = entry.relay.kind === "local";
-    const tier = isDirect(entry) ? healthy ? 0 : 1 : local ? healthy ? 2 : 4 : healthy ? 3 : 5;
+    const tunnelled = TUNNEL_PATH_RE.test(entry.relay.url);
+    const tier = isDirect(entry) ? healthy ? 0 : 1 : local ? healthy ? tunnelled ? 2.5 : 2 : 4 : healthy ? 3 : 5;
     return { ...entry, tier, score: relayScore(entry.relay, m) };
   }).sort((a, b) => a.tier - b.tier || compareDistance(a.toPeer, b.toPeer, peerKey) || a.score - b.score || a.relay.url.localeCompare(b.relay.url));
   const rest = [];
@@ -10360,9 +10362,8 @@ var BRIDGE_GRACE_MS = 8e3;
 var BRIDGE_DIAL_INTERVAL_MS = 5e3;
 var DEFAULT_SIGNALING_SERVERS = Object.freeze([
   "wss://peer.ooo/ws",
-  // A local relay (FreeRTC spec §13: reachable through its own open port, no tunnel), federated with the
-  // cloud ones: pages still find peers when the cloud relays are out of requests (Dan, Dec 24).
-  "wss://ef0d4c0a988ec0d2.decentralize.ooo:8443/ws",
+  // No local relay is named here (Dan, Dec 25: hard-coding one is wrong): local relays are found, from the
+  // DNS directory and from the relay lists, and asked first (relays spec §2.4).
   "wss://decentralize.ooo/ws",
   "wss://freertc-worker-dev.draeder.workers.dev/ws",
   "wss://oooooooooooooooooooooooooooo.ooo/ws"
@@ -10525,10 +10526,11 @@ async function discoverSignalingRelays(options) {
   const fromRegistry = registry.filter((relay) => reachableFromThisPage(relay.url));
   const mine = await onThisMachine;
   if (mine) fromRegistry.unshift(mine);
+  const named = (options.directory === false ? [] : await lookupDirectRelays({ name: options.directory || DEFAULT_DIRECTORY_NAME, fetchImpl: options.fetchImpl }).catch(() => [])).map((record) => ({ url: canonicalSignalingUrl(String(record.name || "")) || "", record })).filter(({ url }) => url.startsWith("wss://") && !fromRegistry.some((relay) => relay.url === url)).map(({ url, record }) => ({ url, nodeId: record.node_id, kind: "local", connections: 0, capacity: Number(record.capacity || 0), tunnelOnly: false }));
   const direct = await directLookup;
-  if (direct.length === 0) return fromRegistry;
+  if (direct.length === 0) return [...fromRegistry, ...named];
   const directIds = new Set(direct.map((relay) => relay.nodeId));
-  return [...direct, ...fromRegistry.filter((relay) => !directIds.has(relay.nodeId))];
+  return [...direct, ...named, ...fromRegistry.filter((relay) => !directIds.has(relay.nodeId) || !TUNNEL_NODE_ID_RE.test(new URL(relay.url).pathname))];
 }
 var LOCAL_RELAYS_KEY = "peerpigeon:local-relays";
 var localRelaysInMemory = [];

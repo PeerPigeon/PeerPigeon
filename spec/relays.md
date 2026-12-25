@@ -76,7 +76,8 @@ least two attempts. Failures count half after 10 minutes, a quarter after 20, an
 |---|---|
 | 0 | direct, healthy |
 | 1 | direct, not healthy |
-| 2 | local, healthy |
+| 2 | local, healthy, at its own address |
+| 2.5 | local, healthy, reached only through a cloud relay's tunnel (`/t/<node id>/ws`) (rev 4) |
 | 3 | cloud, healthy |
 | 4 | local, not healthy |
 | 5 | cloud, not healthy |

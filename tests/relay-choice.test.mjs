@@ -179,3 +179,12 @@ test('relay scores a neighbour shares go to the score book, never to the applica
     await node.destroy();
   }
 });
+
+test('a local relay at its own address comes before one reached through a cloud relay\'s tunnel', async () => {
+  const own = relay('wss://own.example:8443/ws', 'local');
+  const tunnelled = relay(`wss://peer.ooo/t/${'1'.repeat(64)}/ws`, 'local');
+  for (let i = 0; i < 20; i += 1) {
+    const order = await chooseRelays({ peerId: hex(), ...room, relays: [tunnelled, own] });
+    assert.equal(order[0], own.url);
+  }
+});
