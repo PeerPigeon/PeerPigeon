@@ -1,6 +1,6 @@
 # PeerPigeon and relays
 
-**Revision 3** (2026-12-25; revision 2 the same day, revision 1 2026-12-10). Normative. Section numbers are stable: a later revision adds sections or
+**Revision 4** (2026-12-25; revisions 2 and 3 the same day, revision 1 2026-12-10). Normative. Section numbers are stable: a later revision adds sections or
 words, it does not renumber or reuse them.
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are as in RFC 2119.
@@ -44,9 +44,11 @@ the key freertc relays publish the room under.
 `sha256(nodeId + ":" + i)` for i = 1..3. A relay's distance to a key is its nearest point's XOR
 distance. A relay without a 64-hex node id MUST be ignored; a URL listed twice is kept once.
 
-§2.3 Candidates are every direct relay (`webrtc-direct://`, from the DNS directory, or `ws://127.0.0.1:`
-on this machine), however far from the room, and then the `RELAY_CANDIDATES` (5) others nearest the
-room key. The rest follow as failover, nearest the peer id first.
+§2.3 (rev 4) **Rooms are names, not places** (the maintainer, Dec 25, 2026: "rooms are logical PeerPigeon
+names, why do peers have to converge on one relay?"). Relays federate and find a room's peers wherever
+they are, so a peer MUST NOT pick relays by the room key: every known relay is a candidate, and peers
+spread over them by their own ids (§3.2). Revisions 1 to 3 took the `RELAY_CANDIDATES` (5) relays nearest
+the room key, so a room's peers gathered on a few relays; §2.1's key is now the relays' business only.
 
 §2.4 (rev 2, rev 3) **Local relays first, XOR second** (the maintainer, Dec 25, 2026). Whenever a peer
 tries relays one after another, local relays MUST come first and the rest after them, each group by XOR
@@ -67,7 +69,8 @@ its path is not that relay's own list.
 §3.1 A relay is healthy unless it is at 90% or more of its capacity, or it failed more than 5% of at
 least two attempts. Failures count half after 10 minutes, a quarter after 20, and so on.
 
-§3.2 Candidates MUST be ordered by tier, then score, then XOR distance of the peer id:
+§3.2 (rev 4) Candidates MUST be ordered by tier, then XOR distance to the peer id (§2.2), then score
+(revisions 1 to 3: tier, score, XOR):
 
 | Tier | Relays |
 |---|---|
@@ -81,8 +84,8 @@ least two attempts. Failures count half after 10 minutes, a quarter after 20, an
 §3.3 `score = joinMs + 2000 · failureRate + 1000 · loadRatio (+ 300 when reached only through a
 tunnel)`; a relay nobody measured has `joinMs` 600.
 
-§3.4 Hysteresis: the relay used last MUST stay first unless the best is in a lower tier or scores at
-least 30% less (`RELAY_SWITCH_MARGIN`).
+§3.4 Hysteresis: the relay used last MUST stay first unless the best is in a lower tier, or in the same
+tier and scores at least 30% less (`RELAY_SWITCH_MARGIN`).
 
 §3.5 The same inputs MUST always give the same order.
 

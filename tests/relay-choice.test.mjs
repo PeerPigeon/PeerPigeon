@@ -35,49 +35,63 @@ test('a local relay that keeps failing, or is nearly full, loses to cloud', asyn
   assert.equal((await chooseRelays({ peerId: hex(), ...room, relays: [full, cloud] }))[0], cloud.url);
 });
 
-test('within a tier the faster relay wins, and a tunnel-only relay pays a penalty', async () => {
-  const slow = relay('wss://slow.example/ws');
-  const fast = relay('wss://fast.example/ws');
+test('within a tier the relay nearest the peer id by XOR comes first, whatever its score (rev 4)', async () => {
+  const x = relay('wss://x.example/ws');
+  const y = relay('wss://y.example/ws');
+  const peerId = hex();
+  const plain = await chooseRelays({ peerId, ...room, relays: [x, y] });
+  const [near, far] = plain[0] === x.url ? [x, y] : [y, x];
   const book = new RelayScoreBook({ storage: null });
-  book.recordJoin(slow.nodeId, { ok: true, joinMs: 900 });
-  book.recordJoin(fast.nodeId, { ok: true, joinMs: 120 });
-  const order = await chooseRelays({ peerId: hex(), ...room, relays: [slow, fast], measurements: (id) => book.measurement(id) });
-  assert.deepEqual(order, [fast.url, slow.url]);
-  const punched = relay('wss://home.example/t/p/ws', 'local');
-  const tunnelOnly = relay('wss://home.example/t/q/ws', 'local', { tunnelOnly: true });
-  const again = await chooseRelays({ peerId: hex(), ...room, relays: [tunnelOnly, punched] });
-  assert.equal(again[0], punched.url);
+  book.recordJoin(near.nodeId, { ok: true, joinMs: 900 });
+  book.recordJoin(far.nodeId, { ok: true, joinMs: 120 });
+  const order = await chooseRelays({ peerId, ...room, relays: [x, y], measurements: (id) => book.measurement(id) });
+  assert.deepEqual(order, [near.url, far.url], 'XOR before score');
 });
 
 test('a peer stays on its previous relay unless another is clearly better', async () => {
   const a = relay('wss://a.example/ws');
   const b = relay('wss://b.example/ws');
+  const peerId = hex();
+  const [first] = await chooseRelays({ peerId, ...room, relays: [a, b] });
+  const [best, previous] = first === a.url ? [a, b] : [b, a];
   const book = new RelayScoreBook({ storage: null });
-  book.recordJoin(a.nodeId, { ok: true, joinMs: 400 });
-  book.recordJoin(b.nodeId, { ok: true, joinMs: 340 }); // 15% better: not enough
+  book.recordJoin(previous.nodeId, { ok: true, joinMs: 400 });
+  book.recordJoin(best.nodeId, { ok: true, joinMs: 340 }); // 15% better: not enough
   const measurements = (id) => book.measurement(id);
-  assert.equal((await chooseRelays({ peerId: hex(), ...room, relays: [a, b], measurements, previousUrl: a.url }))[0], a.url);
-  const c = relay('wss://c.example/ws');
-  book.recordJoin(c.nodeId, { ok: true, joinMs: 100 }); // 75% better: switch
-  assert.equal((await chooseRelays({ peerId: hex(), ...room, relays: [a, b, c], measurements, previousUrl: a.url }))[0], c.url);
+  assert.equal((await chooseRelays({ peerId, ...room, relays: [a, b], measurements, previousUrl: previous.url }))[0], previous.url);
+  book.recordJoin(best.nodeId, { ok: true, joinMs: 10 });
+  book.recordJoin(best.nodeId, { ok: true, joinMs: 10 });
+  book.recordJoin(best.nodeId, { ok: true, joinMs: 10 }); // now far better: switch
+  assert.equal((await chooseRelays({ peerId, ...room, relays: [a, b], measurements, previousUrl: previous.url }))[0], best.url);
   const local = relay('wss://home.example/t/l/ws', 'local');
-  assert.equal((await chooseRelays({ peerId: hex(), ...room, relays: [a, local], previousUrl: a.url }))[0], local.url, 'a better tier always wins');
+  assert.equal((await chooseRelays({ peerId, ...room, relays: [a, local], previousUrl: a.url }))[0], local.url, 'a better tier always wins');
 });
 
-test('a room\'s peers spread over the room\'s relays, and only those', async () => {
+test('peers spread over every relay by their own ids, whatever the room (rev 4)', async () => {
   const relays = Array.from({ length: 12 }, (_, i) => relay(`wss://r${i}.example/ws`));
   const chosen = new Map();
   for (let i = 0; i < 300; i += 1) {
     const [first] = await chooseRelays({ peerId: hex(), ...room, relays });
     chosen.set(first, (chosen.get(first) ?? 0) + 1);
   }
-  assert.ok(chosen.size <= 5, `only the room's 5 relays are chosen (got ${chosen.size})`);
-  assert.ok(chosen.size >= 3, 'and the peers are spread over them');
-  const other = new Set();
-  for (let i = 0; i < 100; i += 1) other.add((await chooseRelays({ peerId: hex(), network: 'network:test', room: 'another-room', relays }))[0]);
-  const order = await chooseRelays({ peerId: hex(), ...room, relays });
-  assert.equal(order.length, 12, 'every relay stays available as failover');
-  assert.ok(other.size >= 1);
+  assert.ok(chosen.size >= 10, `peers spread over the relays (got ${chosen.size} of 12)`);
+  const peerId = hex();
+  const one = await chooseRelays({ peerId, ...room, relays });
+  const two = await chooseRelays({ peerId, network: 'network:test', room: 'another-room', relays });
+  assert.deepEqual(one, two, 'a room is a name, not a place: the same peer picks the same relays in any room');
+  assert.equal(one.length, 12, 'every relay stays available as failover');
+});
+
+test('several local relays share the peers by XOR, all before the cloud ones', async () => {
+  const locals = Array.from({ length: 4 }, (_, i) => relay(`wss://l${i}.example:8443/ws`, 'local'));
+  const clouds = Array.from({ length: 4 }, (_, i) => relay(`wss://c${i}.example/ws`));
+  const firsts = new Set();
+  for (let i = 0; i < 100; i += 1) {
+    const order = await chooseRelays({ peerId: hex(), ...room, relays: [...clouds, ...locals] });
+    firsts.add(order[0]);
+    assert.deepEqual(new Set(order.slice(0, 4)), new Set(locals.map((r) => r.url)), 'the local relays first');
+  }
+  assert.equal(firsts.size, 4, 'each local relay is some peers\' first');
 });
 
 test('the same inputs always give the same order', async () => {

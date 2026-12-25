@@ -1,22 +1,19 @@
-// Choosing a relay: local relays first, then by measured performance.
+// Choosing a relay: local relays first, then XOR distance to the peer id.
 //
-// 1. Candidates are the room's relays: the CANDIDATES relays closest to the
-//    room key, the same key FreeRTC's relays publish the room under
-//    (sha256 of ["freertc-kad",1,"scope",network,room]). A room's peers then
-//    gather on a few relays, so little signaling crosses between relays.
-//    Each relay is VIRTUAL_IDS points in the ID space (sha256 of
-//    "<node id>:<i>"), which evens out how much of the space each one owns.
-// 2. A local relay that is healthy comes before every cloud relay. A relay is
-//    healthy until measurements say otherwise: a failure rate over 5% (with at
-//    least two attempts), or a load at 90% of its capacity.
-// 3. Within a tier, the lower score wins:
-//      score = joinMs + 2000 · failureRate + 1000 · loadRatio (+ 300 when only
-//      reached through its tunnel)
-//    with ties broken by XOR distance to the peer ID. A relay nobody has
-//    measured scores as an average one.
-// 4. Hysteresis: the relay this peer used last is kept unless the best is at
-//    least SWITCH_MARGIN better, so peers do not flap between similar relays.
-// The other relays follow, nearest the peer first, as failover.
+// Rooms are logical names, not places: relays federate and find a room's peers
+// wherever they are, so peers spread over the relays by their own ids instead of
+// gathering on the relays nearest the room key (relays spec rev 4, Dan, Dec 25).
+// 1. Tiers: a relay from the DNS directory (direct), then other local relays,
+//    then cloud relays; healthy ones ahead within each. A relay is healthy until
+//    measurements say otherwise: a failure rate over 5% (with at least two
+//    attempts), or a load at 90% of its capacity.
+// 2. Within a tier, XOR distance from the relay to the peer id. Each relay is
+//    VIRTUAL_IDS points in the ID space (sha256 of "<node id>:<i>"), which evens
+//    out how much of the space each one owns.
+// 3. Then the score: joinMs + 2000 · failureRate + 1000 · loadRatio (+ 300 when
+//    only reached through its tunnel). A relay nobody has measured scores 600.
+// 4. Hysteresis: the relay this peer used last is kept unless the best is in a
+//    better tier, or in the same tier with a score at least SWITCH_MARGIN better.
 //
 // Scores come from this peer's own joins and from what its neighbours share
 // (RelayScoreBook); this peer's own measurements count three times as much.
@@ -143,31 +140,21 @@ export async function chooseRelays(options: ChooseRelaysOptions): Promise<string
     return { relay, toRoom: nearest(ids, roomKey), toPeer: nearest(ids, peerKey) };
   }));
 
-  const byRoom = [...placed].sort((a, b) => compareDistance(a.toRoom, b.toRoom, roomKey) || a.relay.url.localeCompare(b.relay.url));
-  // Relays from the DNS directory (direct, reached with no cloud relay in the
-  // way) are always candidates, however far they are from the room; the
-  // others compete for the remaining places by distance.
-  // A relay on this machine (ws://127.0.0.1, found by a browser that cannot
-  // open direct relays) ranks with them.
+  // Rooms are logical names, not places (Dan, Dec 25: "why do peers have to converge on one relay?"): the
+  // relays federate and find a room's peers wherever they are, so each peer spreads by its own id. Every relay
+  // is a candidate: local first (tiers), then XOR distance to the peer id, then score (relays spec rev 4).
+  // A relay from the DNS directory (direct, with no cloud relay in the way), or ws://127.0.0.1 found by a
+  // browser that cannot open direct relays, ranks first among the local ones.
   const isDirect = (entry: { relay: RelayInfo }) => entry.relay.url.startsWith('webrtc-direct://')
     || entry.relay.url.startsWith('ws://127.0.0.1:');
-  const direct = byRoom.filter(isDirect);
-  const others = byRoom.filter((entry) => !isDirect(entry));
-  const othersTaken = Math.max(1, options.candidates ?? RELAY_CANDIDATES);
-  const candidates = [...direct, ...others.slice(0, othersTaken)];
-  const rest = others.slice(othersTaken).sort((a, b) => compareDistance(a.toPeer, b.toPeer, peerKey) || a.relay.url.localeCompare(b.relay.url));
-
-  const ranked = candidates.map((entry) => {
+  const ranked = placed.map((entry) => {
     const m = measure(entry.relay.nodeId);
     const healthy = isHealthy(entry.relay, m);
-    // Directory relays first, even one that failed lately (a failure record
-    // fades over minutes, and the cloud may be out of requests meanwhile:
-    // a tab sat on failing cloud relays while the local one was fine), the
-    // healthy ones ahead; then other local relays; then cloud.
     const local = entry.relay.kind === 'local';
     const tier = isDirect(entry) ? (healthy ? 0 : 1) : local ? (healthy ? 2 : 4) : healthy ? 3 : 5;
     return { ...entry, tier, score: relayScore(entry.relay, m) };
-  }).sort((a, b) => a.tier - b.tier || a.score - b.score || compareDistance(a.toPeer, b.toPeer, peerKey));
+  }).sort((a, b) => a.tier - b.tier || compareDistance(a.toPeer, b.toPeer, peerKey) || a.score - b.score || a.relay.url.localeCompare(b.relay.url));
+  const rest: typeof ranked = [];
 
   // Hysteresis: stay on the previous relay unless the best beats it clearly.
   if (options.previousUrl) {
@@ -175,7 +162,7 @@ export async function chooseRelays(options: ChooseRelaysOptions): Promise<string
     if (previous > 0) {
       const best = ranked[0];
       const kept = ranked[previous];
-      const clearlyBetter = best.tier < kept.tier || best.score < kept.score * (1 - RELAY_SWITCH_MARGIN);
+      const clearlyBetter = best.tier < kept.tier || (best.tier === kept.tier && best.score < kept.score * (1 - RELAY_SWITCH_MARGIN));
       if (!clearlyBetter) {
         ranked.splice(previous, 1);
         ranked.unshift(kept);

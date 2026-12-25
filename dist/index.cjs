@@ -3257,26 +3257,21 @@ async function chooseRelays(options) {
     const ids = await virtualIds(relay.nodeId, Math.max(1, options.virtualIds ?? RELAY_VIRTUAL_IDS));
     return { relay, toRoom: nearest(ids, roomKey), toPeer: nearest(ids, peerKey) };
   }));
-  const byRoom = [...placed].sort((a, b) => compareDistance(a.toRoom, b.toRoom, roomKey) || a.relay.url.localeCompare(b.relay.url));
   const isDirect = (entry) => entry.relay.url.startsWith("webrtc-direct://") || entry.relay.url.startsWith("ws://127.0.0.1:");
-  const direct = byRoom.filter(isDirect);
-  const others = byRoom.filter((entry) => !isDirect(entry));
-  const othersTaken = Math.max(1, options.candidates ?? RELAY_CANDIDATES);
-  const candidates = [...direct, ...others.slice(0, othersTaken)];
-  const rest = others.slice(othersTaken).sort((a, b) => compareDistance(a.toPeer, b.toPeer, peerKey) || a.relay.url.localeCompare(b.relay.url));
-  const ranked = candidates.map((entry) => {
+  const ranked = placed.map((entry) => {
     const m = measure(entry.relay.nodeId);
     const healthy = isHealthy(entry.relay, m);
     const local = entry.relay.kind === "local";
     const tier = isDirect(entry) ? healthy ? 0 : 1 : local ? healthy ? 2 : 4 : healthy ? 3 : 5;
     return { ...entry, tier, score: relayScore(entry.relay, m) };
-  }).sort((a, b) => a.tier - b.tier || a.score - b.score || compareDistance(a.toPeer, b.toPeer, peerKey));
+  }).sort((a, b) => a.tier - b.tier || compareDistance(a.toPeer, b.toPeer, peerKey) || a.score - b.score || a.relay.url.localeCompare(b.relay.url));
+  const rest = [];
   if (options.previousUrl) {
     const previous = ranked.findIndex((entry) => entry.relay.url === options.previousUrl);
     if (previous > 0) {
       const best = ranked[0];
       const kept = ranked[previous];
-      const clearlyBetter = best.tier < kept.tier || best.score < kept.score * (1 - RELAY_SWITCH_MARGIN);
+      const clearlyBetter = best.tier < kept.tier || best.tier === kept.tier && best.score < kept.score * (1 - RELAY_SWITCH_MARGIN);
       if (!clearlyBetter) {
         ranked.splice(previous, 1);
         ranked.unshift(kept);
