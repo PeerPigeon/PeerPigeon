@@ -370,3 +370,17 @@ test('§2.4 a relay a relay list called local is asked first next time, before X
   await discoverSignalingRelays({ bootstrapServer: relays[0], fallbackServers: relays.slice(1), fetchImpl, directory: false, peerId });
   assert.deepEqual(asked, [local], 'next time: the remembered local relay first, and it answers');
 });
+
+test('§2.4 several local relays are asked by XOR among themselves', async () => {
+  const { discoverSignalingRelays, rankSignalingServersByDistance, clearRememberedLocalRelays } = await import('../dist/index.js');
+  clearRememberedLocalRelays();
+  const peerId = 'c'.repeat(64);
+  const locals = ['wss://l1.example:8443/ws', 'wss://l2.example:8443/ws', 'wss://l3.example:8443/ws'];
+  const seed = async () => ({ ok: true, json: async () => ({ relays: locals.map((url) => ({ url, relay_kind: 'local' })) }) });
+  await discoverSignalingRelays({ bootstrapServer: 'wss://seed.example/ws', fetchImpl: seed, directory: false, peerId });
+  const asked = [];
+  const down = async (url) => { asked.push(`wss://${new URL(String(url)).host}/ws`); return { ok: false, status: 429, json: async () => ({}) }; };
+  await discoverSignalingRelays({ bootstrapServer: 'wss://seed.example/ws', fetchImpl: down, directory: false, peerId });
+  assert.deepEqual(asked.slice(0, 3), await rankSignalingServersByDistance(peerId, locals));
+  assert.equal(asked[3], 'wss://seed.example/ws', 'the cloud relay after the local ones');
+});

@@ -49,8 +49,9 @@ on this machine), however far from the room, and then the `RELAY_CANDIDATES` (5)
 room key. The rest follow as failover, nearest the peer id first.
 
 §2.4 (rev 2, rev 3) **Local relays first, XOR second** (the maintainer, Dec 25, 2026). Whenever a peer
-tries relays one after another, local relays MUST come first and the rest by XOR distance to the peer id
-(§2.2's ids; SHA-256 of the host when a relay's node id is unknown). A relay is local when the DNS
+tries relays one after another, local relays MUST come first and the rest after them, each group by XOR
+distance to the peer id (§2.2's ids; SHA-256 of the host when a relay's node id is unknown), so peers
+spread over the local relays as over the cloud ones. A relay is local when the DNS
 directory lists it (freertc §14, an expired entry included), when a relay list said `relay_kind: local`
 for it at its own address (not a tunnel), or when an earlier relay list on this device said so: a peer
 MUST remember those (`peerpigeon:local-relays`, at most 32) so it asks them first before any list has

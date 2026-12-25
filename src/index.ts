@@ -395,7 +395,12 @@ export async function discoverSignalingRelays(options: {
   // Local relays first, then XOR (relays spec §2.4): the DNS directory's, then those an earlier relay list
   // on this device said were local, then the rest nearest the peer id.
   const remembered = rememberedLocalRelays();
-  const localFirst = [...localNames, ...nearest.filter((url) => remembered.has(canonicalSignalingUrl(url) || '')), ...remembered];
+  // The local relays themselves by XOR too (Dan, Dec 25: "xor and kademlia still needs to distribute peers on
+  // the local relays"), so peers spread over them instead of all asking the first.
+  const locals = [...new Set([...localNames, ...remembered])];
+  const localFirst = options.peerId && /^[0-9a-f]{40,64}$/i.test(options.peerId) && locals.length > 1
+    ? await rankSignalingServersByDistance(options.peerId, locals)
+    : locals;
   const registry = await discoverRegistryRelays({ ...options, askOrder: [...localFirst, ...nearest] });
   rememberLocalRelays(registry.filter((relay) => relay.kind === 'local' && !TUNNEL_NODE_ID_RE.test(new URL(relay.url).pathname)).map((relay) => relay.url));
   const fromRegistry = registry.filter((relay) => reachableFromThisPage(relay.url));
