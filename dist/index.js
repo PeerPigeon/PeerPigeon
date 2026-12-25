@@ -10519,7 +10519,10 @@ async function discoverSignalingRelays(options) {
     tunnelOnly: false
   })).filter((relay) => Boolean(relay.url))).catch(() => []);
   const onThisMachine = typeof globalThis.location !== "undefined" && !directRelaySupported() ? findRelayOnThisMachine(options.fetchImpl) : Promise.resolve(null);
-  const fromRegistry = (await discoverRegistryRelays(options)).filter((relay) => reachableFromThisPage(relay.url));
+  const localNames = options.directory === false ? [] : await lookupDirectRelays({ name: options.directory || DEFAULT_DIRECTORY_NAME, fetchImpl: options.fetchImpl }).then((records) => records.map((record) => canonicalSignalingUrl(String(record.name || "")) || "").filter((url) => url.startsWith("wss://"))).catch(() => []);
+  const configured = [options.bootstrapServer, ...options.fallbackServers ?? []];
+  const nearest2 = options.peerId && /^[0-9a-f]{40,64}$/i.test(options.peerId) ? await rankSignalingServersByDistance(options.peerId, configured) : configured;
+  const fromRegistry = (await discoverRegistryRelays({ ...options, askOrder: [...localNames, ...nearest2] })).filter((relay) => reachableFromThisPage(relay.url));
   const mine = await onThisMachine;
   if (mine) fromRegistry.unshift(mine);
   const direct = await directLookup;
@@ -10582,20 +10585,24 @@ async function discoverRegistryRelays(options) {
     const normalized = canonicalSignalingUrl(fallback);
     if (normalized && !records.has(normalized)) records.set(normalized, {});
   }
-  const registryUrl = new URL(bootstrap);
-  registryUrl.protocol = registryUrl.protocol === "wss:" ? "https:" : "http:";
-  registryUrl.pathname = "/api/v1/relays";
-  registryUrl.search = "";
-  registryUrl.hash = "";
   const timeoutMs = Math.max(250, options.timeoutMs ?? 4e3);
-  try {
-    const response = await Promise.race([
-      (options.fetchImpl ?? globalThis.fetch)(registryUrl.toString(), { headers: { Accept: "application/json" } }),
-      new Promise((resolve) => {
-        setTimeout(() => resolve(null), timeoutMs);
-      })
-    ]);
-    if (response?.ok) {
+  const askOrder = [...new Set([...options.askOrder ?? [], ...records.keys()].map((url) => canonicalSignalingUrl(url)).filter((url) => Boolean(url)))];
+  for (const relay of askOrder) {
+    const registryUrl = new URL(relay);
+    if (registryUrl.protocol !== "wss:" && registryUrl.protocol !== "ws:") continue;
+    if (TUNNEL_NODE_ID_RE.test(registryUrl.pathname)) continue;
+    registryUrl.protocol = registryUrl.protocol === "wss:" ? "https:" : "http:";
+    registryUrl.pathname = "/api/v1/relays";
+    registryUrl.search = "";
+    registryUrl.hash = "";
+    try {
+      const response = await Promise.race([
+        (options.fetchImpl ?? globalThis.fetch)(registryUrl.toString(), { headers: { Accept: "application/json" } }),
+        new Promise((resolve) => {
+          setTimeout(() => resolve(null), timeoutMs);
+        })
+      ]);
+      if (!response?.ok) continue;
       const body = await response.json();
       for (const record of Array.isArray(body?.relays) ? body.relays : []) {
         const normalized = canonicalSignalingUrl(typeof record === "string" ? record : String(record?.url || ""));
@@ -10604,8 +10611,9 @@ async function discoverRegistryRelays(options) {
         const known = records.get(normalized);
         if (!known || next.node_id && !known.node_id) records.set(normalized, next);
       }
+      break;
+    } catch {
     }
-  } catch {
   }
   return Promise.all(Array.from(records, async ([url, record]) => {
     const pathId = TUNNEL_NODE_ID_RE.exec(new URL(url).pathname)?.[1] ?? null;

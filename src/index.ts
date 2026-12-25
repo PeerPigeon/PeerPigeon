@@ -356,6 +356,8 @@ export async function discoverSignalingRelays(options: {
   timeoutMs?: number;
   /** DNS relay directory to read direct relays from (default _relays.peer.ooo); false for none. */
   directory?: string | false;
+  /** This peer's ID: the relays' registries are asked nearest first (XOR of node IDs). */
+  peerId?: string;
 }): Promise<RelayInfo[]> {
   // Direct relays come from one DNS-over-HTTPS lookup, read alongside the
   // registry. They are local relays a browser reaches with no cloud relay in
@@ -378,7 +380,19 @@ export async function discoverSignalingRelays(options: {
   const onThisMachine = typeof globalThis.location !== 'undefined' && !directRelaySupported()
     ? findRelayOnThisMachine(options.fetchImpl)
     : Promise.resolve(null);
-  const fromRegistry = (await discoverRegistryRelays(options)).filter((relay) => reachableFromThisPage(relay.url));
+  // Whom to ask for the relay list (Dan, Dec 25): the local relays the DNS directory names first, then the
+  // configured relays nearest this peer by XOR of node IDs, so one cloud relay being down (429) costs nothing.
+  const localNames: string[] = options.directory === false
+    ? []
+    : await lookupDirectRelays({ name: options.directory || DEFAULT_DIRECTORY_NAME, fetchImpl: options.fetchImpl })
+      .then((records) => records.map((record) => canonicalSignalingUrl(String((record as { name?: unknown }).name || '')) || '')
+        .filter((url) => url.startsWith('wss://')))
+      .catch(() => []);
+  const configured = [options.bootstrapServer, ...(options.fallbackServers ?? [])];
+  const nearest = options.peerId && /^[0-9a-f]{40,64}$/i.test(options.peerId)
+    ? await rankSignalingServersByDistance(options.peerId, configured)
+    : configured;
+  const fromRegistry = (await discoverRegistryRelays({ ...options, askOrder: [...localNames, ...nearest] })).filter((relay) => reachableFromThisPage(relay.url));
   const mine = await onThisMachine;
   if (mine) fromRegistry.unshift(mine);
   const direct = await directLookup;
@@ -437,6 +451,8 @@ async function discoverRegistryRelays(options: {
   fallbackServers?: readonly string[];
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  /** Relays whose registry to ask, in this order (default: the bootstrap, then the fallbacks). */
+  askOrder?: readonly string[];
 }): Promise<RelayInfo[]> {
   const bootstrap = canonicalSignalingUrl(options.bootstrapServer);
   if (!bootstrap) throw new Error(`Invalid FreeRTC bootstrap URL: ${options.bootstrapServer}`);
@@ -445,18 +461,26 @@ async function discoverRegistryRelays(options: {
     const normalized = canonicalSignalingUrl(fallback);
     if (normalized && !records.has(normalized)) records.set(normalized, {});
   }
-  const registryUrl = new URL(bootstrap);
-  registryUrl.protocol = registryUrl.protocol === 'wss:' ? 'https:' : 'http:';
-  registryUrl.pathname = '/api/v1/relays';
-  registryUrl.search = '';
-  registryUrl.hash = '';
   const timeoutMs = Math.max(250, options.timeoutMs ?? 4_000);
-  try {
-    const response = await Promise.race([
-      (options.fetchImpl ?? globalThis.fetch)(registryUrl.toString(), { headers: { Accept: 'application/json' } }),
-      new Promise<null>((resolve) => { setTimeout(() => resolve(null), timeoutMs); }),
-    ]);
-    if (response?.ok) {
+  // The registry is asked of the bootstrap, then of each fallback in turn until one answers: the first
+  // bootstrap being down (Dan, Dec 25: peer.ooo answering 429, Cloudflare's daily limit) no longer leaves a
+  // page with only the relays it was configured with.
+  const askOrder = [...new Set([...(options.askOrder ?? []), ...records.keys()]
+    .map((url) => canonicalSignalingUrl(url)).filter((url): url is string => Boolean(url)))];
+  for (const relay of askOrder) {
+    const registryUrl = new URL(relay);
+    if (registryUrl.protocol !== 'wss:' && registryUrl.protocol !== 'ws:') continue;
+    if (TUNNEL_NODE_ID_RE.test(registryUrl.pathname)) continue; // a tunnel's path is not a relay's own registry
+    registryUrl.protocol = registryUrl.protocol === 'wss:' ? 'https:' : 'http:';
+    registryUrl.pathname = '/api/v1/relays';
+    registryUrl.search = '';
+    registryUrl.hash = '';
+    try {
+      const response = await Promise.race([
+        (options.fetchImpl ?? globalThis.fetch)(registryUrl.toString(), { headers: { Accept: 'application/json' } }),
+        new Promise<null>((resolve) => { setTimeout(() => resolve(null), timeoutMs); }),
+      ]);
+      if (!response?.ok) continue;
       const body = await response.json() as { relays?: Array<RegistryRelayRecord | string> };
       for (const record of Array.isArray(body?.relays) ? body.relays : []) {
         const normalized = canonicalSignalingUrl(typeof record === 'string' ? record : String(record?.url || ''));
@@ -465,9 +489,10 @@ async function discoverRegistryRelays(options: {
         const known = records.get(normalized);
         if (!known || (next.node_id && !known.node_id)) records.set(normalized, next);
       }
+      break;
+    } catch {
+      // That relay's registry isn't reachable: the next one is asked. The bootstrap and fallbacks stay usable.
     }
-  } catch {
-    // The bootstrap and fallbacks stay usable when the registry is not.
   }
   return Promise.all(Array.from(records, async ([url, record]) => {
     const pathId = TUNNEL_NODE_ID_RE.exec(new URL(url).pathname)?.[1] ?? null;

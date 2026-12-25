@@ -314,3 +314,35 @@ test('an https page never picks a plain ws:// relay away from this machine', asy
     if (had) Object.defineProperty(globalThis, 'location', had); else delete globalThis.location;
   }
 });
+
+test('§2.4 the relay registry is asked of each fallback in turn when the bootstrap is down', async () => {
+  const { discoverSignalingRelays } = await import('../dist/index.js');
+  const asked = [];
+  const fetchImpl = async (url) => {
+    asked.push(String(url));
+    if (String(url).startsWith('https://peer.ooo/')) return { ok: false, status: 429, json: async () => ({}) };
+    if (String(url).startsWith('https://mini.example:8443/')) {
+      return { ok: true, json: async () => ({ relays: [{ url: 'wss://other.example/ws', relay_kind: 'local' }] }) };
+    }
+    throw new Error(`not expected: ${url}`);
+  };
+  const relays = await discoverSignalingRelays({
+    bootstrapServer: 'wss://peer.ooo/ws',
+    fallbackServers: ['wss://mini.example:8443/ws', 'wss://never.example/ws'],
+    fetchImpl,
+    directory: false,
+  });
+  const urls = relays.map((relay) => relay.url);
+  assert.ok(urls.includes('wss://other.example/ws'), `the fallback's registry was read: ${urls}`);
+  assert.deepEqual(asked.filter((u) => u.includes('/api/v1/relays')), ['https://peer.ooo/api/v1/relays', 'https://mini.example:8443/api/v1/relays']);
+});
+
+test('§2.4 the relay registries are asked nearest first by XOR of node IDs', async () => {
+  const { discoverSignalingRelays, rankSignalingServersByDistance } = await import('../dist/index.js');
+  const peerId = 'a'.repeat(63) + 'b';
+  const relays = ['wss://peer.ooo/ws', 'wss://one.example/ws', 'wss://two.example/ws', 'wss://three.example/ws'];
+  const asked = [];
+  const fetchImpl = async (url) => { asked.push(`wss://${new URL(String(url)).host}/ws`); return { ok: false, status: 429, json: async () => ({}) }; };
+  await discoverSignalingRelays({ bootstrapServer: relays[0], fallbackServers: relays.slice(1), fetchImpl, directory: false, peerId });
+  assert.deepEqual(asked, await rankSignalingServersByDistance(peerId, relays));
+});

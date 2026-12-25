@@ -2419,6 +2419,8 @@ declare function discoverSignalingRelays(options: {
     timeoutMs?: number;
     /** DNS relay directory to read direct relays from (default _relays.peer.ooo); false for none. */
     directory?: string | false;
+    /** This peer's ID: the relays' registries are asked nearest first (XOR of node IDs). */
+    peerId?: string;
 }): Promise<RelayInfo[]>;
 /**
  * Whether this page may open the relay's URL at all. An https page cannot

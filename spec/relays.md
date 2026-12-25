@@ -1,6 +1,6 @@
 # PeerPigeon and relays
 
-**Revision 1** (2026-12-10). Normative. Section numbers are stable: a later revision adds sections or
+**Revision 2** (2026-12-25; revision 1 2026-12-10). Normative. Section numbers are stable: a later revision adds sections or
 words, it does not renumber or reuse them.
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are as in RFC 2119.
@@ -47,6 +47,13 @@ distance. A relay without a 64-hex node id MUST be ignored; a URL listed twice i
 §2.3 Candidates are every direct relay (`webrtc-direct://`, from the DNS directory, or `ws://127.0.0.1:`
 on this machine), however far from the room, and then the `RELAY_CANDIDATES` (5) others nearest the
 room key. The rest follow as failover, nearest the peer id first.
+
+§2.4 (rev 2) The relay list (`/api/v1/relays`) MUST be asked of one relay at a time until one answers:
+first every local relay the DNS directory names (its `name`, a `wss://` URL), then the configured
+bootstrap and fallbacks nearest the peer id first (XOR distance, §2.2's ids; SHA-256 of the host
+when a relay's node id is unknown). A relay that does not answer, or answers with an error (429 when
+Cloudflare's daily limit is reached), is passed over. A tunnel URL (`/t/<node id>/ws`) is not asked:
+its path is not that relay's own list.
 
 ---
 
@@ -110,6 +117,6 @@ and never by a private address.
 | § | Test |
 |---|---|
 | §2, §3.1–§3.5, §4, §5 | `tests/relay-choice.test.mjs` |
-| §2.2, §3.6 | `tests/signaling-selection.test.mjs` |
+| §2.2, §2.4, §3.6 | `tests/signaling-selection.test.mjs` |
 | §6 | `tests/relay-name.test.mjs` |
 | §1 | not yet: a test that a node sends a relay nothing but signaling is added with the next relay change |
