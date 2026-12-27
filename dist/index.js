@@ -4056,7 +4056,8 @@ var StorageServerLink = class {
     const answer = await this.ask(serverId, { pp: PP, t: "stats", req: newReq(), ...sig ? { at, sig } : {}, ...sig && pass ? { by: pass.by, until: pass.until, gsig: pass.gsig } : {} });
     if (answer?.t !== "statsr") return null;
     const owner = typeof answer.owner === "string" ? answer.owner : null;
-    return answer.stats && typeof answer.stats === "object" ? { owner, stats: answer.stats } : { owner };
+    const machine = answer.stats && answer.machine && typeof answer.machine === "object" && !Array.isArray(answer.machine) ? answer.machine : void 0;
+    return answer.stats && typeof answer.stats === "object" ? { owner, stats: answer.stats, ...machine ? { machine } : {} } : { owner };
   }
   /**
    * How many were in `room` (a storage room id) from `from` to `to`, as one server saw it, asked as the
@@ -4670,6 +4671,16 @@ var StorageServer = class {
     const b = await this.store.blobUsage?.() ?? { count: 0, bytes: 0 };
     return { rooms: rooms.length, records, blobs: b.count, blobBytes: b.bytes, servers, clients: linked.length - servers };
   }
+  /** What this server tells its owner about the machine it runs on (options.machine; storage spec §10.4), or null. */
+  async machine() {
+    if (!this.options.machine) return null;
+    try {
+      const m = await this.options.machine();
+      return m && typeof m === "object" && !Array.isArray(m) ? m : null;
+    } catch {
+      return null;
+    }
+  }
   /** The owner this server was given, or null. */
   owner() {
     const value = typeof this.options.owner === "function" ? this.options.owner() : this.options.owner;
@@ -4863,7 +4874,8 @@ var StorageServer = class {
       case "stats": {
         const owner = this.owner();
         const ok = await this.askedByOwner(data);
-        this.send(from, { pp: PP, t: "statsr", req: data.req, owner, ...ok ? { stats: { ...await this.stats(), uptimeMs: Date.now() - this.startedAt } } : {} });
+        const machine = ok ? await this.machine() : null;
+        this.send(from, { pp: PP, t: "statsr", req: data.req, owner, ...ok ? { stats: { ...await this.stats(), uptimeMs: Date.now() - this.startedAt }, ...machine ? { machine } : {} } : {} });
         return;
       }
       case "roomstats": {

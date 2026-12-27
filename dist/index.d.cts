@@ -259,6 +259,7 @@ declare class StorageServerLink {
         stats?: StorageServerStats & {
             uptimeMs: number;
         };
+        machine?: Record<string, unknown>;
     } | null>;
     /**
      * How many were in `room` (a storage room id) from `from` to `to`, as one server saw it, asked as the
@@ -487,6 +488,12 @@ interface StorageServerOptions {
      * RoomStats). In memory when not given; PigeonFS keeps it in its folder.
      */
     roomStats?: RoomStatsStore;
+    /**
+     * What the server tells its owner about the machine it runs on (storage spec §10.4), with its stats and only
+     * to an ask §10.1 allows: PigeonFS gives the relay on its machine, so a relay that only its own network can
+     * reach still shows in the Console. Small and JSON; a throw or a non-object sends nothing.
+     */
+    machine?: () => Record<string, unknown> | null | Promise<Record<string, unknown> | null>;
 }
 /** A room's newest point in each step (see RoomStats.current), as a following page gets it. */
 interface RoomNow {
@@ -552,6 +559,8 @@ declare class StorageServer {
     sampleRoom(room: string, now?: number): Promise<void>;
     close(): Promise<void>;
     stats(): Promise<StorageServerStats>;
+    /** What this server tells its owner about the machine it runs on (options.machine; storage spec §10.4), or null. */
+    machine(): Promise<Record<string, unknown> | null>;
     /** The owner this server was given, or null. */
     owner(): string | null;
     private self;

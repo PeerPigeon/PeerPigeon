@@ -1,10 +1,11 @@
 # PeerPigeon storage
 
-**Revision 6** (2026-12-23). Normative. Section numbers are stable: a later revision adds sections or
+**Revision 7** (2026-12-27). Normative. Section numbers are stable: a later revision adds sections or
 words, it does not renumber or reuse them.
 
 Changelog:
 
+- Revision 7 (2026-12-27): §10.4 added. A server may tell its owner about its machine (the relay there).
 - Revision 6 (2026-12-23): §16 added. A device keeps its own records, and a room opened with `openStorage`
   syncs between the devices that have it open, as the node's own room always did (§6). Until now a room
   was kept only by its storage servers: a device that had every record of it could not give them to
@@ -288,6 +289,11 @@ until])`, `until` 0 for no end. A server MUST refuse a pass past `until`, and on
 
 §10.3 A server MUST count a room's visitors by `sha256("peerpigeon:visitor:v1:" + room + ":" + key)`,
 so it cannot tell who they are, nor link them across rooms.
+
+§10.4 A server MAY tell its owner about the machine it runs on: an object, `machine`, in the same answer as
+its stats and only to an ask §10.1 allows (PigeonFS gives the relay on its machine, so a relay that only
+its own network can reach still shows in its owner's Console). A node MUST treat it as what the server
+says, not as proven.
 
 ---
 

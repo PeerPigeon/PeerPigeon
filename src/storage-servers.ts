@@ -174,7 +174,7 @@ type Msg =
   | { pp: typeof PP; t: 'bgot'; req: string; d?: string | null; bytes?: Uint8Array }
   // Who runs a server, and (asked by that owner, signed) how it is doing: see statsText.
   | { pp: typeof PP; t: 'stats'; req: string; at?: number; sig?: string; by?: string; until?: number; gsig?: string }
-  | { pp: typeof PP; t: 'statsr'; req: string; owner: string | null; stats?: StorageServerStats & { uptimeMs: number } }
+  | { pp: typeof PP; t: 'statsr'; req: string; owner: string | null; stats?: StorageServerStats & { uptimeMs: number }; machine?: Record<string, unknown> }
   // The owner taking a pass back (or giving it back: restore), signed: see revokeText.
   | { pp: typeof PP; t: 'revoke'; req: string; member: string; at: number; sig: string; restore?: boolean }
   | { pp: typeof PP; t: 'revoked'; req: string; ok: boolean }
@@ -643,7 +643,7 @@ export class StorageServerLink {
    * Who runs a server, and its stats when `sign` (the owner's signer, given the text to sign) is that
    * owner's. Links to the server first if needed (waiting up to `waitMs`); null if it cannot be reached.
    */
-  async serverStats(serverId: string, sign?: (text: string) => Promise<string>, waitMs = 6_000, pass?: StatsPass): Promise<{ owner: string | null; stats?: StorageServerStats & { uptimeMs: number } } | null> {
+  async serverStats(serverId: string, sign?: (text: string) => Promise<string>, waitMs = 6_000, pass?: StatsPass): Promise<{ owner: string | null; stats?: StorageServerStats & { uptimeMs: number }; machine?: Record<string, unknown> } | null> {
     if (!this.node.getConnectedPeers().includes(serverId)) {
       this.node.connectToPeer(serverId);
       const until = Date.now() + waitMs;
@@ -655,7 +655,9 @@ export class StorageServerLink {
     const answer = await this.ask(serverId, { pp: PP, t: 'stats', req: newReq(), ...(sig ? { at, sig } : {}), ...(sig && pass ? { by: pass.by, until: pass.until, gsig: pass.gsig } : {}) });
     if (answer?.t !== 'statsr') return null;
     const owner = typeof answer.owner === 'string' ? answer.owner : null;
-    return answer.stats && typeof answer.stats === 'object' ? { owner, stats: answer.stats } : { owner };
+    // What the server says about its machine (storage spec §10.4): only with its stats, and only as it says it.
+    const machine = answer.stats && answer.machine && typeof answer.machine === 'object' && !Array.isArray(answer.machine) ? answer.machine : undefined;
+    return answer.stats && typeof answer.stats === 'object' ? { owner, stats: answer.stats, ...(machine ? { machine } : {}) } : { owner };
   }
 
   /**
@@ -1195,6 +1197,12 @@ export interface StorageServerOptions {
    * RoomStats). In memory when not given; PigeonFS keeps it in its folder.
    */
   roomStats?: RoomStatsStore;
+  /**
+   * What the server tells its owner about the machine it runs on (storage spec §10.4), with its stats and only
+   * to an ask §10.1 allows: PigeonFS gives the relay on its machine, so a relay that only its own network can
+   * reach still shows in the Console. Small and JSON; a throw or a non-object sends nothing.
+   */
+  machine?: () => Record<string, unknown> | null | Promise<Record<string, unknown> | null>;
 }
 
 /** A room's newest point in each step (see RoomStats.current), as a following page gets it. */
@@ -1344,6 +1352,15 @@ export class StorageServer {
     const servers = linked.filter((id) => this.node.getPeerRole(id) === STORAGE_SERVER_ROLE).length;
     const b = (await this.store.blobUsage?.()) ?? { count: 0, bytes: 0 };
     return { rooms: rooms.length, records, blobs: b.count, blobBytes: b.bytes, servers, clients: linked.length - servers };
+  }
+
+  /** What this server tells its owner about the machine it runs on (options.machine; storage spec §10.4), or null. */
+  async machine(): Promise<Record<string, unknown> | null> {
+    if (!this.options.machine) return null;
+    try {
+      const m = await this.options.machine();
+      return m && typeof m === 'object' && !Array.isArray(m) ? m : null;
+    } catch { return null; }
   }
 
   /** The owner this server was given, or null. */
@@ -1543,7 +1560,8 @@ export class StorageServer {
         // Who runs it, to anyone; its numbers, only to an ask its owner signed for this server, recently.
         const owner = this.owner();
         const ok = await this.askedByOwner(data);
-        this.send(from, { pp: PP, t: 'statsr', req: data.req, owner, ...(ok ? { stats: { ...(await this.stats()), uptimeMs: Date.now() - this.startedAt } } : {}) });
+        const machine = ok ? await this.machine() : null;
+        this.send(from, { pp: PP, t: 'statsr', req: data.req, owner, ...(ok ? { stats: { ...(await this.stats()), uptimeMs: Date.now() - this.startedAt }, ...(machine ? { machine } : {}) } : {}) });
         return;
       }
       case 'roomstats': {

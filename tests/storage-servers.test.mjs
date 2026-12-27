@@ -398,6 +398,27 @@ test('a server tells anyone its owner, and only its owner its stats', async () =
   await link.close(); await server.close(); await unowned.close(); await storage.close();
 });
 
+test('a server tells only its owner about its machine (storage spec §10.4)', async () => {
+  const { generateRandomPair, signMessage } = await import('unsea');
+  const owner = await generateRandomPair();
+  const stranger = await generateRandomPair();
+  const scope = makeScope();
+  const relay = { id: 'r1', url: 'ws://192.168.1.20:8788/ws', federated: false }
+  const server = new StorageServer(scope.node(hex('s'), STORAGE_SERVER_ROLE), undefined, { owner: () => owner.pub, machine: () => ({ relay }) });
+  await server.start();
+  const broken = new StorageServer(scope.node(hex('b'), STORAGE_SERVER_ROLE), undefined, { owner: () => owner.pub, machine: () => { throw new Error('no relay') } });
+  await broken.start();
+  const { storage, link } = await peer(scope, 'p');
+  await settle();
+  assert.equal((await link.serverStats(hex('s'))).machine, undefined, 'not to anyone');
+  assert.equal((await link.serverStats(hex('s'), (text) => signMessage(text, stranger.priv))).machine, undefined, 'not to someone else');
+  const mine = await link.serverStats(hex('s'), (text) => signMessage(text, owner.priv));
+  assert.deepEqual(mine.machine, { relay }, 'to its owner, with its stats');
+  const b = await link.serverStats(hex('b'), (text) => signMessage(text, owner.priv));
+  assert.ok(b.stats && b.machine === undefined, 'a machine() that throws: stats still, no machine');
+  await link.close(); await server.close(); await broken.close(); await storage.close();
+});
+
 test('someone holding the owner\'s pass gets the stats too, until it runs out', async () => {
   const { generateRandomPair, signMessage } = await import('unsea');
   const { grantText } = await import('../dist/index.js');
