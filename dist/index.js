@@ -1135,11 +1135,22 @@ function signAsPeer(text, privateKey) {
   const hash = sha256(encoder.encode(text));
   return bytesToB64Url(p256.sign(hash, b64UrlToBytes(privateKey), { lowS: true }).toCompactRawBytes());
 }
+var verified = /* @__PURE__ */ new Map();
+var VERIFIED_MAX = 2e4;
 function verifyAsPeer(text, signature, publicKey) {
   try {
     const sig = b64UrlToBytes(signature);
     if (sig.length !== 64) return false;
-    return p256.verify(sig, sha256(encoder.encode(text)), publicKeyBytes(publicKey), { lowS: true, format: "compact" });
+    const hash = sha256(encoder.encode(text));
+    const key = `${publicKey}
+${signature}
+${bytesToHex(hash)}`;
+    const known = verified.get(key);
+    if (known !== void 0) return known;
+    const ok = p256.verify(sig, hash, publicKeyBytes(publicKey), { lowS: true, format: "compact" });
+    if (verified.size >= VERIFIED_MAX) verified.clear();
+    verified.set(key, ok);
+    return ok;
   } catch {
     return false;
   }

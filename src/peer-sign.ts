@@ -46,12 +46,28 @@ export function signAsPeer(text: string, privateKey: string): string {
   return bytesToB64Url(p256.sign(hash, b64UrlToBytes(privateKey), { lowS: true }).toCompactRawBytes());
 }
 
+/**
+ * Answers already worked out, by key, signature and the text's hash: the same three always give the same
+ * answer. Membership gossip brings each peer's signed entry again and again (from every neighbour, at every
+ * renewal), and checking each copy in JavaScript kept an older machine's storage server (the iMac, Dec 27)
+ * at a full core, a third of it in verify, so slow to answer that no new link to it could form.
+ */
+const verified = new Map<string, boolean>();
+const VERIFIED_MAX = 20_000;
+
 /** Whether `signature` is `publicKey`'s over `text`. */
 export function verifyAsPeer(text: string, signature: string, publicKey: string): boolean {
   try {
     const sig = b64UrlToBytes(signature);
     if (sig.length !== 64) return false;
-    return p256.verify(sig, sha256(encoder.encode(text)), publicKeyBytes(publicKey), { lowS: true, format: 'compact' });
+    const hash = sha256(encoder.encode(text));
+    const key = `${publicKey}\n${signature}\n${bytesToHex(hash)}`;
+    const known = verified.get(key);
+    if (known !== undefined) return known;
+    const ok = p256.verify(sig, hash, publicKeyBytes(publicKey), { lowS: true, format: 'compact' });
+    if (verified.size >= VERIFIED_MAX) verified.clear();
+    verified.set(key, ok);
+    return ok;
   } catch {
     return false;
   }
