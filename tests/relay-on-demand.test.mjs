@@ -56,6 +56,20 @@ test('on-demand relay is requested only when the mesh can carry signaling', () =
   });
 });
 
+test('storage.md §18 a storage server keeps its relay: never released on demand', () => {
+  withQuietSockets(() => {
+    const server = new FreeRTCClientAdapter('wss://relay.example/ws', { peerId: PEER_ID, meshSignaling, role: 'storage' });
+    const helper = new FreeRTCClientAdapter('wss://relay.example/ws', { peerId: PEER_ID, meshSignaling, role: 'ai' });
+    try {
+      for (const adapter of [server, helper]) adapter.connect();
+      assert.equal(server.client.relayMode, 'always');
+      assert.equal(helper.client.relayMode, 'on-demand', 'other roles still release it');
+    } finally {
+      for (const adapter of [server, helper]) adapter.disconnect();
+    }
+  });
+});
+
 test('a relay released on purpose still counts as connected', () => {
   withQuietSockets(() => {
     const adapter = new FreeRTCClientAdapter('wss://relay.example/ws', { peerId: PEER_ID, meshSignaling });

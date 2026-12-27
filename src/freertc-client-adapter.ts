@@ -225,7 +225,9 @@ export class FreeRTCClientAdapter {
     this.trickleIce = options?.trickleIce ?? true;
     this.meshSignaling = options?.meshSignaling ?? null;
     // A released relay is only safe when negotiation can travel by mesh.
-    this.relayOnDemand = (options?.relayOnDemand ?? true) && this.meshSignaling !== null;
+    // A storage server keeps its relay (storage.md §18): apps and the Console find servers in the relays'
+    // lists, and one that let its relay go on a healthy mesh (relay on demand) left every list until it came back.
+    this.relayOnDemand = (options?.relayOnDemand ?? true) && this.meshSignaling !== null && this.role !== 'storage';
     this.relayHold = options?.relayHold ?? null;
     this.addSelfAlias(this.requestedPeerId);
     this.addSelfAlias(this.previousPeerId);

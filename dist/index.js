@@ -121,7 +121,7 @@ var FreeRTCClientAdapter = class {
     this.defaultIceServers = options?.iceServers ?? null;
     this.trickleIce = options?.trickleIce ?? true;
     this.meshSignaling = options?.meshSignaling ?? null;
-    this.relayOnDemand = (options?.relayOnDemand ?? true) && this.meshSignaling !== null;
+    this.relayOnDemand = (options?.relayOnDemand ?? true) && this.meshSignaling !== null && this.role !== "storage";
     this.relayHold = options?.relayHold ?? null;
     this.addSelfAlias(this.requestedPeerId);
     this.addSelfAlias(this.previousPeerId);
@@ -4581,6 +4581,8 @@ var StorageServer = class {
     this.stopped = false;
     this.rebalancing = null;
     this.rebalanceAgain = false;
+    /** Copies waiting for the receiving server's answer ('back'), by req. */
+    this.copies = /* @__PURE__ */ new Map();
     const kept = /* @__PURE__ */ new Set();
     this.history = new RoomStats(options.roomStats);
     this.revoked = options.revoked ?? { has: (m) => kept.has(m), set: (m, r) => {
@@ -4804,6 +4806,10 @@ var StorageServer = class {
   async onMessage(from, data) {
     if (!isMsg(data)) return;
     switch (data.t) {
+      case "back": {
+        if (typeof data.req === "string") this.copies.get(data.req)?.(data.ok === true);
+        return;
+      }
       case "put": {
         if (!validRecord(data.rec) || !validId(data.write)) return void this.send(from, { pp: PP, t: "ack", req: data.req, ok: false, why: "bad" });
         const rec = {
@@ -5031,14 +5037,31 @@ var StorageServer = class {
         const d = toB64(sealed);
         const lease = await this.store.blobLease?.(addr) != null;
         const sent = [];
+        const started = Date.now();
         for (const id of todo) {
-          if (await this.sendInTurn(id, { pp: PP, t: "bput", addr, d, ...lease ? { lease: 1 } : {} })) sent.push(id);
+          if (await this.copyBlob(id, { pp: PP, t: "bput", addr, d, ...lease ? { lease: 1 } : {} })) sent.push(id);
           else stalled.add(id);
         }
         if (sent.length) this.placedBlobs.set(addr, [...given.filter((id) => closest.includes(id)), ...sent]);
-        await new Promise((r) => setTimeout(r, BLOB_COPY_GAP_MS));
+        await new Promise((r) => setTimeout(r, Math.max(BLOB_COPY_GAP_MS, Date.now() - started)));
       }
     }
+  }
+  /** One blob to another server, true once it says it kept it (BLOB_PUT_MS at most). */
+  copyBlob(peerId, msg) {
+    const req = newReq();
+    return new Promise((resolve) => {
+      const done = (ok) => {
+        clearTimeout(timer);
+        this.copies.delete(req);
+        resolve(ok);
+      };
+      const timer = setTimeout(() => done(false), BLOB_PUT_MS);
+      this.copies.set(req, done);
+      void this.sendInTurn(peerId, { ...msg, req }).then((went) => {
+        if (!went) this.copies.get(req)?.(false);
+      });
+    });
   }
   /** One message to a linked peer, waiting (up to 15 s) while its send buffer is full; false if it didn't go. */
   async sendInTurn(peerId, msg) {

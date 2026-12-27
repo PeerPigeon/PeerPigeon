@@ -591,6 +591,10 @@ declare class StorageServer {
      * and when one leaves, the next closest gets its rooms.
      */
     private rebalanceNow;
+    /** Copies waiting for the receiving server's answer ('back'), by req. */
+    private copies;
+    /** One blob to another server, true once it says it kept it (BLOB_PUT_MS at most). */
+    private copyBlob;
     /** One message to a linked peer, waiting (up to 15 s) while its send buffer is full; false if it didn't go. */
     private sendInTurn;
 }

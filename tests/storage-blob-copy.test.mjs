@@ -77,7 +77,7 @@ const hex = (c) => c.repeat(64);
 const settle = (ms = 50) => new Promise((r) => setTimeout(r, ms));
 const addr = (i) => (i + 1).toString(16).padStart(64, '0');
 
-test('§17 a server copies its blobs to another one at a time, and every one arrives', { timeout: 120_000 }, async () => {
+test('§17 §17.1 a server copies its blobs to another one at a time, paced by the answers, and every one arrives', { timeout: 120_000 }, async () => {
   const scope = makeScope();
   // 48 blobs of 64 KB: about 3 MB, some 16 s on this link, past the 15 s a refused send is retried for.
   const COUNT = 48, SIZE = 64 * 1024;
@@ -88,8 +88,18 @@ test('§17 a server copies its blobs to another one at a time, and every one arr
   const toNode = scope.node(hex('2'), STORAGE_SERVER_ROLE);
   // Count what the link refused (a full send buffer): every blob at once makes thousands of refused retries.
   let refused = 0;
+  // §17.1: blobs sent with a req and not answered yet; never more than one.
+  const waiting = new Set();
+  let mostWaiting = 0;
   const send = fromNode.sendDirect;
-  fromNode.sendDirect = (to, data) => { const r = send(to, data); if (r === null) refused++; return r; };
+  fromNode.sendDirect = (to, data) => {
+    const r = send(to, data);
+    if (r === null) refused++;
+    else if (data?.t === 'bput') { assert.equal(typeof data.req, 'string', 'a copied blob carries a req'); waiting.add(data.req); mostWaiting = Math.max(mostWaiting, waiting.size); }
+    return r;
+  };
+  const answer = toNode.sendDirect;
+  toNode.sendDirect = (to, data) => { if (data?.t === 'back') waiting.delete(data.req); return answer(to, data); };
   const to = new StorageServer(toNode, toStore);
   const from = new StorageServer(fromNode, fromStore);
   try {
@@ -106,6 +116,7 @@ test('§17 a server copies its blobs to another one at a time, and every one arr
     }
     assert.equal(have, COUNT, `every blob arrived (${have} of ${COUNT} in ${Date.now() - t0} ms)`);
     assert.ok(refused < 200, `the link refused ${refused} sends (one blob waiting at a time, not every blob)`);
+    assert.equal(mostWaiting, 1, `at most one blob waited for an answer at a time (saw ${mostWaiting})`);
     for (let i = 0; i < COUNT; i++) assert.equal((await toStore.getBlob(addr(i)))[0], i % 256, `blob ${i} whole`);
   } finally {
     await from.close(); await to.close(); scope.close();

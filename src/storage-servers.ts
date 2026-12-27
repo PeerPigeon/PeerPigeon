@@ -1480,6 +1480,11 @@ export class StorageServer {
   private async onMessage(from: string, data: unknown): Promise<void> {
     if (!isMsg(data)) return;
     switch (data.t) {
+      case 'back': {
+        // Another server's answer to a blob this one copied to it (§17.1).
+        if (typeof data.req === 'string') this.copies.get(data.req)?.(data.ok === true);
+        return;
+      }
       case 'put': {
         if (!validRecord(data.rec) || !validId(data.write)) return void this.send(from, { pp: PP, t: 'ack', req: data.req, ok: false, why: 'bad' });
         const rec: ServerRecord = {
@@ -1697,17 +1702,33 @@ export class StorageServer {
         const d = toB64(sealed);
         const lease = (await this.store.blobLease?.(addr)) != null;
         const sent: string[] = [];
+        const started = Date.now();
         for (const id of todo) {
-          // Waits while that server's send buffer is full: one blob in flight, not every blob at once.
-          if (await this.sendInTurn(id, { pp: PP, t: 'bput', addr, d, ...(lease ? { lease: 1 as const } : {}) })) sent.push(id);
-          else stalled.add(id); // took nothing for a while (or gone): the rest of its blobs wait for the next look
+          // The next blob waits for that server's answer to this one (§17.1): the receiver sets the pace.
+          if (await this.copyBlob(id, { pp: PP, t: 'bput', addr, d, ...(lease ? { lease: 1 as const } : {}) })) sent.push(id);
+          else stalled.add(id); // didn't take it (gone, full, or no answer): the rest of its blobs wait for the next look
         }
-        // Given only once sent: a blob that didn't go is offered again.
+        // Given only once kept there: a blob that didn't go is offered again.
         if (sent.length) this.placedBlobs.set(addr, [...given.filter((id) => closest.includes(id)), ...sent]);
-        // A pause between blobs, so the server goes on answering (links, stats, records) while it copies.
-        await new Promise((r) => setTimeout(r, BLOB_COPY_GAP_MS));
+        // Then a pause at least as long as the blob took (§17.1), so each server spends at most about half its
+        // time copying and goes on answering links, stats and records meanwhile.
+        await new Promise((r) => setTimeout(r, Math.max(BLOB_COPY_GAP_MS, Date.now() - started)));
       }
     }
+  }
+
+  /** Copies waiting for the receiving server's answer ('back'), by req. */
+  private copies = new Map<string, (ok: boolean) => void>();
+
+  /** One blob to another server, true once it says it kept it (BLOB_PUT_MS at most). */
+  private copyBlob(peerId: string, msg: Msg & { t: 'bput' }): Promise<boolean> {
+    const req = newReq();
+    return new Promise((resolve) => {
+      const done = (ok: boolean) => { clearTimeout(timer); this.copies.delete(req); resolve(ok); };
+      const timer = setTimeout(() => done(false), BLOB_PUT_MS);
+      this.copies.set(req, done);
+      void this.sendInTurn(peerId, { ...msg, req }).then((went) => { if (!went) this.copies.get(req)?.(false); });
+    });
   }
 
   /** One message to a linked peer, waiting (up to 15 s) while its send buffer is full; false if it didn't go. */
