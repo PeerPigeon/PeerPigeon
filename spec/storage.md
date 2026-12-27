@@ -1,10 +1,12 @@
 # PeerPigeon storage
 
-**Revision 7** (2026-12-27). Normative. Section numbers are stable: a later revision adds sections or
+**Revision 8** (2026-12-27). Normative. Section numbers are stable: a later revision adds sections or
 words, it does not renumber or reuse them.
 
 Changelog:
 
+- Revision 8 (2026-12-27): §17 added. A server copies its blobs to another one at a time, and counts one as
+  given only once it went out.
 - Revision 7 (2026-12-27): §10.4 added. A server may tell its owner about its machine (the relay there).
 - Revision 6 (2026-12-23): §16 added. A device keeps its own records, and a room opened with `openStorage`
   syncs between the devices that have it open, as the node's own room always did (§6). Until now a room
@@ -321,6 +323,7 @@ and on storage servers, which are nodes.
 | §15.1, §15.2, §15.3 | `tests/storage-pull.test.mjs` |
 | §15.4, §15.5 | `tests/storage-server-pace.test.mjs` |
 | §16.1, §16.2, §16.3, §16.4 | `tests/storage-own-data.test.mjs` |
+| §17 | `tests/storage-blob-copy.test.mjs` |
 
 ---
 
@@ -415,4 +418,15 @@ apply as to any change from a peer.
 §16.4 A node that has a room's records MUST give them to another node with that room open over the mesh
 alone, with no storage server linked: a node that replicates a prefix of the room receives every record
 under it from a neighbour that holds them (§6.2).
+
+---
+
+## §17 Copying blobs between servers
+
+A server copying its blobs to the other servers closest to them (§8) MUST have at most one blob waiting for a
+given server's send buffer at a time, and MUST count a blob as given to that server only once it went out; one
+that didn't go is offered again. It SHOULD leave a pause between blobs, so it goes on answering (links, stats,
+records) while it copies. (The maintainer, Dec 27, 2026: the Mac mini copying 43 GB to a new iMac put every
+blob into the link at once; each one the link refused was retried on its own timer and dropped after 15 s,
+counted as given, and the iMac's server, kept at a full core, answered nobody.)
 
