@@ -1,10 +1,12 @@
 # PeerPigeon storage
 
-**Revision 8** (2026-12-27). Normative. Section numbers are stable: a later revision adds sections or
+**Revision 10** (2026-12-27). Normative. Section numbers are stable: a later revision adds sections or
 words, it does not renumber or reuse them.
 
 Changelog:
 
+- Revision 10 (2026-12-27): §18 added. A storage server keeps its relay.
+- Revision 9 (2026-12-27): §17.1 added. The receiving server sets the pace of a copy.
 - Revision 8 (2026-12-27): §17 added. A server copies its blobs to another one at a time, and counts one as
   given only once it went out.
 - Revision 7 (2026-12-27): §10.4 added. A server may tell its owner about its machine (the relay there).
@@ -323,7 +325,8 @@ and on storage servers, which are nodes.
 | §15.1, §15.2, §15.3 | `tests/storage-pull.test.mjs` |
 | §15.4, §15.5 | `tests/storage-server-pace.test.mjs` |
 | §16.1, §16.2, §16.3, §16.4 | `tests/storage-own-data.test.mjs` |
-| §17 | `tests/storage-blob-copy.test.mjs` |
+| §17, §17.1 | `tests/storage-blob-copy.test.mjs` |
+| §18 | `tests/relay-on-demand.test.mjs` |
 
 ---
 
@@ -429,4 +432,19 @@ that didn't go is offered again. It SHOULD leave a pause between blobs, so it go
 records) while it copies. (The maintainer, Dec 27, 2026: the Mac mini copying 43 GB to a new iMac put every
 blob into the link at once; each one the link refused was retried on its own timer and dropped after 15 s,
 counted as given, and the iMac's server, kept at a full core, answered nobody.)
+
+§17.1 The receiving server sets the pace. A server copying a blob to another MUST send it with a `req` and wait
+for that server's answer (`back`, which every version sends) before sending it the next one, and SHOULD then
+pause at least as long as that blob took, so each server spends at most about half its time on the copy. A blob
+counts as given only when the answer says it was kept. (The maintainer, Dec 27, 2026: with only §17, the Mac mini
+still sent faster than the iMac could take in, and each was at a full core in turn.)
+
+---
+
+## §18 A storage server keeps its relay
+
+A node with the storage server role (§1) MUST keep its relay link while it runs: it MUST NOT let relay on demand
+(PSP §19) release it, however healthy its mesh. Apps and the Console find servers in the relays' lists. (The
+maintainer, Dec 27, 2026: the iMac's server, linked to 19 peers, had let its relay go, so no relay listed it and
+the Console couldn't find it.)
 
