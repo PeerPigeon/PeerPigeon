@@ -580,6 +580,8 @@ declare class StorageServer {
     /** An ask signed, for this server and recently, by its owner or by someone holding the owner's pass. */
     private askedByOwner;
     private onMessage;
+    /** Set by close(): a copy under way stops at its next blob. */
+    private stopped;
     private rebalancing;
     private rebalanceAgain;
     rebalance(): Promise<void>;
@@ -589,6 +591,8 @@ declare class StorageServer {
      * and when one leaves, the next closest gets its rooms.
      */
     private rebalanceNow;
+    /** One message to a linked peer, waiting (up to 15 s) while its send buffer is full; false if it didn't go. */
+    private sendInTurn;
 }
 
 /**

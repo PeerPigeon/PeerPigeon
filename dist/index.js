@@ -3639,6 +3639,7 @@ function batches(items) {
   if (cur.length) out.push(cur);
   return out;
 }
+var BLOB_COPY_GAP_MS = 20;
 async function sendLater(node, peerId, msg) {
   for (let wait = 50, spent = 0; spent < 15e3; spent += wait, wait = Math.min(500, wait * 2)) {
     await new Promise((r) => setTimeout(r, wait));
@@ -4576,6 +4577,8 @@ var StorageServer = class {
     this.sweeper = null;
     /** §15.4: each peer's listing parts not yet in its link, in order, and whether they are being sent. */
     this.listingQueues = /* @__PURE__ */ new Map();
+    /** Set by close(): a copy under way stops at its next blob. */
+    this.stopped = false;
     this.rebalancing = null;
     this.rebalanceAgain = false;
     const kept = /* @__PURE__ */ new Set();
@@ -4666,6 +4669,7 @@ var StorageServer = class {
     }
   }
   async close() {
+    this.stopped = true;
     if (this.timer) clearInterval(this.timer);
     if (this.sampler) clearInterval(this.sampler);
     if (this.sweeper) clearInterval(this.sweeper);
@@ -5015,19 +5019,31 @@ var StorageServer = class {
       this.placed.set(room, [...given.filter((id) => closest.includes(id)), ...done]);
     }
     if (this.store.blobs && this.store.getBlob) {
+      const stalled = /* @__PURE__ */ new Set();
       for (const addr of await this.store.blobs()) {
+        if (this.stopped) return;
         const closest = closestIds(addr, servers, this.hashed).filter((id) => id !== selfId);
         const given = this.placedBlobs.get(addr) ?? [];
-        const todo = closest.filter((id) => !given.includes(id) && linked.has(id));
+        const todo = closest.filter((id) => !given.includes(id) && !stalled.has(id) && this.node.getConnectedPeers().includes(id));
         if (!todo.length) continue;
         const sealed = await this.store.getBlob(addr);
         if (!sealed) continue;
         const d = toB64(sealed);
         const lease = await this.store.blobLease?.(addr) != null;
-        for (const id of todo) this.send(id, { pp: PP, t: "bput", addr, d, ...lease ? { lease: 1 } : {} });
-        this.placedBlobs.set(addr, [...given.filter((id) => closest.includes(id)), ...todo]);
+        const sent = [];
+        for (const id of todo) {
+          if (await this.sendInTurn(id, { pp: PP, t: "bput", addr, d, ...lease ? { lease: 1 } : {} })) sent.push(id);
+          else stalled.add(id);
+        }
+        if (sent.length) this.placedBlobs.set(addr, [...given.filter((id) => closest.includes(id)), ...sent]);
+        await new Promise((r) => setTimeout(r, BLOB_COPY_GAP_MS));
       }
     }
+  }
+  /** One message to a linked peer, waiting (up to 15 s) while its send buffer is full; false if it didn't go. */
+  async sendInTurn(peerId, msg) {
+    if (this.node.sendDirect(peerId, msg) !== null) return true;
+    return sendLater(this.node, peerId, msg);
   }
 };
 

@@ -270,6 +270,13 @@ function batches<T>(items: T[]): T[][] {
 }
 
 /** Sends again until the channel takes it (its buffer drains) or the peer is gone; up to 15 s. */
+/**
+ * The pause between two blobs a server copies to another (storage.md §17): a server copying a whole store
+ * (the Mac mini's 43 GB to a new iMac, Dec 27) put every blob into the link at once, each refused one retried on
+ * its own timer and re-signed each time, kept a core busy, and answered nobody: no new link to it formed.
+ */
+const BLOB_COPY_GAP_MS = 20;
+
 async function sendLater(node: PeerPigeonNode, peerId: string, msg: unknown): Promise<boolean> {
   for (let wait = 50, spent = 0; spent < 15_000; spent += wait, wait = Math.min(500, wait * 2)) {
     await new Promise((r) => setTimeout(r, wait));
@@ -1337,6 +1344,7 @@ export class StorageServer {
   }
 
   async close(): Promise<void> {
+    this.stopped = true;
     if (this.timer) clearInterval(this.timer);
     if (this.sampler) clearInterval(this.sampler);
     if (this.sweeper) clearInterval(this.sweeper);
@@ -1641,6 +1649,8 @@ export class StorageServer {
     }
   }
 
+  /** Set by close(): a copy under way stops at its next blob. */
+  private stopped = false;
   private rebalancing: Promise<void> | null = null;
   private rebalanceAgain = false;
   rebalance(): Promise<void> {
@@ -1673,20 +1683,36 @@ export class StorageServer {
       }
       this.placed.set(room, [...given.filter((id) => closest.includes(id)), ...done]);
     }
-    // Blobs: each to the closest servers it was not given yet.
+    // Blobs: each to the closest servers it was not given yet, one at a time (storage.md §17).
     if (this.store.blobs && this.store.getBlob) {
+      const stalled = new Set<string>();
       for (const addr of await this.store.blobs()) {
+        if (this.stopped) return;
         const closest = closestIds(addr, servers, this.hashed).filter((id) => id !== selfId);
         const given = this.placedBlobs.get(addr) ?? [];
-        const todo = closest.filter((id) => !given.includes(id) && linked.has(id));
+        const todo = closest.filter((id) => !given.includes(id) && !stalled.has(id) && this.node.getConnectedPeers().includes(id));
         if (!todo.length) continue;
         const sealed = await this.store.getBlob(addr);
         if (!sealed) continue;
         const d = toB64(sealed);
         const lease = (await this.store.blobLease?.(addr)) != null;
-        for (const id of todo) this.send(id, { pp: PP, t: 'bput', addr, d, ...(lease ? { lease: 1 as const } : {}) });
-        this.placedBlobs.set(addr, [...given.filter((id) => closest.includes(id)), ...todo]);
+        const sent: string[] = [];
+        for (const id of todo) {
+          // Waits while that server's send buffer is full: one blob in flight, not every blob at once.
+          if (await this.sendInTurn(id, { pp: PP, t: 'bput', addr, d, ...(lease ? { lease: 1 as const } : {}) })) sent.push(id);
+          else stalled.add(id); // took nothing for a while (or gone): the rest of its blobs wait for the next look
+        }
+        // Given only once sent: a blob that didn't go is offered again.
+        if (sent.length) this.placedBlobs.set(addr, [...given.filter((id) => closest.includes(id)), ...sent]);
+        // A pause between blobs, so the server goes on answering (links, stats, records) while it copies.
+        await new Promise((r) => setTimeout(r, BLOB_COPY_GAP_MS));
       }
     }
+  }
+
+  /** One message to a linked peer, waiting (up to 15 s) while its send buffer is full; false if it didn't go. */
+  private async sendInTurn(peerId: string, msg: Msg): Promise<boolean> {
+    if (this.node.sendDirect(peerId, msg) !== null) return true;
+    return sendLater(this.node, peerId, msg);
   }
 }
