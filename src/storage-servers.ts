@@ -1780,7 +1780,13 @@ export class StorageServer {
         for (const part of batches(recs)) {
           const how = await this.syncPart(id, part);
           if (how === 'full') { this.fullUntil.set(id, Date.now() + SYNC_FULL_MS); return; }
-          if (how === 'unknown') return; // not answering: still owed, tried again at the next look
+          if (how === 'unknown') {
+            // Not answering: still owed, tried again at the next look, after the other rooms (one it can't
+            // take in, a damaged file there, must not keep them waiting).
+            const left = rooms.get(room);
+            if (left) { rooms.delete(room); rooms.set(room, left); }
+            return;
+          }
           this.settle(id, part);
           if (this.stopped) return;
         }

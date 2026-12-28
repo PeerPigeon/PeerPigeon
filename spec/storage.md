@@ -473,7 +473,8 @@ wait a minute before trying that server again.
 §19.3 A server from before this revision ignores the `req`. When no `back` comes, the sender MUST ask that server
 for one of the records it sent (`get`): the records are given when it has it as new, and are sent again when it
 doesn't. A server that answers the `get` three times and still doesn't have the record is refusing it: no longer
-owed. One that answers nothing is still owed.
+owed. One that answers nothing is still owed, and the next look MUST start with another room it is owed, so one
+room that server can't take in doesn't keep the others from it.
 
 §19.4 A server MUST have at most one unanswered `sync` of owed records waiting per other server, apart from the
 records it takes meanwhile, which it sends at once. So a new server is not flooded, and a write doesn't wait

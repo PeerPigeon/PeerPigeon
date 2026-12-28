@@ -152,6 +152,20 @@ test('§19.3 a server from before this revision, which answers no sync, still ge
   } finally { await s.close(); }
 });
 
+test('§19.3 a room the other server gives no answer about does not keep the other rooms from it', { timeout: 60_000 }, async () => {
+  const scope = makeScope(); scope.auto = false;
+  const s = await two(scope);
+  try {
+    const bad = hex('0'), rec = { slot: hex('d'), tag: 'c'.repeat(16), at: 5, wh: hex('b'), blob: { iv: 'x', data: 'y' } };
+    await s.as.put({ ...rec, room: bad }); // first in line
+    await s.as.put({ ...rec, room });
+    const get = s.bs.get.bind(s.bs);
+    s.bs.get = async (r, slot) => { if (r === bad) throw new Error('a damaged file'); return get(r, slot); };
+    scope.link(s.a, s.b);
+    await until('the other room arrives', async () => (await at(s.bs, hex('d'))) === 5, 40_000);
+  } finally { await s.close(); }
+});
+
 test('§19.4 a new server is handed a big room one part at a time, and a write meanwhile does not wait', { timeout: 60_000 }, async () => {
   const scope = makeScope(); scope.auto = false;
   const s = await two(scope);

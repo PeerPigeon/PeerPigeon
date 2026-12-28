@@ -5212,7 +5212,14 @@ var StorageServer = class {
             this.fullUntil.set(id, Date.now() + SYNC_FULL_MS);
             return;
           }
-          if (how === "unknown") return;
+          if (how === "unknown") {
+            const left = rooms.get(room);
+            if (left) {
+              rooms.delete(room);
+              rooms.set(room, left);
+            }
+            return;
+          }
           this.settle(id, part);
           if (this.stopped) return;
         }
