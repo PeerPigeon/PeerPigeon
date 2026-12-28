@@ -1,7 +1,12 @@
 # PeerPigeon mesh
 
-**Revision 3** (2026-12-17). Normative. Section numbers are stable: a later revision adds sections or
+**Revision 4** (2026-12-27). Normative. Section numbers are stable: a later revision adds sections or
 words, it does not renumber or reuse them.
+
+Changelog:
+
+- Revision 4 (2026-12-27): §0.1 relaxed. An identity that lasts only while the peer runs may be P-256 alone.
+  Nothing on the wire changes.
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are as in RFC 2119.
 
@@ -24,8 +29,14 @@ in the tests.
 
 ## §0 Post-quantum is required
 
-§0.1 A peer's identity MUST include an ML-DSA-65 key, and everything a peer signs (§3) MUST be an UnSea
-hybrid signature (`pq1.<ecdsa>.<mldsa>`), verified against both halves.
+§0.1 A peer whose identity lasts only as long as it runs (§1) MAY have a P-256 key alone, and sign what it
+signs (§3, §5.3) with it: once the peer has stopped nothing trusts that key, so breaking it later gives nothing. An
+identity kept longer than one run MUST include an ML-DSA-65 key, and what it signs MUST be an UnSea hybrid signature
+(`pq1.<ecdsa>.<mldsa>`), verified against both halves. Neither covers a signature kept with data that outlives the
+peer: those are `storage.md` §0.
+
+Note (not normative): decided by the maintainer, Dec 27, 2026, because peer ids are ephemeral. What is left is someone
+who breaks P-256 while the peer is still online and poses as it.
 
 §0.2 A direct message encrypted to a peer (§5.2) MUST use the UnSea hybrid seal (ECDH P-256 and
 ML-KEM-768). A peer MUST NOT send ECDH alone; it MAY read an ECDH-only message from an older peer.
@@ -34,13 +45,8 @@ ML-KEM-768). A peer MUST NOT send ECDH alone; it MAY read an ECDH-only message f
 
 **Known gaps (revision 1).** These are where the code does not yet meet §0.
 
-- A peer's identity is a P-256 key only (`peer-sign.ts`), and its peer id is the hash of that key
-  (§2.1). Frames are signed with `signAsPeer`: ECDSA alone. §0.1 needs the identity to carry a `qpub`,
-  the peer id to name both keys, and frames signed hybrid. Because a frame's signature has to exist
-  before a synchronous send, the ML-DSA signing must stay synchronous (`@noble/post-quantum`).
 - `crypto.ts` sends a direct message with ECDH alone to a peer that has not announced a `kpub`.
   §0.2 has it wait for the `kpub` (or refuse) instead.
-- The key announcement (§5.3) is signed classic.
 - `tests/crypto-pq.test.mjs` asserts the ECDH-only fallback that §0.2 forbids; that test changes with
   the code.
 
@@ -59,8 +65,8 @@ ML-KEM-768). A peer MUST NOT send ECDH alone; it MAY read an ECDH-only message f
 ## §2 Identity
 
 §2.1 A peer id is 64 lower-case hex: `sha256(JSON.stringify(['freertc-peer', 1, publicKey]))`, where
-`publicKey` is the peer's P-256 public key as UnSea writes it (`x.y`, base64url). (Revision 1; §0.1
-changes what it names.)
+`publicKey` is the peer's P-256 public key as UnSea writes it (`x.y`, base64url). (An identity
+kept longer than one run, §0.1, would name both its keys; no peer has one.)
 
 §2.2 A signature "by a peer id" MUST be checked by both: the key's hash is the id (§2.1), and the
 signature verifies against the key. Either failing MUST refuse the frame.
@@ -162,7 +168,7 @@ mesh MAY still be dialled (signaling over the mesh, PSP).
 | §6 | `tests/gossip-delivery.test.mjs` (reserved payloads) |
 | §7 | not yet in this repo (PigeonChess's end-to-end test covers it): a unit test is added with the next mesh change |
 | §2.1, §3.1 formats | `tests/mesh-conformance.test.mjs` |
-| §0 | not yet: added with the hybrid identity change |
+| §0.2 | not yet: added with the change to direct messages |
 | §9 | `tests/node-webrtc.test.mjs` |
 | §10 | `tests/diagnose.test.mjs` |
 
