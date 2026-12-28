@@ -51,6 +51,12 @@ const BATCH_BYTES = 96 * 1024;
 const LISTING_LOW_WATER = 64 * 1024;
 /** §15.4: a listing whose link takes nothing for this long is dropped (the peer asks again). */
 const LISTING_STALL_MS = 30_000;
+/** §19.2: how long a server waits for another one's answer to records it handed over, or to the ask after it. */
+const SYNC_ANSWER_MS = 4_000;
+/** §19.3: a server that answers and still lacks the record after this many sends is refusing it. */
+const SYNC_TRIES = 3;
+/** §19.2: how long a server that is full is left alone. */
+const SYNC_FULL_MS = 60_000;
 const PP = 'pp-ss-v1';
 
 /** One record as a server keeps it. Every field is a hash or ciphertext, except `at` and `once`. */
@@ -162,7 +168,7 @@ type Msg =
   // r: its role in its own network (a bot's 'bot'), which the server cannot see from its own scope.
   | { pp: typeof PP; t: 'watch'; room: string; v?: string; r?: string }
   | { pp: typeof PP; t: 'changed'; rec: Omit<ServerRecord, 'wh'> }
-  | { pp: typeof PP; t: 'sync'; recs: ServerRecord[] }
+  | { pp: typeof PP; t: 'sync'; recs: ServerRecord[]; req?: string }
   // A blob goes as base64 ('d'), or as bytes ('bytes': sent by sendBytes, to one that reads them).
   // lease: a room pages store's page (pages-storage.md): dropped when nobody renews it for the server's pageDays.
   | { pp: typeof PP; t: 'bput'; req?: string; addr: string; d?: string; bytes?: Uint8Array; lease?: 1 }
@@ -1234,8 +1240,17 @@ export class StorageServer {
   private readonly hashed = new Map<string, string>();
   /** For each room: the peers watching it, who each is (its visitor id, else the peer id), and its role. */
   private readonly watchers = new Map<string, Map<string, { who: string; role: string | null }>>();
-  /** For each room: the servers last given its records. */
-  private readonly placed = new Map<string, string[]>();
+  /** §19.1: for each room, the servers closest to it that are owed its records, or have them. */
+  private readonly placed = new Map<string, Set<string>>();
+  /**
+   * §19.1: for each server, the records it is still owed: by room, 'all' of them or each slot with the time
+   * (`at`) of the record owed. Taken out only once that server has them.
+   */
+  private readonly owed = new Map<string, Map<string, 'all' | Map<string, number>>>();
+  /** §19.4: the servers being handed what they are owed right now. */
+  private readonly handing = new Set<string>();
+  /** §19.2: servers that said they are full, and until when they are left alone. */
+  private readonly fullUntil = new Map<string, number>();
   /** For each blob: the servers last given it. */
   private readonly placedBlobs = new Map<string, string[]>();
   private selfHash = '';
@@ -1481,8 +1496,13 @@ export class StorageServer {
     if (!isMsg(data)) return;
     switch (data.t) {
       case 'back': {
-        // Another server's answer to a blob this one copied to it (§17.1).
+        // Another server's answer to a blob (§17.1) or records (§19.2) this one copied to it.
         if (typeof data.req === 'string') this.copies.get(data.req)?.(data.ok === true);
+        return;
+      }
+      case 'got': {
+        // Its answer to whether it has a record this one handed over (§19.3).
+        if (typeof data.req === 'string') this.asked.get(data.req)?.(typeof data.rec?.at === 'number' ? data.rec.at : 0);
         return;
       }
       case 'put': {
@@ -1497,9 +1517,8 @@ export class StorageServer {
         this.send(from, { pp: PP, t: 'ack', req: data.req, ...result, at: rec.at });
         if (result.ok && !result.why && (!before || before.at < rec.at)) {
           for (const peer of this.watchers.get(rec.room)?.keys() ?? []) if (peer !== from) this.send(peer, { pp: PP, t: 'changed', rec: strip(rec) });
-          // The room's other closest servers get it at once.
-          const closest = closestIds(rec.room, await this.servers(), this.hashed).filter((id) => id !== this.node.getClientId());
-          for (const id of closest) this.send(id, { pp: PP, t: 'sync', recs: [rec] });
+          // The room's other closest servers get it at once, and are owed it until they have it (§19.1).
+          for (const id of await this.place(rec.room)) this.oweRecord(id, rec);
         }
         return;
       }
@@ -1641,14 +1660,18 @@ export class StorageServer {
       case 'sync': {
         // Only from another server, of records it holds.
         if (this.node.getPeerRole(from) !== STORAGE_SERVER_ROLE || !Array.isArray(data.recs)) return;
+        let ok = true;
         for (const rec of data.recs) {
           if (!validRecord(rec) || !validId((rec as ServerRecord).wh)) continue;
           const before = await this.store.get(rec.room, rec.slot);
           const result = await this.take(rec);
+          // Not kept for want of room: still owed (§19.2). Any other refusal is for good.
+          if (!result.ok && result.why === 'full') ok = false;
           if (result.ok && !result.why && (!before || before.at < rec.at)) {
             for (const peer of this.watchers.get(rec.room)?.keys() ?? []) this.send(peer, { pp: PP, t: 'changed', rec: strip(rec) });
           }
         }
+        if (typeof data.req === 'string') this.send(from, { pp: PP, t: 'back', req: data.req, ok });
         return;
       }
     }
@@ -1659,35 +1682,144 @@ export class StorageServer {
   private rebalancing: Promise<void> | null = null;
   private rebalanceAgain = false;
   rebalance(): Promise<void> {
-    if (this.rebalancing) { this.rebalanceAgain = true; return this.rebalancing; }
-    return (this.rebalancing = (async () => {
-      do { this.rebalanceAgain = false; await this.rebalanceNow().catch(() => {}); } while (this.rebalanceAgain);
-    })().finally(() => { this.rebalancing = null; }));
+    // Records on their own: a copy of blobs under way can take hours (§19.5).
+    const records = this.placeRecords();
+    if (this.rebalancing) { this.rebalanceAgain = true; return records; }
+    this.rebalancing = (async () => {
+      do { this.rebalanceAgain = false; await this.copyBlobs().catch(() => {}); } while (this.rebalanceAgain);
+    })().finally(() => { this.rebalancing = null; });
+    return Promise.all([records, this.rebalancing]).then(() => {});
   }
 
+  private placing: Promise<void> | null = null;
+  private placeAgain = false;
   /**
-   * Hands each room's records to the servers now closest to it that were not
-   * given them yet: a server that joins gets the rooms it is now closest for,
-   * and when one leaves, the next closest gets its rooms.
+   * §19.1: each room's records owed to the servers now closest to it that weren't before (a server that joins
+   * gets the rooms it is now closest for, and when one leaves, the next closest gets its rooms), and whatever
+   * is owed to a linked server handed to it.
    */
-  private async rebalanceNow(): Promise<void> {
+  private placeRecords(): Promise<void> {
+    if (this.placing) { this.placeAgain = true; return this.placing; }
+    return (this.placing = (async () => {
+      do {
+        this.placeAgain = false;
+        try {
+          for (const room of await this.store.rooms()) await this.place(room);
+          const linked = new Set(this.node.getConnectedPeers());
+          for (const [id, rooms] of this.owed) {
+            if (!rooms.size) this.owed.delete(id);
+            else if (linked.has(id)) void this.handOver(id);
+            else this.node.connectToPeer(id);
+          }
+        } catch { /* looked at again in 10 s */ }
+      } while (this.placeAgain);
+    })().finally(() => { this.placing = null; }));
+  }
+
+  /** The other servers closest to a room now; one that wasn't before is owed all of it, one that no longer is, nothing. */
+  private async place(room: string): Promise<Set<string>> {
+    const selfId = this.node.getClientId();
+    const closest = new Set(closestIds(room, await this.servers(), this.hashed).filter((id) => id !== selfId));
+    const before = this.placed.get(room);
+    for (const id of before ?? []) if (!closest.has(id)) this.owed.get(id)?.delete(room);
+    for (const id of closest) {
+      if (before?.has(id)) continue;
+      let rooms = this.owed.get(id);
+      if (!rooms) this.owed.set(id, (rooms = new Map()));
+      rooms.set(room, 'all');
+    }
+    this.placed.set(room, closest);
+    return closest;
+  }
+
+  /** A record just taken: owed to that server, and sent to it at once (§19.4: not behind what else it is owed). */
+  private oweRecord(id: string, rec: ServerRecord): void {
+    let rooms = this.owed.get(id);
+    if (!rooms) this.owed.set(id, (rooms = new Map()));
+    let slots = rooms.get(rec.room);
+    if (!slots) rooms.set(rec.room, (slots = new Map()));
+    if (slots !== 'all') slots.set(rec.slot, rec.at);
+    if (!this.node.getConnectedPeers().includes(id)) { this.node.connectToPeer(id); return; }
+    if (this.handing.has(id) || slots === 'all') { this.send(id, { pp: PP, t: 'sync', recs: [rec] }); void this.handOver(id); return; }
+    void this.syncPart(id, [rec]).then((how) => { if (how === 'kept') this.settle(id, [rec]); }).catch(() => {});
+  }
+
+  /** These records are with that server now. One written again meanwhile (a later `at`) is still owed. */
+  private settle(id: string, recs: ServerRecord[]): void {
+    for (const rec of recs) {
+      const slots = this.owed.get(id)?.get(rec.room);
+      if (!(slots instanceof Map)) continue;
+      if ((slots.get(rec.slot) ?? Infinity) <= rec.at) slots.delete(rec.slot);
+      if (!slots.size) this.owed.get(id)!.delete(rec.room);
+    }
+  }
+
+  /** Hands a linked server what it is owed, a part at a time, until it has it all or stops answering (§19.4). */
+  private async handOver(id: string): Promise<void> {
+    if (this.handing.has(id) || (this.fullUntil.get(id) ?? 0) > Date.now()) return;
+    this.handing.add(id);
+    try {
+      for (;;) {
+        const next = this.owed.get(id)?.entries().next().value;
+        if (!next || this.stopped) return;
+        const [room, what] = next;
+        const recs = what === 'all'
+          ? await this.store.list(room)
+          : (await Promise.all([...what.keys()].map((slot) => this.store.get(room, slot)))).filter((rec): rec is ServerRecord => !!rec);
+        const rooms = this.owed.get(id);
+        if (!rooms || rooms.get(room) !== what) continue; // no longer owed, or owed anew, while it was read
+        // Each by its slot from here on, so what is written meanwhile is owed beside it.
+        if (what === 'all') rooms.set(room, new Map(recs.map((rec) => [rec.slot, rec.at])));
+        // A record no longer here (cleared) isn't owed.
+        else for (const slot of [...what.keys()]) if (!recs.some((rec) => rec.slot === slot)) what.delete(slot);
+        if (!recs.length) {
+          const left = rooms.get(room);
+          if (left instanceof Map && !left.size) rooms.delete(room);
+          continue;
+        }
+        for (const part of batches(recs)) {
+          const how = await this.syncPart(id, part);
+          if (how === 'full') { this.fullUntil.set(id, Date.now() + SYNC_FULL_MS); return; }
+          if (how === 'unknown') return; // not answering: still owed, tried again at the next look
+          this.settle(id, part);
+          if (this.stopped) return;
+        }
+      }
+    } catch { /* still owed: tried again at the next look */ } finally { this.handing.delete(id); }
+  }
+
+  /** Whether another server has a record this one asked it about, by req: its `at` there, 0 for none (§19.3). */
+  private asked = new Map<string, (at: number) => void>();
+
+  /** One message whose answer comes back under its req, or null when none does in time. */
+  private answered<T>(waiting: Map<string, (v: T) => void>, id: string, msg: Msg & { req: string }): Promise<T | null> {
+    return new Promise((resolve) => {
+      const done = (v: T | null) => { clearTimeout(timer); waiting.delete(msg.req); resolve(v); };
+      const timer = setTimeout(() => done(null), SYNC_ANSWER_MS);
+      waiting.set(msg.req, done);
+      this.send(id, msg);
+    });
+  }
+
+  /** Records handed to a linked server: 'kept' once it says so or has them, 'full', or 'unknown' when it doesn't answer. */
+  private async syncPart(id: string, recs: ServerRecord[]): Promise<'kept' | 'full' | 'unknown'> {
+    for (let i = 0; i < SYNC_TRIES; i++) {
+      if (this.stopped || !this.node.getConnectedPeers().includes(id)) return 'unknown';
+      const ok = await this.answered(this.copies, id, { pp: PP, t: 'sync', recs, req: newReq() });
+      if (ok !== null) return ok ? 'kept' : 'full';
+      // No answer: lost on the way, or a server from before §19, which gives none. Asked for one of them.
+      const last = recs[recs.length - 1]!;
+      const at = await this.answered(this.asked, id, { pp: PP, t: 'get', req: newReq(), room: last.room, slot: last.slot });
+      if (at === null) return 'unknown';
+      if (at >= last.at) return 'kept';
+    }
+    return 'kept'; // it answers, and won't have it: refused for good
+  }
+
+  /** Each blob to the closest servers it was not given yet, one at a time (§17). */
+  private async copyBlobs(): Promise<void> {
     const servers = await this.servers();
     const selfId = this.node.getClientId();
-    const linked = new Set(this.node.getConnectedPeers());
-    for (const room of await this.store.rooms()) {
-      const closest = closestIds(room, servers, this.hashed).filter((id) => id !== selfId);
-      const given = this.placed.get(room) ?? [];
-      const todo = closest.filter((id) => !given.includes(id));
-      if (!todo.length) continue;
-      const recs = await this.store.list(room);
-      const done: string[] = [];
-      for (const id of todo) {
-        if (!linked.has(id)) { this.node.connectToPeer(id); continue; }
-        for (const part of batches(recs)) this.send(id, { pp: PP, t: 'sync', recs: part });
-        done.push(id);
-      }
-      this.placed.set(room, [...given.filter((id) => closest.includes(id)), ...done]);
-    }
     // Blobs: each to the closest servers it was not given yet, one at a time (storage.md §17).
     if (this.store.blobs && this.store.getBlob) {
       const stalled = new Set<string>();

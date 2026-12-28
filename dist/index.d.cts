@@ -523,8 +523,17 @@ declare class StorageServer {
     private readonly hashed;
     /** For each room: the peers watching it, who each is (its visitor id, else the peer id), and its role. */
     private readonly watchers;
-    /** For each room: the servers last given its records. */
+    /** §19.1: for each room, the servers closest to it that are owed its records, or have them. */
     private readonly placed;
+    /**
+     * §19.1: for each server, the records it is still owed: by room, 'all' of them or each slot with the time
+     * (`at`) of the record owed. Taken out only once that server has them.
+     */
+    private readonly owed;
+    /** §19.4: the servers being handed what they are owed right now. */
+    private readonly handing;
+    /** §19.2: servers that said they are full, and until when they are left alone. */
+    private readonly fullUntil;
     /** For each blob: the servers last given it. */
     private readonly placedBlobs;
     private selfHash;
@@ -585,12 +594,30 @@ declare class StorageServer {
     private rebalancing;
     private rebalanceAgain;
     rebalance(): Promise<void>;
+    private placing;
+    private placeAgain;
     /**
-     * Hands each room's records to the servers now closest to it that were not
-     * given them yet: a server that joins gets the rooms it is now closest for,
-     * and when one leaves, the next closest gets its rooms.
+     * §19.1: each room's records owed to the servers now closest to it that weren't before (a server that joins
+     * gets the rooms it is now closest for, and when one leaves, the next closest gets its rooms), and whatever
+     * is owed to a linked server handed to it.
      */
-    private rebalanceNow;
+    private placeRecords;
+    /** The other servers closest to a room now; one that wasn't before is owed all of it, one that no longer is, nothing. */
+    private place;
+    /** A record just taken: owed to that server, and sent to it at once (§19.4: not behind what else it is owed). */
+    private oweRecord;
+    /** These records are with that server now. One written again meanwhile (a later `at`) is still owed. */
+    private settle;
+    /** Hands a linked server what it is owed, a part at a time, until it has it all or stops answering (§19.4). */
+    private handOver;
+    /** Whether another server has a record this one asked it about, by req: its `at` there, 0 for none (§19.3). */
+    private asked;
+    /** One message whose answer comes back under its req, or null when none does in time. */
+    private answered;
+    /** Records handed to a linked server: 'kept' once it says so or has them, 'full', or 'unknown' when it doesn't answer. */
+    private syncPart;
+    /** Each blob to the closest servers it was not given yet, one at a time (§17). */
+    private copyBlobs;
     /** Copies waiting for the receiving server's answer ('back'), by req. */
     private copies;
     /** One blob to another server, true once it says it kept it (BLOB_PUT_MS at most). */
