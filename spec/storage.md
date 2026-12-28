@@ -1,10 +1,14 @@
 # PeerPigeon storage
 
-**Revision 10** (2026-12-27). Normative. Section numbers are stable: a later revision adds sections or
+**Revision 11** (2026-12-27). Normative. Section numbers are stable: a later revision adds sections or
 words, it does not renumber or reuse them.
 
 Changelog:
 
+- Revision 11 (2026-12-27): §19 added. A server counts a record as given to another server only once that server
+  has it. Until now it counted a record as given when it was put into the link, so a server that came back
+  after being off, or whose link broke, could go without what it missed, and serve the older record.
+  On the wire: `sync` may carry a `req`, answered with `back`. Servers from before this are still served.
 - Revision 10 (2026-12-27): §18 added. A storage server keeps its relay.
 - Revision 9 (2026-12-27): §17.1 added. The receiving server sets the pace of a copy.
 - Revision 8 (2026-12-27): §17 added. A server copies its blobs to another one at a time, and counts one as
@@ -327,6 +331,7 @@ and on storage servers, which are nodes.
 | §16.1, §16.2, §16.3, §16.4 | `tests/storage-own-data.test.mjs` |
 | §17, §17.1 | `tests/storage-blob-copy.test.mjs` |
 | §18 | `tests/relay-on-demand.test.mjs` |
+| §19.1–§19.6 | `tests/storage-handover.test.mjs` |
 
 ---
 
@@ -448,3 +453,37 @@ A node with the storage server role (§1) MUST keep its relay link while it runs
 maintainer, Dec 27, 2026: the iMac's server, linked to 19 peers, had let its relay go, so no relay listed it and
 the Console couldn't find it.)
 
+---
+
+## §19 Records between servers: given means kept
+
+§8.1 puts a room's records on the servers closest to it. This is how a server knows the others have them.
+
+§19.1 A server MUST keep, for each other server closest to a room, which of the room's records it still owes
+that server: all of them when the server becomes one of the closest, and then each record it takes for the room
+(a `put`), whether or not the other server is linked at that moment. A record MUST stop being owed only when the
+other server has it (§19.2, §19.3) or is no longer one of the closest. What is owed is sent when the link opens,
+when a record is taken, and looked at again at least every 10 s while anything is owed.
+
+§19.2 `sync` SHOULD carry a `req`. A server MUST answer a `sync` that has one, once it has gone through its
+records, with `back`: `ok` true when it needs none of them again (kept, already there as new, or refused for good:
+§7.3), false when it could not keep one (`full`). After `ok` false the records stay owed, and the sender SHOULD
+wait a minute before trying that server again.
+
+§19.3 A server from before this revision ignores the `req`. When no `back` comes, the sender MUST ask that server
+for one of the records it sent (`get`): the records are given when it has it as new, and are sent again when it
+doesn't. A server that answers the `get` three times and still doesn't have the record is refusing it: no longer
+owed. One that answers nothing is still owed.
+
+§19.4 A server MUST have at most one unanswered `sync` of owed records waiting per other server, apart from the
+records it takes meanwhile, which it sends at once. So a new server is not flooded, and a write doesn't wait
+behind a whole room.
+
+§19.5 Handing over records MUST NOT wait for blobs being copied (§17), which can take hours.
+
+§19.6 What a server takes in a `sync` is checked as in a `put` (§7.3): a forged record in it is refused, and
+the others in it are kept.
+
+*Note:* the maintainer, Dec 27, 2026: "losing shit is unacceptable". Found with two PigeonFS servers and a reader:
+one stopped, a record written, started again; the other sent the room as soon as its side of the new link was open,
+the returning server's side was not listening yet, and it was never sent again (3 runs of 3).
