@@ -1,6 +1,6 @@
 {
   "name": "peerpigeon",
-  "version": "1.2.62",
+  "version": "1.2.63",
   "description": "PeerPigeon: WebRTC partial-mesh networking with gossip broadcast and direct messaging",
   "type": "module",
   "main": "./dist/index.cjs",
