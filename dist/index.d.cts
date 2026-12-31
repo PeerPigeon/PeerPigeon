@@ -118,6 +118,8 @@ interface ServerRecord {
     owner?: string;
     /** The owner's signature of ownerText(this record). */
     osig?: string;
+    /** The room of its writer's list (spec §20.8): it is replaced only by a record that list proves. */
+    wl?: string;
 }
 /** Largest blob: one message, base64, under a data channel's limit. */
 declare const MAX_BLOB_BYTES: number;
@@ -307,6 +309,19 @@ declare class StorageServerLink {
         erase?: boolean;
         by?: string;
     }): Promise<number | null>;
+    /** Writes a record to the servers closest to its room (linking to them if needed): what each answered. */
+    putEach(rec: Omit<ServerRecord, 'wh'>, write: string): Promise<{
+        ok: boolean;
+        why?: string;
+    }[]>;
+    /**
+     * A record as each server closest to its room has it (linking to them if needed; the room need not be
+     * kept): how many there are to ask, and the answers of those that gave one (null: it has none).
+     */
+    getEach(room: string, slot: string): Promise<{
+        asked: number;
+        answers: (Omit<ServerRecord, 'wh'> | null)[];
+    }>;
     /** Writes a record to the room's servers; resolves with how many took it. */
     put(rec: Omit<ServerRecord, 'wh'>, write: string): Promise<number>;
     /** The newest copy of a record the room's servers hold, or null. */
@@ -586,6 +601,21 @@ declare class StorageServer {
     private send;
     /** Takes a record if it is new or newer, and its write token (or hash) is the slot's. */
     private take;
+    private readonly taking;
+    private takeNow;
+    /**
+     * A list's root (§20.4): it proves itself, so it is taken on that alone, over anything in its slot that is not
+     * one. null: neither this record nor the one in its slot is a root.
+     */
+    private takeRoot;
+    /** This server as someone who reads lists: its own copy first, then the other servers'. */
+    private asReader;
+    private reads;
+    private readonly writers;
+    /** §20.8: why a record may not be taken for want of its writer's proof; null when it may. */
+    private unproven;
+    /** §20.5: the pages of every list whose root is here, their leases started again. Resolves with how many lists. */
+    renewLists(): Promise<number>;
     /** An ask signed, for this server and recently, by its owner or by someone holding the owner's pass. */
     private askedByOwner;
     private onMessage;
@@ -1200,6 +1230,105 @@ declare class RelayScoreBook {
     private save;
 }
 
+interface WroteKeys {
+    pub: string;
+    priv: string;
+    qpub: string;
+    qpriv: string;
+}
+/** The signed root of a list, as a record's blob on the servers (§20.2). */
+interface WroteRoot {
+    pp: 'pp-wrote-v1';
+    pub: string;
+    qpub: string;
+    seq: number;
+    prev: number;
+    root: unknown;
+    qsig: string;
+}
+/** Whether a record is proven by its writer's list (§20.6). Only 'proven' proves anything. */
+type Proof = 'proven' | 'unproven' | 'unknown';
+/** One entry to put in a list: K, V and the change's time (§20.1). done: it was seen in a root from the servers. */
+interface WroteItem {
+    k: string;
+    v: string;
+    at: number;
+    done?: () => void;
+}
+/** SHA-256 as unpadded base64url (43 characters). */
+declare const wroteHash: (text: string) => Promise<string>;
+declare const wroteRoomOf: (pub: string, qpub: string) => Promise<string>;
+declare const wroteSlotOf: (room: string) => Promise<string>;
+declare const wroteTag: () => Promise<string>;
+/** The entry key of a slot a server can work out too: a `user` record's, or one of an owned room (§20.1, §20.8). */
+declare const wroteSlotKey: (room: string, slot: string) => Promise<string>;
+/** The root a server record holds, when everything about it does (§20.2); else null. */
+declare function wroteRootOf(rec: Pick<ServerRecord, 'room' | 'slot' | 'tag' | 'at' | 'blob'> | null | undefined): Promise<WroteRoot | null>;
+/** One person's list, read by anyone who has their two public keys, and written with their private ones. */
+declare class WroteList {
+    private readonly link;
+    readonly pub: string;
+    readonly qpub: string;
+    /** The newest root seen (never gone back from: §20.6), and its record's place. */
+    private current;
+    private readonly pages;
+    private place;
+    private keys;
+    private readAt;
+    private reading;
+    private readNext;
+    /** Entries not yet seen in a root from the servers, by K. */
+    private readonly waiting;
+    private writing;
+    private writeAgain;
+    private renewedAt;
+    private refused;
+    /** The root a write under way started from. */
+    private base;
+    /** Bytes of roots sent (for measuring). */
+    sent: number;
+    constructor(link: StorageServerLink, pub: string, qpub: string);
+    private where;
+    /** Entries in the list as last read. */
+    get seq(): number;
+    get root(): WroteRoot | null;
+    size(): Promise<number>;
+    private take;
+    /** The newest root the servers have, asked now; asks made meanwhile share the next one. */
+    refresh(): Promise<'ok' | 'none' | 'unreached'>;
+    private readRoot;
+    private entry;
+    /** Whether the list holds this entry (§20.6). v null: only that the slot was written at that time (§20.8). */
+    holds(k: string, v: string | null, at: number): Promise<Proof>;
+    /** Writes with these keys from now on (this person's own list). */
+    own(keys: WroteKeys): this;
+    /** Puts entries in the list; resolves true once a server has the root that holds them. */
+    add(items: WroteItem[]): Promise<boolean>;
+    /** Writes what waits, now; changes made during a write go together in the next one. */
+    flush(): Promise<boolean>;
+    private write;
+    private putRoot;
+    /** §20.5: the pages' leases start again, once a day at most. */
+    private renew;
+    renewPages(): Promise<{
+        renewed: number;
+        whole: boolean;
+    }>;
+}
+/** The lists read and written over one link to the servers: one of each person, whatever rooms use it. */
+declare class WroteBook {
+    private readonly link;
+    private static readonly books;
+    static of(link: StorageServerLink): WroteBook;
+    private readonly lists;
+    private readonly mine;
+    private constructor();
+    /** Someone's list, to read. */
+    reader(pub: string, qpub: string): WroteList;
+    /** One's own list, to write. */
+    writer(keys: WroteKeys): WroteList;
+}
+
 type StorageSpace = 'public' | 'user' | 'frozen' | 'private' | 'epublic';
 type StorageVersion = string | number;
 type StorageChangeOrigin = 'local' | 'remote';
@@ -1320,11 +1449,22 @@ interface StorageOptions extends StorageSyncOptions {
      * Signs every change this node makes, and accepts only signed changes from
      * others: a record's signer is who made it, and a user record's owner is
      * its signer's key (its ownerId). PeerPigeonNode passes its key pair.
+     * With qpub and qpriv too (a whole UnSea pair), what they write also goes in
+     * their list, signed with a post-quantum signature (spec §20).
      */
     signingKeys?: {
         pub: string;
         priv: string;
+        qpub?: string;
+        qpriv?: string;
     } | null;
+    /**
+     * 'required': a change its writer's list does not prove is refused, like one with a bad signature (§20.7).
+     * Only where every writer's app makes a list. 'transition' (the default): nothing is refused for want of one.
+     */
+    proofs?: 'transition' | 'required';
+    /** A writer's post-quantum public key, from somewhere trusted (their account, say); null when not known. */
+    qpubOf?: (pub: string) => string | null | undefined | Promise<string | null | undefined>;
     /**
      * With storage servers: the room's records are also kept in a pages store (src/pages.ts, pages-storage.md), and a
      * reader lists the pages store and only what the servers took after it, not every record. Any peer in the room
@@ -1407,6 +1547,8 @@ declare class PeerPigeonStorage {
     private closed;
     private readonly moveToServers;
     private signingKeys;
+    private readonly required;
+    private readonly qpubOption;
     private readonly ownSigningKeys;
     private servers;
     private serverIds;
@@ -1506,6 +1648,31 @@ declare class PeerPigeonStorage {
     private signedText;
     /** The key that signed a change, if its signature holds (and an upsert's time is its record's); else null. */
     private verifiedSigner;
+    /** A change's entry in its writer's list (§20.1). */
+    private entryOf;
+    /** This person's own list, when they have post-quantum keys and there are servers. */
+    private ownList;
+    private unlistedPk;
+    /**
+     * Puts a change this node just signed in its person's list (§20.3), first on this device. Resolves true once
+     * a server has the list with it. In `transition` nobody waits for that.
+     */
+    private listWritten;
+    private asItem;
+    /** The list before the change goes out in `required` (§20.7), beside it otherwise. */
+    private listFirst;
+    /** What was written while no server could be reached, or in a visit that ended first, goes in the list now. */
+    private listUnlisted;
+    /** Whether what this node signed here before it kept a list is put in it: its own records, as this device keeps them. */
+    listOwn(): Promise<number>;
+    private prove;
+    /** §20.7: in `required`, a change its writer's list does not prove counts as one with a bad signature. */
+    private provenEnough;
+    /**
+     * Whether the record here (or on the room's servers) is proven by its writer's list, with a post-quantum
+     * signature (§20.6). 'unknown' when there is no way to tell; only 'proven' proves anything.
+     */
+    proof(space: StorageSpace, key: string): Promise<Proof>;
     /**
      * Uses storage servers (a link from storage-servers.ts) for this room: its
      * records go to the room's closest servers, the ones already here are moved
@@ -1533,6 +1700,8 @@ declare class PeerPigeonStorage {
     signAs(keys: {
         pub: string;
         priv: string;
+        qpub?: string;
+        qpriv?: string;
     } | null): void;
     /** Who signs this peer's changes now (an account's key after signAs), or null when unsigned. */
     signer(): string | null;
@@ -1552,6 +1721,8 @@ declare class PeerPigeonStorage {
     private serversUp;
     /** Whether the room's servers are linked now, and how many. */
     serverCount(): number;
+    /** The room's seed, and its room on the servers (§7.1). */
+    private idsOf;
     private slotOf;
     /** Sends one change to the room's servers; resolves with how many took it. */
     private pushToServers;
@@ -1591,6 +1762,8 @@ declare class PeerPigeonStorage {
      * unsigned entry. Checked once for each signature.
      */
     private pagesEntryOk;
+    /** Whether a change read in a listing passes what a change from a peer does (§3.5). */
+    private entryOk;
     /**
      * A fold by someone else may have left out a record this node wrote, or put an older one in its place:
      * readers would then not see it (they ask the servers only for what came after the pages store). Once an hour
@@ -3193,15 +3366,21 @@ declare class PeerPigeonNode {
      * signingKeys: whose changes these are (an account's, after sign-in); by default this node's.
      * owner: a key, for a room only that key writes to (the storage servers take nothing else in it);
      * writes here must then be signed by it.
+     * With a whole key pair (qpub and qpriv too), what is written goes in that person's list, signed with a
+     * post-quantum signature (spec §20); proofs and qpubOf: as in StorageOptions.
      * Close it with storage.close() when done (the node closes those still open when it stops).
      */
     openStorage(sessionId: string, options?: {
         signingKeys?: {
             pub: string;
             priv: string;
+            qpub?: string;
+            qpriv?: string;
         } | null;
         owner?: string;
         search?: boolean;
+        proofs?: StorageOptions['proofs'];
+        qpubOf?: StorageOptions['qpubOf'];
     }): Promise<PeerPigeonStorage>;
     /**
      * List this app in the mesh's directory (APPS_ROOM), only if the app asked (spec/storage.md §13): one record
@@ -3328,4 +3507,4 @@ declare class PeerPigeonNode {
     private emit;
 }
 
-export { APPS_ROOM, type AppListing, BLOB_SWARM_TYPE, type CecrConfigSnapshot, type CecrMembershipRecordSnapshot, type CecrOverlaySnapshot, type CecrStateSnapshot, DEFAULT_CLOSE_SIGNALING_RELAY_COUNT, DEFAULT_SIGNALING_SERVERS, type DaySummary, type EncryptedBroadcastPayload, type EncryptedDirectPayload, type FileDownload, FileShares, type GossipAggregateDeliveryStatus, type GossipBroadcastOptions, type GossipDeliveryStatus, type GossipMessage, GossipProtocol, type GossipProtocolOptions, type GossipStats, type HourSummary, type IceKind, IndexedDbBlobCache, MAX_BLOB_BYTES, MESH_SIGNAL_PAYLOAD_TYPE, type MediaPublishOptions, type MediaStats, type MediaStreamInfo, MediaStreams, MemoryBlobCache, MemoryRoomStatsStore, MemoryServerRecordStore, type MinuteSample, NEGOTIATION_ACTIVE_ICE_DEADLINE_MS, NEGOTIATION_DEAD_TRANSPORT_DEADLINE_MS, NEGOTIATION_OFFER_DEADLINE_MS, type PagesBlobs, type PagesHit, type PagesOptions, type PagesProgress, type PagesRange, type PagesRoom, type PagesSearchResult, PartialMesh, type PartialMeshConfig, type PartialMeshEvents, type PartialMeshRuntimeConfig, type PeerCapacityAdvertisement, type PeerCapacitySnapshot, type PeerConnection, type PeerGraphEdge, type PeerGraphNode, type PeerGraphSnapshot, type PeerPigeonCryptoEvents, type PeerPigeonCryptoOptions, PeerPigeonCryptoProtocol, type PeerPigeonDiagnosis, type PeerPigeonKeyPair, PeerPigeonNode, type PeerPigeonNodeEvents, type PeerPigeonNodeMessage, type PeerPigeonNodeOptions, type PeerPigeonNodeStorageOptions, PeerPigeonPages, PeerPigeonStorage, type PeerPublicKey, RELAY_CANDIDATES, RELAY_SCORE_STORAGE_KEY, RELAY_SWITCH_MARGIN, RELAY_VIRTUAL_IDS, type RelayInfo, type RelayKind, type RelayMeasurement, RelayScoreBook, type RoomCipher, type RoomHistory, type RoomNow, RoomStats, type RoomStatsPoint, type RoomStatsStore, STORAGE_REPLICAS, STORAGE_SERVER_NETWORK, STORAGE_SERVER_ROLE, STORAGE_SERVER_ROOM, type ServerRecord, type ServerRecordStore, type SharedFileInfo, type SharedRelayScore, type SignalingRelayCandidate, type StatsPass, type StorageChangeOrigin, type StorageEvents, type StorageOptions, type StoragePutOptions, type StorageRecord, type StorageRetrieveOptions, type StorageSearchHit, StorageServer, StorageServerLink, type StorageServerOptions, type StorageServerStats, type StorageSpace, type StorageSyncFilterContext, type StorageSyncOptions, type StorageUnsubscribe, appListing, blobAddress, checkIce, chooseRelays, clearRememberedLocalRelays, PartialMesh as default, directRelaySupported, discoverClosestSignalingServer, discoverClosestSignalingServers, discoverSignalingRelays, ensureNodeWebRtc, grantText, isHealthy, isMeshSignalPayload, openBlob, ownedRoomOf, packPoints, pagesTerm, pagesWords, rankSignalingServersByDistance, reachableFromThisPage, relayDisplayName, relayNameOf, relayScore, revokeText, roomRoutingKey, sealBlob, selectClosestSignalingServer, sha1Hex, statsText, unpackPoints, validRoom, visitorOf, webRtcSource, withoutAddresses };
+export { APPS_ROOM, type AppListing, BLOB_SWARM_TYPE, type CecrConfigSnapshot, type CecrMembershipRecordSnapshot, type CecrOverlaySnapshot, type CecrStateSnapshot, DEFAULT_CLOSE_SIGNALING_RELAY_COUNT, DEFAULT_SIGNALING_SERVERS, type DaySummary, type EncryptedBroadcastPayload, type EncryptedDirectPayload, type FileDownload, FileShares, type GossipAggregateDeliveryStatus, type GossipBroadcastOptions, type GossipDeliveryStatus, type GossipMessage, GossipProtocol, type GossipProtocolOptions, type GossipStats, type HourSummary, type IceKind, IndexedDbBlobCache, MAX_BLOB_BYTES, MESH_SIGNAL_PAYLOAD_TYPE, type MediaPublishOptions, type MediaStats, type MediaStreamInfo, MediaStreams, MemoryBlobCache, MemoryRoomStatsStore, MemoryServerRecordStore, type MinuteSample, NEGOTIATION_ACTIVE_ICE_DEADLINE_MS, NEGOTIATION_DEAD_TRANSPORT_DEADLINE_MS, NEGOTIATION_OFFER_DEADLINE_MS, type PagesBlobs, type PagesHit, type PagesOptions, type PagesProgress, type PagesRange, type PagesRoom, type PagesSearchResult, PartialMesh, type PartialMeshConfig, type PartialMeshEvents, type PartialMeshRuntimeConfig, type PeerCapacityAdvertisement, type PeerCapacitySnapshot, type PeerConnection, type PeerGraphEdge, type PeerGraphNode, type PeerGraphSnapshot, type PeerPigeonCryptoEvents, type PeerPigeonCryptoOptions, PeerPigeonCryptoProtocol, type PeerPigeonDiagnosis, type PeerPigeonKeyPair, PeerPigeonNode, type PeerPigeonNodeEvents, type PeerPigeonNodeMessage, type PeerPigeonNodeOptions, type PeerPigeonNodeStorageOptions, PeerPigeonPages, PeerPigeonStorage, type PeerPublicKey, type Proof, RELAY_CANDIDATES, RELAY_SCORE_STORAGE_KEY, RELAY_SWITCH_MARGIN, RELAY_VIRTUAL_IDS, type RelayInfo, type RelayKind, type RelayMeasurement, RelayScoreBook, type RoomCipher, type RoomHistory, type RoomNow, RoomStats, type RoomStatsPoint, type RoomStatsStore, STORAGE_REPLICAS, STORAGE_SERVER_NETWORK, STORAGE_SERVER_ROLE, STORAGE_SERVER_ROOM, type ServerRecord, type ServerRecordStore, type SharedFileInfo, type SharedRelayScore, type SignalingRelayCandidate, type StatsPass, type StorageChangeOrigin, type StorageEvents, type StorageOptions, type StoragePutOptions, type StorageRecord, type StorageRetrieveOptions, type StorageSearchHit, StorageServer, StorageServerLink, type StorageServerOptions, type StorageServerStats, type StorageSpace, type StorageSyncFilterContext, type StorageSyncOptions, type StorageUnsubscribe, WroteBook, type WroteKeys, WroteList, type WroteRoot, appListing, blobAddress, checkIce, chooseRelays, clearRememberedLocalRelays, PartialMesh as default, directRelaySupported, discoverClosestSignalingServer, discoverClosestSignalingServers, discoverSignalingRelays, ensureNodeWebRtc, grantText, isHealthy, isMeshSignalPayload, openBlob, ownedRoomOf, packPoints, pagesTerm, pagesWords, rankSignalingServersByDistance, reachableFromThisPage, relayDisplayName, relayNameOf, relayScore, revokeText, roomRoutingKey, sealBlob, selectClosestSignalingServer, sha1Hex, statsText, unpackPoints, validRoom, visitorOf, webRtcSource, withoutAddresses, wroteHash, wroteRoomOf, wroteRootOf, wroteSlotKey, wroteSlotOf, wroteTag };

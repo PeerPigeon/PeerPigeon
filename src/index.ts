@@ -41,6 +41,7 @@ export { sha1Hex } from './sha1.js';
 export { MediaStreams, type MediaPublishOptions, type MediaStreamInfo, type MediaStats } from './media.js';
 import { MediaStreams } from './media.js';
 export { FileShares, type SharedFileInfo, type FileDownload } from './files.js';
+export { WroteBook, WroteList, wroteRootOf, wroteRoomOf, wroteSlotOf, wroteSlotKey, wroteTag, wroteHash, type WroteKeys, type WroteRoot, type Proof } from './wrote.js';
 export { PeerPigeonPages, pagesWords, pagesTerm, type PagesOptions, type PagesRange, type PagesHit, type PagesSearchResult, type PagesProgress, type PagesBlobs, type PagesRoom } from './pages.js';
 import { PeerPigeonPages, type PagesOptions } from './pages.js';
 import { FileShares } from './files.js';
@@ -4463,9 +4464,11 @@ export class PeerPigeonNode {
    * signingKeys: whose changes these are (an account's, after sign-in); by default this node's.
    * owner: a key, for a room only that key writes to (the storage servers take nothing else in it);
    * writes here must then be signed by it.
+   * With a whole key pair (qpub and qpriv too), what is written goes in that person's list, signed with a
+   * post-quantum signature (spec §20); proofs and qpubOf: as in StorageOptions.
    * Close it with storage.close() when done (the node closes those still open when it stops).
    */
-  async openStorage(sessionId: string, options: { signingKeys?: { pub: string; priv: string } | null; owner?: string; search?: boolean } = {}): Promise<PeerPigeonStorage> {
+  async openStorage(sessionId: string, options: { signingKeys?: { pub: string; priv: string; qpub?: string; qpriv?: string } | null; owner?: string; search?: boolean; proofs?: StorageOptions['proofs']; qpubOf?: StorageOptions['qpubOf'] } = {}): Promise<PeerPigeonStorage> {
     if (this.storageOptions === false || !this.storage) throw new Error('Storage is off, or the node has not started');
     const name = String(sessionId ?? '').trim();
     if (!name) throw new Error('openStorage needs a room name');
@@ -4480,6 +4483,8 @@ export class PeerPigeonNode {
       signingKeys: options.signingKeys !== undefined ? options.signingKeys : own,
       ...(options.owner ? { owner: options.owner } : {}),
       ...(options.search !== undefined ? { search: options.search } : {}),
+      ...(options.proofs !== undefined ? { proofs: options.proofs } : {}),
+      ...(options.qpubOf !== undefined ? { qpubOf: options.qpubOf } : {}),
       gossip: this.gossip,
     });
     await storage.init();

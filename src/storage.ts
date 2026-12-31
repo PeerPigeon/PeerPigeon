@@ -2,6 +2,11 @@ import { signMessage, verifyMessage } from 'unsea';
 import { subtle } from './subtle.js';
 import { clearText, ownedRoomOf, ownerText, sha256Hex, visitorOf, type ServerRecord, type StorageServerLink } from './storage-servers.js';
 import { PeerPigeonPages, type PagesRoom } from './pages.js';
+import { WroteBook, isWroteKeys, wroteHash, wroteRoomOf, wroteSlotKey, type Proof, type WroteItem, type WroteList } from './wrote.js';
+
+/** Entries for this person's list not yet seen in it on the servers (§20.3): kept with the room's records. */
+const UNLISTED_SPACE = '__unlisted' as unknown as StorageSpace;
+type UnlistedRow = { pk: string; space: StorageSpace; key: string; v: string; at: number; pub: string; qpub: string };
 
 export type StorageSpace = 'public' | 'user' | 'frozen' | 'private' | 'epublic';
 export type StorageVersion = string | number;
@@ -130,8 +135,17 @@ export interface StorageOptions extends StorageSyncOptions {
    * Signs every change this node makes, and accepts only signed changes from
    * others: a record's signer is who made it, and a user record's owner is
    * its signer's key (its ownerId). PeerPigeonNode passes its key pair.
+   * With qpub and qpriv too (a whole UnSea pair), what they write also goes in
+   * their list, signed with a post-quantum signature (spec §20).
    */
-  signingKeys?: { pub: string; priv: string } | null;
+  signingKeys?: { pub: string; priv: string; qpub?: string; qpriv?: string } | null;
+  /**
+   * 'required': a change its writer's list does not prove is refused, like one with a bad signature (§20.7).
+   * Only where every writer's app makes a list. 'transition' (the default): nothing is refused for want of one.
+   */
+  proofs?: 'transition' | 'required';
+  /** A writer's post-quantum public key, from somewhere trusted (their account, say); null when not known. */
+  qpubOf?: (pub: string) => string | null | undefined | Promise<string | null | undefined>;
   /**
    * With storage servers: the room's records are also kept in a pages store (src/pages.ts, pages-storage.md), and a
    * reader lists the pages store and only what the servers took after it, not every record. Any peer in the room
@@ -408,6 +422,12 @@ class IndexedDbStorageDriver implements StorageDriver {
   }
 }
 
+/** The keys kept to sign with: the post-quantum ones only when both are there. */
+function signerOf(k: { pub: string; priv: string; qpub?: string; qpriv?: string } | null | undefined): { pub: string; priv: string; qpub?: string; qpriv?: string } | null {
+  if (!k?.pub || !k?.priv) return null;
+  return { pub: k.pub, priv: k.priv, ...(isWroteKeys(k) ? { qpub: k.qpub, qpriv: k.qpriv } : {}) };
+}
+
 /**
  * PeerPigeonStorage
  *
@@ -459,8 +479,10 @@ export class PeerPigeonStorage {
   private readonly pendingRetrieveRequests = new Map<string, { resolve: (value: StorageRecord | null) => void; timeout: ReturnType<typeof setTimeout> }>();
   private closed = false;
   private readonly moveToServers: boolean;
-  private signingKeys: { pub: string; priv: string } | null;
-  private readonly ownSigningKeys: { pub: string; priv: string } | null;
+  private signingKeys: { pub: string; priv: string; qpub?: string; qpriv?: string } | null;
+  private readonly required: boolean;
+  private readonly qpubOption: StorageOptions['qpubOf'];
+  private readonly ownSigningKeys: { pub: string; priv: string; qpub?: string; qpriv?: string } | null;
   // Storage servers, when there are any (see storage-servers.ts).
   private servers: StorageServerLink | null = null;
   private serverIds: { room: string; seed: string } | null = null;
@@ -522,7 +544,9 @@ export class PeerPigeonStorage {
     };
     this.owner = String(options.owner ?? '').trim() || null;
     this.clearers = new Set((Array.isArray(options.clearers) ? options.clearers : []).map((k) => String(k).trim()).filter(Boolean));
-    this.signingKeys = options.signingKeys?.pub && options.signingKeys?.priv ? { pub: options.signingKeys.pub, priv: options.signingKeys.priv } : null;
+    this.signingKeys = signerOf(options.signingKeys);
+    this.required = options.proofs === 'required';
+    this.qpubOption = options.qpubOf;
     this.ownSigningKeys = this.signingKeys;
     this.onGossipMessageBound = (data) => {
       this.handleGossipMessage(data).catch(() => {
@@ -630,6 +654,7 @@ export class PeerPigeonStorage {
       await this.readFromServers(space, key);
     }
     const mutation = await this.applyLocalUpsert(space, key, value, options, false);
+    await this.listFirst(mutation);
     if (space !== 'private' && !options.silent) {
       await this.broadcastMutation(mutation);
     }
@@ -653,6 +678,7 @@ export class PeerPigeonStorage {
     }
 
     const mutation = await this.applyLocalUpsert(space, key, value, options, true);
+    await this.listFirst(mutation);
     await this.broadcastMutation(mutation);
     void this.pushToServers(mutation);
     return (await this.get(space, key)) as StorageRecord<T>;
@@ -784,6 +810,7 @@ export class PeerPigeonStorage {
     if (this.owner && this.signingKeys?.pub !== this.owner) throw new Error('Only its owner writes to this room');
     const mutation = await this.applyLocalDelete(space, key, false);
     if (!mutation) return false;
+    await this.listFirst(mutation);
 
     if (space !== 'private') {
       await this.broadcastMutation(mutation);
@@ -799,6 +826,7 @@ export class PeerPigeonStorage {
 
     const mutation = await this.applyLocalDelete(space, key, true);
     if (!mutation) return false;
+    await this.listFirst(mutation);
 
     await this.broadcastMutation(mutation);
     void this.pushToServers(mutation);
@@ -1019,15 +1047,116 @@ export class PeerPigeonStorage {
         if (typeof mutation.signer !== 'string' || typeof mutation.sig !== 'string') return null;
         const existing = await this.requireDriver().get(this.makePk(mutation.space, mutation.key));
         const text = this.signedText('delete', { space: mutation.space, key: mutation.key, ownerId: existing?.ownerId ?? mutation.ownerId ?? null, value: null, version: 0, updatedAt: mutation.timestamp });
-        return (await verifyMessage(text, mutation.sig, mutation.signer)) ? mutation.signer : null;
+        return (await verifyMessage(text, mutation.sig, mutation.signer)) && await this.provenEnough(mutation, text) ? mutation.signer : null;
       }
       const r = mutation.record;
       if (!r || typeof r.signer !== 'string' || typeof r.sig !== 'string') return null;
       if (r.updatedAt !== mutation.timestamp || r.space !== mutation.space || r.key !== mutation.key) return null;
-      return (await verifyMessage(this.signedText('upsert', r), r.sig, r.signer)) ? r.signer : null;
+      const text = this.signedText('upsert', r);
+      return (await verifyMessage(text, r.sig, r.signer)) && await this.provenEnough(mutation, text) ? r.signer : null;
     } catch {
       return null;
     }
+  }
+
+  // ---------------------------------------------------------------- what a person wrote (§20)
+
+  /** A change's entry in its writer's list (§20.1). */
+  private async entryOf(space: StorageSpace, key: string, text: string, at: number): Promise<WroteItem> {
+    const { room, seed } = this.serverIds ?? await this.idsOf();
+    const k = space === 'user' || this.owner
+      ? await wroteSlotKey(room, (await this.slotOf(space, key)).slot)
+      : await wroteHash(`${seed}:wrote:${space}:${key}`);
+    return { k, v: await wroteHash(`${seed}\n${text}`), at };
+  }
+
+  /** This person's own list, when they have post-quantum keys and there are servers. */
+  private ownList(): WroteList | null {
+    return this.servers && isWroteKeys(this.signingKeys) ? WroteBook.of(this.servers).writer(this.signingKeys) : null;
+  }
+
+  private unlistedPk(pub: string, k: string): string { return `__unlisted:${pub}:${k}`; }
+
+  /**
+   * Puts a change this node just signed in its person's list (§20.3), first on this device. Resolves true once
+   * a server has the list with it. In `transition` nobody waits for that.
+   */
+  private async listWritten(mutation: StorageMutation): Promise<boolean> {
+    const keys = this.signingKeys;
+    if (!isWroteKeys(keys) || mutation.space === 'private') return false;
+    const text = mutation.op === 'delete'
+      ? this.signedText('delete', { space: mutation.space, key: mutation.key, ownerId: mutation.ownerId ?? null, value: null, version: 0, updatedAt: mutation.timestamp })
+      : this.signedText('upsert', mutation.record!);
+    const item = await this.entryOf(mutation.space, mutation.key, text, mutation.timestamp);
+    const row: UnlistedRow = { pk: this.unlistedPk(keys.pub, item.k), space: UNLISTED_SPACE, key: item.k, v: item.v, at: item.at, pub: keys.pub, qpub: keys.qpub };
+    await this.requireDriver().put(row as unknown as PersistedRecord);
+    return await this.ownList()?.add([this.asItem(row)]) ?? false;
+  }
+
+  private asItem(row: UnlistedRow): WroteItem {
+    return { k: row.key, v: row.v, at: row.at, done: () => {
+      void (async () => {
+        const kept = await this.driver?.get(row.pk) as unknown as UnlistedRow | null | undefined;
+        if (kept && kept.at === row.at && kept.v === row.v) await this.driver?.delete(row.pk);
+      })().catch(() => {});
+    } };
+  }
+
+  /** The list before the change goes out in `required` (§20.7), beside it otherwise. */
+  private async listFirst(mutation: StorageMutation): Promise<void> {
+    const listed = this.listWritten(mutation).catch(() => false);
+    if (this.required) await listed;
+  }
+
+  /** What was written while no server could be reached, or in a visit that ended first, goes in the list now. */
+  private async listUnlisted(): Promise<void> {
+    const list = this.ownList();
+    if (!list) return;
+    const rows = (await this.requireDriver().listBySpace(UNLISTED_SPACE)) as unknown as UnlistedRow[];
+    const mine = rows.filter((r) => r.pub === list.pub && r.qpub === list.qpub);
+    if (mine.length) await list.add(mine.map((r) => this.asItem(r)));
+  }
+
+  /** Whether what this node signed here before it kept a list is put in it: its own records, as this device keeps them. */
+  async listOwn(): Promise<number> {
+    const list = this.ownList();
+    if (!list) return 0;
+    const items: WroteItem[] = [];
+    for (const space of ['public', 'user', 'frozen', 'epublic'] as StorageSpace[]) {
+      for (const r of await this.requireDriver().listBySpace(space)) {
+        if (r.signer === list.pub) items.push(await this.entryOf(space, r.key, this.signedText('upsert', r), r.updatedAt));
+      }
+    }
+    return items.length && await list.add(items) ? items.length : 0;
+  }
+
+  private async prove(signer: string, space: StorageSpace, key: string, text: string, at: number): Promise<Proof> {
+    if (!this.servers) return 'unknown';
+    const own = this.signingKeys?.pub === signer ? this.signingKeys.qpub : undefined;
+    const qpub = own ?? await Promise.resolve(this.qpubOption?.(signer)).catch(() => null);
+    if (typeof qpub !== 'string' || !qpub) return 'unknown';
+    const { k, v } = await this.entryOf(space, key, text, at);
+    return WroteBook.of(this.servers).reader(signer, qpub).holds(k, v, at);
+  }
+
+  /** §20.7: in `required`, a change its writer's list does not prove counts as one with a bad signature. */
+  private async provenEnough(m: StorageMutation, text: string): Promise<boolean> {
+    if (!this.required) return true;
+    return (await this.prove((m.op === 'delete' ? m.signer : m.record?.signer)!, m.space, m.key, text, m.timestamp)) === 'proven';
+  }
+
+  /**
+   * Whether the record here (or on the room's servers) is proven by its writer's list, with a post-quantum
+   * signature (§20.6). 'unknown' when there is no way to tell; only 'proven' proves anything.
+   */
+  async proof(space: StorageSpace, key: string): Promise<Proof> {
+    const k = this.normalizeKey(key);
+    if (space === 'private' || !(await this.get(space, k))) return 'unknown';
+    const r = await this.requireDriver().get(this.makePk(space, k));
+    if (!r?.signer || !r.sig) return 'unknown';
+    const text = this.signedText('upsert', r);
+    if (!(await verifyMessage(text, r.sig, r.signer).catch(() => false))) return 'unproven';
+    return this.prove(r.signer, space, k, text, r.updatedAt);
   }
 
   // ---------------------------------------------------------------- servers
@@ -1039,8 +1168,7 @@ export class PeerPigeonStorage {
    */
   async attachServers(link: StorageServerLink): Promise<void> {
     this.expectServers();
-    const seed = `peerpigeon:storage-servers:v1:${this.sessionId}:${this.syncSecret}`;
-    const room = this.owner ? await ownedRoomOf(this.owner) : await sha256Hex(`${seed}:room`);
+    const { room, seed } = await this.idsOf();
     this.servers = link;
     this.serverIds = { room, seed };
     link.on((event) => {
@@ -1051,6 +1179,7 @@ export class PeerPigeonStorage {
         this.serversReady = ready;
         if (ready) this.serversWaitDone?.();
         if (cameUp) {
+          void this.listUnlisted().catch(() => {});
           void this.migrateToServers().catch(() => {});
           void this.pullFromServers().catch(() => {});
           this.scheduleFold();
@@ -1067,6 +1196,7 @@ export class PeerPigeonStorage {
     if (link.serversFor(room).length > 0 && !this.serversReady) {
       this.serversReady = true;
       this.serversWaitDone?.();
+      void this.listUnlisted().catch(() => {});
       void this.migrateToServers().catch(() => {});
       void this.pullFromServers().catch(() => {});
       this.scheduleFold();
@@ -1150,8 +1280,9 @@ export class PeerPigeonStorage {
    * person signs in), so what they write is theirs on every device they sign
    * in from. null goes back to the keys this storage started with (signing out).
    */
-  signAs(keys: { pub: string; priv: string } | null): void {
-    this.signingKeys = keys?.pub && keys?.priv ? { pub: keys.pub, priv: keys.priv } : this.ownSigningKeys;
+  signAs(keys: { pub: string; priv: string; qpub?: string; qpriv?: string } | null): void {
+    this.signingKeys = signerOf(keys) ?? this.ownSigningKeys;
+    if (this.serversReady) void this.listUnlisted().catch(() => {});
   }
 
   /** Who signs this peer's changes now (an account's key after signAs), or null when unsigned. */
@@ -1194,8 +1325,14 @@ export class PeerPigeonStorage {
     return this.servers && this.serverIds ? this.servers.serversFor(this.serverIds.room).length : 0;
   }
 
+  /** The room's seed, and its room on the servers (§7.1). */
+  private async idsOf(): Promise<{ room: string; seed: string }> {
+    const seed = `peerpigeon:storage-servers:v1:${this.sessionId}:${this.syncSecret}`;
+    return { room: this.owner ? await ownedRoomOf(this.owner) : await sha256Hex(`${seed}:room`), seed };
+  }
+
   private async slotOf(space: StorageSpace, key: string): Promise<{ slot: string; tag: string; write: string }> {
-    const seed = this.serverIds!.seed;
+    const { seed } = this.serverIds ?? await this.idsOf();
     const slot = await sha256Hex(`${seed}:slot:${space}:${key}`);
     return { slot, tag: (await sha256Hex(`${seed}:space:${space}`)).slice(0, 16), write: await sha256Hex(`${seed}:write:${slot}`) };
   }
@@ -1220,6 +1357,8 @@ export class PeerPigeonStorage {
         rec.owner = this.signingKeys.pub;
         rec.osig = await signMessage(await ownerText(rec), this.signingKeys.priv);
       }
+      // §20.8: what may replace it is only what this person's list proves.
+      if (this.required && rec.owner && isWroteKeys(this.signingKeys)) rec.wl = await wroteRoomOf(this.signingKeys.pub, this.signingKeys.qpub);
       return await this.servers.put(rec, write);
     } catch {
       return 0;
@@ -1303,7 +1442,7 @@ export class PeerPigeonStorage {
       const { recs } = await this.servers.listSince(this.serverIds.room, tag, since);
       for (const rec of recs) {
         const mutation = await this.decryptSyncEnvelope(rec.blob as CipherPayload);
-        if (!this.isStorageMutation(mutation) || mutation.space !== space) continue;
+        if (!this.isStorageMutation(mutation) || mutation.space !== space || !(await this.entryOk(mutation))) continue;
         const had = newest.get(mutation.key);
         if (!had || had.timestamp < mutation.timestamp) newest.set(mutation.key, mutation);
       }
@@ -1425,10 +1564,14 @@ export class PeerPigeonStorage {
    * unsigned entry. Checked once for each signature.
    */
   private async pagesEntryOk(m: StorageMutation): Promise<boolean> {
-    if (!PAGES_SPACES.includes(m.space)) return false;
+    return PAGES_SPACES.includes(m.space) && await this.entryOk(m);
+  }
+
+  /** Whether a change read in a listing passes what a change from a peer does (§3.5). */
+  private async entryOk(m: StorageMutation): Promise<boolean> {
     const sig = m.op === 'delete' ? m.sig : m.record?.sig;
     const signerOf = m.op === 'delete' ? m.signer : m.record?.signer;
-    if (typeof sig !== 'string' || typeof signerOf !== 'string') return !this.signingKeys && !this.owner;
+    if (typeof sig !== 'string' || typeof signerOf !== 'string') return !this.signingKeys && !this.owner && !this.required;
     // Keyed by the whole entry: a signature copied onto other content must be checked (and fail) itself.
     const id = JSON.stringify([m.op, m.space, m.key, m.timestamp, m.ownerId ?? null, m.signer ?? null, sig, m.record ?? null]);
     const known = this.checkedEntries.get(id);
@@ -1440,7 +1583,8 @@ export class PeerPigeonStorage {
       ok = m.space !== 'user' || ownerId === signer;
     }
     if (this.checkedEntries.size > 50_000) this.checkedEntries.clear();
-    this.checkedEntries.set(id, ok);
+    // A list read later may prove it.
+    if (ok || !this.required) this.checkedEntries.set(id, ok);
     return ok;
   }
 
@@ -1779,14 +1923,14 @@ export class PeerPigeonStorage {
     const driver = this.requireDriver();
     const pk = this.makePk(mutation.space, mutation.key);
     // A signed node takes only signed changes, and the signer is who made one.
-    if (this.signingKeys) {
+    if (this.signingKeys || this.required) {
       const signer = await this.verifiedSigner(mutation);
       if (!signer) return false;
       mutation = { ...mutation, actorId: signer };
     }
     // §16.3: in an owned room, only the owner's signed changes, from the mesh as from the servers.
     if (this.owner) {
-      const signer = this.signingKeys ? mutation.actorId : await this.verifiedSigner(mutation);
+      const signer = this.signingKeys || this.required ? mutation.actorId : await this.verifiedSigner(mutation);
       if (signer !== this.owner) return false;
     }
     const existing = await driver.get(pk);

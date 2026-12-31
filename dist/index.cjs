@@ -53,6 +53,8 @@ __export(index_exports, {
   STORAGE_SERVER_ROOM: () => STORAGE_SERVER_ROOM,
   StorageServer: () => StorageServer,
   StorageServerLink: () => StorageServerLink,
+  WroteBook: () => WroteBook,
+  WroteList: () => WroteList,
   appListing: () => appListing,
   blobAddress: () => blobAddress,
   checkIce: () => checkIce,
@@ -87,7 +89,13 @@ __export(index_exports, {
   validRoom: () => validRoom,
   visitorOf: () => visitorOf,
   webRtcSource: () => webRtcSource,
-  withoutAddresses: () => withoutAddresses
+  withoutAddresses: () => withoutAddresses,
+  wroteHash: () => wroteHash,
+  wroteRoomOf: () => wroteRoomOf,
+  wroteRootOf: () => wroteRootOf,
+  wroteSlotKey: () => wroteSlotKey,
+  wroteSlotOf: () => wroteSlotOf,
+  wroteTag: () => wroteTag
 });
 module.exports = __toCommonJS(index_exports);
 var import_client3 = require("freertc/client");
@@ -3461,10 +3469,10 @@ var RelayScoreBook = class _RelayScoreBook {
 };
 
 // src/storage.ts
-var import_unsea3 = require("unsea");
+var import_unsea4 = require("unsea");
 
 // src/storage-servers.ts
-var import_unsea2 = require("unsea");
+var import_unsea3 = require("unsea");
 
 // src/room-stats.ts
 var MemoryRoomStatsStore = class {
@@ -3611,1699 +3619,6 @@ var RoomStats = class {
 };
 var packPoints = (points) => points.map((p) => p.visitors === void 0 ? [p.at, p.people, p.peak, p.roles] : [p.at, p.people, p.peak, p.roles, p.visitors]);
 var unpackPoints = (packed) => (Array.isArray(packed) ? packed : []).filter((p) => Array.isArray(p) && p.length >= 4 && p.every((n) => typeof n === "number" && Number.isFinite(n))).map((p) => ({ at: p[0], people: p[1], peak: p[2], roles: p[3], ...p.length > 4 ? { visitors: p[4] } : {} }));
-
-// src/storage-servers.ts
-var STORAGE_SERVER_NETWORK = "peerpigeon-storage";
-var STORAGE_SERVER_ROOM = "servers";
-var STORAGE_SERVER_ROLE = "storage";
-var STORAGE_REPLICAS = 3;
-var REQUEST_TIMEOUT_MS = 4e3;
-var BLOB_GET_MS = 5e3;
-var BLOB_PUT_MS = 8e3;
-var BLOB_TRIES = 2;
-var PUT_GRACE_MS = 1500;
-var SWARM_PEERS = 6;
-var SWARM_ASK_MS = 3e3;
-var BLOB_SWARM_TYPE = "pp-blob-swarm";
-var BYTES_WAIT_MS = 1500;
-var BATCH_RECORDS = 64;
-var BATCH_BYTES = 96 * 1024;
-var LISTING_LOW_WATER = 64 * 1024;
-var LISTING_STALL_MS = 3e4;
-var SYNC_ANSWER_MS = 4e3;
-var SYNC_TRIES = 3;
-var SYNC_FULL_MS = 6e4;
-var PP = "pp-ss-v1";
-async function ownerText(rec) {
-  return `pp-ss-owner-v1:${rec.room}:${rec.slot}:${rec.at}:${await sha256Hex(JSON.stringify(rec.blob))}`;
-}
-async function ownerSigned(rec) {
-  if (rec.owner === void 0 && rec.osig === void 0) return true;
-  if (typeof rec.owner !== "string" || typeof rec.osig !== "string") return false;
-  try {
-    return await (0, import_unsea2.verifyMessage)(await ownerText(rec), rec.osig, rec.owner);
-  } catch {
-    return false;
-  }
-}
-var MAX_BLOB_BYTES = 160 * 1024;
-var hexBytes2 = (hex2) => Uint8Array.from(hex2.match(/../g), (h) => parseInt(h, 16));
-async function sha256Bytes2(bytes) {
-  const digest = await subtle().digest("SHA-256", bytes);
-  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
-}
-async function blobKey(hash) {
-  const key = await subtle().importKey("raw", hexBytes2(await sha256Hex(`pp-blob-key-v1:${hash}`)), "AES-GCM", false, ["encrypt", "decrypt"]);
-  return { key, iv: hexBytes2(await sha256Hex(`pp-blob-iv-v1:${hash}`)).slice(0, 12) };
-}
-function blobAddress(hash) {
-  return sha256Hex(`pp-blob-addr-v1:${hash}`);
-}
-async function sealBlob(bytes) {
-  const hash = await sha256Bytes2(bytes);
-  const { key, iv } = await blobKey(hash);
-  const sealed = new Uint8Array(await subtle().encrypt({ name: "AES-GCM", iv }, key, bytes));
-  return { hash, address: await blobAddress(hash), sealed };
-}
-async function openBlob(hash, sealed) {
-  try {
-    const { key, iv } = await blobKey(hash);
-    const bytes = new Uint8Array(await subtle().decrypt({ name: "AES-GCM", iv }, key, sealed));
-    return await sha256Bytes2(bytes) === hash ? bytes : null;
-  } catch {
-    return null;
-  }
-}
-function toB64(bytes) {
-  let s = "";
-  for (let i = 0; i < bytes.length; i += 32768) s += String.fromCharCode(...bytes.subarray(i, i + 32768));
-  return btoa(s);
-}
-function fromB64(text) {
-  const s = atob(text);
-  const out = new Uint8Array(s.length);
-  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
-  return out;
-}
-async function sha256Hex(text) {
-  const digest = await subtle().digest("SHA-256", new TextEncoder().encode(text));
-  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
-}
-function xorDistance(a, b) {
-  return BigInt(`0x${a.startsWith("o") ? a.slice(1) : a}`) ^ BigInt(`0x${b.startsWith("o") ? b.slice(1) : b}`);
-}
-async function ownedRoomOf(owner) {
-  return `o${await sha256Hex(`pp-ss-owned-room-v1:${owner}`)}`;
-}
-function validRoom(v) {
-  if (typeof v !== "string") return false;
-  const id = v;
-  return /^o?[0-9a-f]{64}$/.test(id);
-}
-function closestIds(target, ids, hashed, count = STORAGE_REPLICAS) {
-  return [...ids].filter((id) => hashed.has(id)).map((id) => ({ id, d: xorDistance(hashed.get(id), target) })).sort((x, y) => x.d < y.d ? -1 : x.d > y.d ? 1 : 0).slice(0, count).map((x) => x.id);
-}
-var strip = ({ wh: _wh, ...rec }) => rec;
-function isMsg(data) {
-  return !!data && typeof data === "object" && data.pp === PP && typeof data.t === "string";
-}
-function validId(v, len = 64) {
-  return typeof v === "string" && v.length === len && /^[0-9a-f]+$/.test(v);
-}
-function validSlots(v, max = CLEAR_MAX_SLOTS) {
-  return Array.isArray(v) && v.length > 0 && v.length <= max && v.every((s) => validId(s));
-}
-function validRecord(rec) {
-  const r = rec;
-  return !!r && validRoom(r.room) && validId(r.slot) && validId(r.tag, 16) && Number.isFinite(r.at) && r.blob !== void 0;
-}
-function batches(items) {
-  const out = [];
-  let cur = [], bytes = 0;
-  for (const item of items) {
-    const size = JSON.stringify(item).length;
-    if (cur.length && (cur.length >= BATCH_RECORDS || bytes + size > BATCH_BYTES)) {
-      out.push(cur);
-      cur = [];
-      bytes = 0;
-    }
-    cur.push(item);
-    bytes += size;
-  }
-  if (cur.length) out.push(cur);
-  return out;
-}
-var BLOB_COPY_GAP_MS = 20;
-async function sendLater(node, peerId, msg) {
-  for (let wait = 50, spent = 0; spent < 15e3; spent += wait, wait = Math.min(500, wait * 2)) {
-    await new Promise((r) => setTimeout(r, wait));
-    if (!node.getConnectedPeers().includes(peerId)) return false;
-    if (node.sendDirect(peerId, msg) !== null) return true;
-  }
-  return false;
-}
-async function sendBytesSoon(node, peerId, meta, bytes) {
-  if (node.sendBytes(peerId, meta, bytes)) {
-    noBytesTo.get(node)?.delete(peerId);
-    return true;
-  }
-  const until = noBytesTo.get(node)?.get(peerId) ?? 0;
-  if (until > Date.now()) return false;
-  for (let wait = 10, spent = 0; spent < BYTES_WAIT_MS; spent += wait, wait = Math.min(200, wait * 2)) {
-    await new Promise((r) => setTimeout(r, wait));
-    if (!node.getConnectedPeers().includes(peerId)) return false;
-    if (node.sendBytes(peerId, meta, bytes)) return true;
-  }
-  let peers = noBytesTo.get(node);
-  if (!peers) noBytesTo.set(node, peers = /* @__PURE__ */ new Map());
-  peers.set(peerId, Date.now() + NO_BYTES_MS);
-  return false;
-}
-var noBytesTo = /* @__PURE__ */ new WeakMap();
-var NO_BYTES_MS = 3e4;
-var reqCounter = 0;
-var newReq = () => `${Date.now().toString(36)}-${(reqCounter++).toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-function race(tasks, stop) {
-  return new Promise((resolve) => {
-    if (!tasks.length) {
-      resolve(null);
-      return;
-    }
-    let open = tasks.length, settled = false;
-    for (const task of tasks) {
-      void task().catch(() => null).then((v) => {
-        if (settled) return;
-        if (v !== null && v !== void 0) {
-          settled = true;
-          stop.done = true;
-          resolve(v);
-          return;
-        }
-        if (--open === 0) {
-          settled = true;
-          resolve(null);
-        }
-      });
-    }
-  });
-}
-var MemoryBlobCache = class {
-  constructor(maxBytes = 48 * 1024 * 1024) {
-    this.maxBytes = maxBytes;
-    this.map = /* @__PURE__ */ new Map();
-    this.bytes = 0;
-  }
-  async get(address) {
-    const v = this.map.get(address);
-    if (!v) return null;
-    this.map.delete(address);
-    this.map.set(address, v);
-    return v;
-  }
-  async put(address, sealed) {
-    if (this.map.has(address)) return;
-    this.map.set(address, sealed);
-    this.bytes += sealed.length;
-    for (const [k, v] of this.map) {
-      if (this.bytes <= this.maxBytes) break;
-      this.map.delete(k);
-      this.bytes -= v.length;
-    }
-  }
-};
-var IndexedDbBlobCache = class {
-  constructor(dbName = "peerpigeon-blobs-v1", maxBlobs = 1024) {
-    this.dbName = dbName;
-    this.maxBlobs = maxBlobs;
-    this.db = null;
-    this.memory = new MemoryBlobCache(16 * 1024 * 1024);
-    this.puts = 0;
-  }
-  open() {
-    return this.db ?? (this.db = new Promise((resolve) => {
-      try {
-        const req = indexedDB.open(this.dbName, 1);
-        req.onupgradeneeded = () => {
-          const store = req.result.createObjectStore("b");
-          store.createIndex("at", "at");
-        };
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => resolve(null);
-      } catch {
-        resolve(null);
-      }
-    }));
-  }
-  async get(address) {
-    const hit = await this.memory.get(address);
-    if (hit) return hit;
-    const db = await this.open();
-    if (!db) return null;
-    const v = await new Promise((resolve) => {
-      try {
-        const r = db.transaction("b", "readonly").objectStore("b").get(address);
-        r.onsuccess = () => resolve(r.result);
-        r.onerror = () => resolve(void 0);
-      } catch {
-        resolve(void 0);
-      }
-    });
-    const sealed = v?.s instanceof Uint8Array ? v.s : v?.s instanceof ArrayBuffer ? new Uint8Array(v.s) : null;
-    if (sealed) await this.memory.put(address, sealed);
-    return sealed;
-  }
-  async put(address, sealed) {
-    await this.memory.put(address, sealed);
-    const db = await this.open();
-    if (!db) return;
-    await new Promise((resolve) => {
-      try {
-        const tx = db.transaction("b", "readwrite");
-        tx.objectStore("b").put({ s: sealed.slice(), at: Date.now() }, address);
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-        tx.onabort = () => resolve();
-      } catch {
-        resolve();
-      }
-    });
-    if (++this.puts % 32 === 0) await this.trim(db);
-  }
-  /** The oldest go once there are more than maxBlobs. */
-  trim(db) {
-    return new Promise((resolve) => {
-      try {
-        const tx = db.transaction("b", "readwrite");
-        const store = tx.objectStore("b");
-        const count = store.count();
-        count.onsuccess = () => {
-          let extra = count.result - this.maxBlobs;
-          if (extra <= 0) return;
-          const cursor = store.index("at").openKeyCursor();
-          cursor.onsuccess = () => {
-            const c = cursor.result;
-            if (!c || extra-- <= 0) return;
-            store.delete(c.primaryKey);
-            c.continue();
-          };
-        };
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-        tx.onabort = () => resolve();
-      } catch {
-        resolve();
-      }
-    });
-  }
-};
-function defaultBlobCache() {
-  return typeof indexedDB !== "undefined" ? new IndexedDbBlobCache() : new MemoryBlobCache();
-}
-var StorageServerLink = class {
-  constructor(node) {
-    this.node = node;
-    this.hashed = /* @__PURE__ */ new Map();
-    this.pending = /* @__PURE__ */ new Map();
-    /** Servers that have sent us bytes (a blob, as bytes): they read them too. */
-    this.readsBytes = /* @__PURE__ */ new Set();
-    this.listings = /* @__PURE__ */ new Map();
-    this.rooms = /* @__PURE__ */ new Map();
-    this.visitors = /* @__PURE__ */ new Map();
-    /** This peer's role in its own network (a bot's 'bot'), told to the servers with each watch. */
-    this.role = null;
-    this.listeners = /* @__PURE__ */ new Set();
-    /** Servers whose own numbers this peer follows. */
-    this.statsFollowing = /* @__PURE__ */ new Map();
-    /** What to call when a follow ends because the link to its server dropped, by server (and room). */
-    this.followEnds = /* @__PURE__ */ new Map();
-    /** Rooms whose history this peer follows, by server and room. */
-    this.following = /* @__PURE__ */ new Map();
-    this.timer = null;
-    this.closed = false;
-    this.refreshing = null;
-    this.refreshAgain = false;
-    /** Servers that answered this page's recent blob reads, newest first. */
-    this.blobHolders = [];
-    /** Blob asks in a row that a linked server did not answer at all, by server. */
-    this.silent = /* @__PURE__ */ new Map();
-    // ---------- the swarm: pages that have had a blob give it to their neighbours
-    this.swarmHost = null;
-    /** Where this page keeps the blobs it has had (sealed, as the servers keep them). */
-    this.cache = defaultBlobCache();
-    node.on("message", (m) => {
-      if (m.kind === "direct" && m.fromPeerId) this.onMessage(m.fromPeerId, m.data);
-    });
-    node.on("peerConnected", () => void this.refresh());
-    node.on("peerDisconnected", (peerId) => {
-      this.failPending(peerId);
-      this.endFollowing(peerId);
-      void this.refresh();
-    });
-    node.mesh?.on?.("peer:discovered", () => void this.refresh());
-  }
-  endFollowing(serverId) {
-    for (const [key, end] of [...this.followEnds]) {
-      if (key !== serverId && !key.startsWith(`${serverId}:`)) continue;
-      this.followEnds.delete(key);
-      this.statsFollowing.delete(key);
-      this.following.delete(key);
-      try {
-        end();
-      } catch {
-      }
-    }
-  }
-  /** The link's own relay socket closed, links kept (PeerPigeonNode.pauseRelay), and back. */
-  pauseRelay() {
-    this.node.pauseRelay();
-  }
-  resumeRelay() {
-    this.node.resumeRelay();
-  }
-  async start() {
-    await this.node.start();
-    this.timer = setInterval(() => void this.refresh(), 2e3);
-    this.timer.unref?.();
-  }
-  async close() {
-    this.closed = true;
-    if (this.timer) clearInterval(this.timer);
-    for (const p of this.pending.values()) {
-      clearTimeout(p.timer);
-      p.resolve(null);
-    }
-    this.pending.clear();
-    await this.node.destroy().catch(() => {
-    });
-  }
-  on(listener) {
-    this.listeners.add(listener);
-    return () => this.listeners.delete(listener);
-  }
-  /**
-   * Keep this room: link to its closest servers, and hear of changes to it. `visitor` (see visitorOf) lets
-   * the servers count the same person once, from visit to visit, though the peer id is new each time.
-   */
-  keep(room, visitor) {
-    if (!this.rooms.has(room)) this.rooms.set(room, []);
-    if (visitor) this.visitors.set(room, visitor);
-    void this.refresh();
-  }
-  /** The linked servers that keep this room, closest first. */
-  serversFor(room) {
-    return this.rooms.get(room) ?? [];
-  }
-  /** Every server listed in the servers' scope. */
-  async knownServers() {
-    const ids = /* @__PURE__ */ new Set();
-    for (const id of [...this.node.getDiscoveredPeers(), ...this.node.getConnectedPeers()]) {
-      if (this.node.getPeerRole(id) === STORAGE_SERVER_ROLE) ids.add(id);
-    }
-    for (const id of ids) if (!this.hashed.has(id)) this.hashed.set(id, await sha256Hex(id));
-    return [...ids];
-  }
-  /** Looks again at the servers; one asked for while a look is under way runs after it. */
-  refresh() {
-    if (this.refreshing) {
-      this.refreshAgain = true;
-      return this.refreshing;
-    }
-    return this.refreshing = (async () => {
-      do {
-        this.refreshAgain = false;
-        await this.refreshNow().catch(() => {
-        });
-      } while (this.refreshAgain && !this.closed);
-    })().finally(() => {
-      this.refreshing = null;
-    });
-  }
-  async refreshNow() {
-    if (this.closed) return;
-    const known = await this.knownServers();
-    const linked = new Set(this.node.getConnectedPeers());
-    const wanted = /* @__PURE__ */ new Set();
-    for (const [room, before] of this.rooms) {
-      const closest = closestIds(room, known, this.hashed);
-      for (const id of closest) {
-        wanted.add(id);
-        if (!linked.has(id)) this.node.connectToPeer(id);
-      }
-      const now3 = closest.filter((id) => linked.has(id));
-      const fresh = now3.filter((id) => !before.includes(id));
-      this.rooms.set(room, now3);
-      for (const id of fresh) this.send(id, { pp: PP, t: "watch", room, ...this.visitors.has(room) ? { v: this.visitors.get(room) } : {}, ...this.role ? { r: this.role } : {} });
-      if (fresh.length || now3.length !== before.length) this.emit({ type: "servers", room, servers: now3 });
-    }
-  }
-  emit(event) {
-    for (const l of this.listeners) {
-      try {
-        l(event);
-      } catch {
-      }
-    }
-  }
-  send(peerId, msg) {
-    if (this.node.sendDirect(peerId, msg) !== null) return true;
-    void sendLater(this.node, peerId, msg);
-    return true;
-  }
-  ask(peerId, msg, timeoutMs = REQUEST_TIMEOUT_MS, bytes) {
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(msg.req);
-        this.listings.delete(msg.req);
-        resolve(null);
-      }, timeoutMs);
-      this.pending.set(msg.req, { resolve, timer, from: peerId });
-      if (bytes) {
-        void sendBytesSoon(this.node, peerId, msg, bytes).then((ok) => {
-          if (!ok) this.send(peerId, { ...msg, d: toB64(bytes) });
-        });
-        return;
-      }
-      if (!this.send(peerId, msg)) {
-        clearTimeout(timer);
-        this.pending.delete(msg.req);
-        resolve(null);
-      }
-    });
-  }
-  failPending(peerId) {
-    for (const [req, p] of this.pending) if (p.from === peerId || p.from === `swarm:${peerId}`) {
-      clearTimeout(p.timer);
-      this.pending.delete(req);
-      this.listings.delete(req);
-      p.resolve(null);
-    }
-  }
-  onMessage(from, data) {
-    if (!isMsg(data)) return;
-    if (data.t === "statsnow") {
-      const f = this.statsFollowing.get(from);
-      if (f && data.stats && typeof data.stats === "object") {
-        try {
-          f(data.stats);
-        } catch {
-        }
-      }
-      return;
-    }
-    if (data.t === "roomnow") {
-      const f = this.following.get(`${from}:${data.room}`);
-      if (f) {
-        const one = (v) => unpackPoints(Array.isArray(v) ? [v] : [])[0] ?? null;
-        try {
-          f({ minute: one(data.minute), five: one(data.five), hour: one(data.hour), day: one(data.day) });
-        } catch {
-        }
-      }
-      return;
-    }
-    if (data.t === "changed") {
-      if (validRecord(data.rec)) this.emit({ type: "changed", rec: data.rec });
-      return;
-    }
-    if (data.t === "cleared") {
-      if (validRoom(data.room) && validSlots(data.slots) && typeof data.at === "number" && typeof data.sig === "string" && typeof data.by === "string") {
-        this.emit({ type: "cleared", server: from, room: data.room, slots: data.slots, at: data.at, sig: data.sig, by: data.by, ...data.erase ? { erase: true } : {} });
-      }
-      return;
-    }
-    if (data.t === "listed") {
-      const got = this.listings.get(data.req) ?? [];
-      got.push(...Array.isArray(data.recs) ? data.recs.filter(validRecord) : []);
-      if (data.more) {
-        this.listings.set(data.req, got);
-        const p2 = this.pending.get(data.req);
-        if (p2 && p2.from === from) {
-          clearTimeout(p2.timer);
-          p2.timer = setTimeout(() => {
-            this.pending.delete(data.req);
-            this.listings.delete(data.req);
-            p2.resolve(null);
-          }, REQUEST_TIMEOUT_MS);
-        }
-        return;
-      }
-      this.listings.delete(data.req);
-      const p = this.pending.get(data.req);
-      if (p && p.from === from) {
-        clearTimeout(p.timer);
-        this.pending.delete(data.req);
-        p.resolve({ ...data, recs: got });
-      }
-      return;
-    }
-    if (data.t === "ack" || data.t === "got" || data.t === "back" || data.t === "bgot" || data.t === "statsr" || data.t === "revoked" || data.t === "clearr" || data.t === "roomstatsr" || data.t === "roomfollowed" || data.t === "statsfollowed") {
-      if ("bytes" in data && data.bytes instanceof Uint8Array) this.readsBytes.add(from);
-      const p = this.pending.get(data.req);
-      if (p && p.from === from) {
-        clearTimeout(p.timer);
-        this.pending.delete(data.req);
-        p.resolve(data);
-      }
-    }
-  }
-  /**
-   * Who runs a server, and its stats when `sign` (the owner's signer, given the text to sign) is that
-   * owner's. Links to the server first if needed (waiting up to `waitMs`); null if it cannot be reached.
-   */
-  async serverStats(serverId, sign, waitMs = 6e3, pass) {
-    if (!this.node.getConnectedPeers().includes(serverId)) {
-      this.node.connectToPeer(serverId);
-      const until = Date.now() + waitMs;
-      while (!this.node.getConnectedPeers().includes(serverId) && Date.now() < until && !this.closed) await new Promise((r) => setTimeout(r, 100));
-      if (!this.node.getConnectedPeers().includes(serverId)) return null;
-    }
-    const at = Date.now();
-    const sig = sign ? await sign(statsText(serverId, at)).catch(() => void 0) : void 0;
-    const answer = await this.ask(serverId, { pp: PP, t: "stats", req: newReq(), ...sig ? { at, sig } : {}, ...sig && pass ? { by: pass.by, until: pass.until, gsig: pass.gsig } : {} });
-    if (answer?.t !== "statsr") return null;
-    const owner = typeof answer.owner === "string" ? answer.owner : null;
-    const machine = answer.stats && answer.machine && typeof answer.machine === "object" && !Array.isArray(answer.machine) ? answer.machine : void 0;
-    return answer.stats && typeof answer.stats === "object" ? { owner, stats: answer.stats, ...machine ? { machine } : {} } : { owner };
-  }
-  /**
-   * How many were in `room` (a storage room id) from `from` to `to`, as one server saw it, asked as the
-   * owner or with the owner's pass (signed the same way as serverStats). Null if it cannot be reached or
-   * the ask is refused.
-   */
-  async roomStats(serverId, room, from, to, sign, pass, waitMs = 6e3) {
-    if (!this.node.getConnectedPeers().includes(serverId)) {
-      this.node.connectToPeer(serverId);
-      const until = Date.now() + waitMs;
-      while (!this.node.getConnectedPeers().includes(serverId) && Date.now() < until && !this.closed) await new Promise((r) => setTimeout(r, 100));
-      if (!this.node.getConnectedPeers().includes(serverId)) return null;
-    }
-    const at = Date.now();
-    const sig = await sign(statsText(serverId, at)).catch(() => null);
-    if (!sig) return null;
-    const answer = await this.ask(serverId, { pp: PP, t: "roomstats", req: newReq(), room, from, to, at, sig, ...pass ? { by: pass.by, until: pass.until, gsig: pass.gsig } : {} });
-    if (answer?.t !== "roomstatsr" || !answer.ok || typeof answer.step !== "number") return null;
-    return { step: answer.step, points: unpackPoints(answer.points) };
-  }
-  /**
-   * Follow a server's own numbers: `onStats` gets them now and again whenever they change. Asked as
-   * serverStats is (the owner, or a pass). Resolves to { startedAt, stop }, or null if refused or not
-   * reached. Ends by itself when the link to the server drops.
-   */
-  async followServerStats(serverId, sign, onStats, pass, onEnd, waitMs = 6e3) {
-    if (!this.node.getConnectedPeers().includes(serverId)) {
-      this.node.connectToPeer(serverId);
-      const until = Date.now() + waitMs;
-      while (!this.node.getConnectedPeers().includes(serverId) && Date.now() < until && !this.closed) await new Promise((r) => setTimeout(r, 100));
-      if (!this.node.getConnectedPeers().includes(serverId)) return null;
-    }
-    const at = Date.now();
-    const sig = await sign(statsText(serverId, at)).catch(() => null);
-    if (!sig) return null;
-    this.statsFollowing.set(serverId, onStats);
-    const answer = await this.ask(serverId, { pp: PP, t: "statsfollow", req: newReq(), at, sig, ...pass ? { by: pass.by, until: pass.until, gsig: pass.gsig } : {} });
-    if (answer?.t !== "statsfollowed" || !answer.ok) {
-      if (this.statsFollowing.get(serverId) === onStats) this.statsFollowing.delete(serverId);
-      return null;
-    }
-    if (onEnd) this.followEnds.set(serverId, onEnd);
-    return {
-      startedAt: typeof answer.startedAt === "number" ? answer.startedAt : Date.now(),
-      stop: () => {
-        if (this.statsFollowing.get(serverId) !== onStats) return;
-        this.statsFollowing.delete(serverId);
-        this.followEnds.delete(serverId);
-        this.send(serverId, { pp: PP, t: "statsfollow", req: newReq(), stop: true });
-      }
-    };
-  }
-  /**
-   * Follow a room's history at a server: after each minute's count, `onNow` gets the room's newest point in
-   * each step. Asked as roomStats is (the owner, or a pass). Resolves to a function that stops it, or null
-   * if the server refused or could not be reached. Ends by itself when the link to the server drops.
-   */
-  async followRoomStats(serverId, room, sign, onNow, pass, waitMs = 6e3, onEnd) {
-    if (!this.node.getConnectedPeers().includes(serverId)) {
-      this.node.connectToPeer(serverId);
-      const until = Date.now() + waitMs;
-      while (!this.node.getConnectedPeers().includes(serverId) && Date.now() < until && !this.closed) await new Promise((r) => setTimeout(r, 100));
-      if (!this.node.getConnectedPeers().includes(serverId)) return null;
-    }
-    const at = Date.now();
-    const sig = await sign(statsText(serverId, at)).catch(() => null);
-    if (!sig) return null;
-    const key = `${serverId}:${room}`;
-    this.following.set(key, onNow);
-    const answer = await this.ask(serverId, { pp: PP, t: "roomfollow", req: newReq(), room, at, sig, ...pass ? { by: pass.by, until: pass.until, gsig: pass.gsig } : {} });
-    if (answer?.t !== "roomfollowed" || !answer.ok) {
-      if (this.following.get(key) === onNow) this.following.delete(key);
-      return null;
-    }
-    if (onEnd) this.followEnds.set(key, onEnd);
-    return () => {
-      if (this.following.get(key) !== onNow) return;
-      this.following.delete(key);
-      this.followEnds.delete(key);
-      this.send(serverId, { pp: PP, t: "roomfollow", req: newReq(), room, stop: true });
-    };
-  }
-  /**
-   * The owner takes `member`'s pass back at a server (restore: gives it back); `sign` signs as the owner.
-   * Resolves true once the server has it, false if it refused or could not be reached.
-   */
-  async revokePass(serverId, member, sign, restore = false, waitMs = 6e3) {
-    if (!this.node.getConnectedPeers().includes(serverId)) {
-      this.node.connectToPeer(serverId);
-      const until = Date.now() + waitMs;
-      while (!this.node.getConnectedPeers().includes(serverId) && Date.now() < until && !this.closed) await new Promise((r) => setTimeout(r, 100));
-      if (!this.node.getConnectedPeers().includes(serverId)) return false;
-    }
-    const at = Date.now();
-    const sig = await sign(revokeText(serverId, member, at, restore)).catch(() => null);
-    if (!sig) return false;
-    const answer = await this.ask(serverId, { pp: PP, t: "revoke", req: newReq(), member, at, sig, ...restore ? { restore: true } : {} });
-    return answer?.t === "revoked" && answer.ok === true;
-  }
-  /** Links to a server if it is not linked yet, waiting up to `waitMs`; whether it is linked. */
-  async linkTo(serverId, waitMs) {
-    if (this.node.getConnectedPeers().includes(serverId)) return true;
-    this.node.connectToPeer(serverId);
-    const until = Date.now() + waitMs;
-    while (!this.node.getConnectedPeers().includes(serverId) && Date.now() < until && !this.closed) await new Promise((r) => setTimeout(r, 100));
-    return this.node.getConnectedPeers().includes(serverId);
-  }
-  /** Every record one server holds for a room (links to it first if needed); null if it cannot be reached. */
-  async listAt(serverId, room, waitMs = 6e3) {
-    if (!validRoom(room) || !await this.linkTo(serverId, waitMs)) return null;
-    const req = newReq();
-    this.listings.set(req, []);
-    const answer = await this.ask(serverId, { pp: PP, t: "list", req, room });
-    return answer?.t === "listed" ? answer.recs.filter((r) => r.room === room) : null;
-  }
-  /**
-   * The owner clears records (by slot) of a room off one of its servers; `sign` signs as the owner. The
-   * server moves them aside and takes no copy of them as old or older again, and tells the peers watching
-   * the room. Resolves with how many it moved, or null if it refused or could not be reached.
-   */
-  /**
-   * Clears records off one server, signed by `sign`: as its owner (the default), or as an owned room's owner
-   * (options.by, their key). options.erase: the server deletes them outright instead of setting them aside.
-   */
-  async clearAt(serverId, room, slots, sign, waitMs = 6e3, options = {}) {
-    const all = [...new Set(slots)];
-    if (!validRoom(room) || !validSlots(all, Infinity) || !await this.linkTo(serverId, waitMs)) return null;
-    let moved = 0;
-    for (let i = 0; i < all.length; i += CLEAR_MAX_SLOTS) {
-      const part = all.slice(i, i + CLEAR_MAX_SLOTS);
-      const at = Date.now();
-      const sig = await sign(clearText(serverId, room, part, at, !!options.erase)).catch(() => null);
-      if (!sig) return null;
-      const answer = await this.ask(serverId, {
-        pp: PP,
-        t: "clear",
-        req: newReq(),
-        room,
-        slots: part,
-        at,
-        sig,
-        ...options.erase ? { erase: true } : {},
-        ...options.by ? { by: options.by } : {}
-      });
-      if (answer?.t !== "clearr" || !answer.ok) return null;
-      moved += answer.moved ?? 0;
-    }
-    return moved;
-  }
-  /** Writes a record to the room's servers; resolves with how many took it. */
-  async put(rec, write) {
-    const servers = this.serversFor(rec.room);
-    const acks = await Promise.all(servers.map((id) => this.ask(id, { pp: PP, t: "put", req: newReq(), rec, write })));
-    return acks.filter((a) => a?.t === "ack" && a.ok).length;
-  }
-  /** The newest copy of a record the room's servers hold, or null. */
-  async get(room, slot) {
-    const answers = await Promise.all(this.serversFor(room).map((id) => this.ask(id, { pp: PP, t: "get", req: newReq(), room, slot })));
-    let best = null;
-    for (const a of answers) if (a?.t === "got" && a.rec && validRecord(a.rec) && a.rec.slot === slot && (!best || a.rec.at > best.at)) best = a.rec;
-    return best;
-  }
-  /** The servers closest to a blob's address, linked (waits up to `waitMs` for new links). */
-  async serversForBlob(address, waitMs = 4e3) {
-    const closest = closestIds(address, await this.knownServers(), this.hashed);
-    const linked = () => closest.filter((id) => this.node.getConnectedPeers().includes(id));
-    for (const id of closest) if (!this.node.getConnectedPeers().includes(id)) this.node.connectToPeer(id);
-    const until = Date.now() + waitMs;
-    while (!linked().length && closest.length && Date.now() < until) await new Promise((r) => setTimeout(r, 100));
-    return linked();
-  }
-  /** Whether any server is known in the scope (linked or not). */
-  async hasServers() {
-    return (await this.knownServers()).length > 0;
-  }
-  /**
-   * Keeps content on the servers closest to it; resolves with how many took it. It resolves once one has
-   * taken it and the others have had a moment more (the servers pass it on among themselves), not after
-   * the slowest: a server whose answer was lost held each piece of a picture up to 20 s.
-   */
-  async putBlob(bytes, options = {}) {
-    if (bytes.length > MAX_BLOB_BYTES) throw new Error(`a blob is at most ${MAX_BLOB_BYTES} bytes`);
-    const { address, sealed } = await sealBlob(bytes);
-    void this.cache.put(address, sealed).catch(() => {
-    });
-    const servers = await this.serversForBlob(address);
-    if (!servers.length) return 0;
-    return new Promise((resolve) => {
-      let took = 0, open = servers.length, done = false;
-      let grace = null;
-      const finish = () => {
-        if (!done) {
-          done = true;
-          if (grace) clearTimeout(grace);
-          resolve(took);
-        }
-      };
-      for (const id of servers) {
-        void this.putOn(id, address, sealed, options.lease === true).then((ok) => {
-          if (ok) {
-            took++;
-            grace ?? (grace = setTimeout(finish, PUT_GRACE_MS));
-          }
-          if (--open === 0) finish();
-        });
-      }
-    });
-  }
-  /**
-   * Room pages-store pages still in use (by their content hash, as getBlob takes them): each of their servers
-   * starts their time again. Pages put without a lease aren't affected.
-   */
-  async renewBlobs(hashes) {
-    const byServer = /* @__PURE__ */ new Map();
-    for (const h of hashes) {
-      if (!validId(h)) continue;
-      const address = await blobAddress(h);
-      for (const id of await this.serversForBlob(address, 0)) {
-        let l = byServer.get(id);
-        if (!l) byServer.set(id, l = []);
-        l.push(address);
-      }
-    }
-    for (const [id, addrs] of byServer) for (let i = 0; i < addrs.length; i += 2e3) this.send(id, { pp: PP, t: "renew", addrs: addrs.slice(i, i + 2e3) });
-  }
-  /** One server takes a blob: asked again when its answer does not come (a frame lost on the way). */
-  async putOn(id, address, sealed, lease = false) {
-    for (let attempt = 0; attempt < BLOB_TRIES && !this.closed; attempt++) {
-      if (!this.node.getConnectedPeers().includes(id)) return false;
-      const req = newReq();
-      const a = this.readsBytes.has(id) ? await this.ask(id, { pp: PP, t: "bput", req, addr: address, ...lease ? { lease: 1 } : {} }, BLOB_PUT_MS, sealed) : await this.ask(id, { pp: PP, t: "bput", req, addr: address, d: toB64(sealed), ...lease ? { lease: 1 } : {} }, BLOB_PUT_MS);
-      if (a) {
-        this.answered(id);
-        return a.t === "back" && a.ok;
-      }
-    }
-    this.unanswered(id);
-    return false;
-  }
-  heldBy(id) {
-    const at = this.blobHolders.indexOf(id);
-    if (at !== 0) {
-      if (at > 0) this.blobHolders.splice(at, 1);
-      this.blobHolders.unshift(id);
-      this.blobHolders.length = Math.min(this.blobHolders.length, 4);
-    }
-  }
-  answered(id) {
-    this.silent.delete(id);
-  }
-  /**
-   * A linked server that answers no blob ask, twice over, has a link that only looks alive (after a
-   * computer slept, say): it is dropped, so the link is made again (refresh) instead of every piece
-   * waiting it out.
-   */
-  unanswered(id) {
-    const n = (this.silent.get(id) ?? 0) + 1;
-    this.silent.set(id, n);
-    if (n < 2 || !this.node.getConnectedPeers().includes(id)) return;
-    this.silent.delete(id);
-    try {
-      this.node.mesh?.disconnectFromPeer?.(id, "storage_unanswered");
-    } catch {
-    }
-  }
-  /** A blob from one server (linking to it first, a while at most); the sealed bytes, or null. */
-  async blobFrom(id, address, stop) {
-    const linked = () => this.node.getConnectedPeers().includes(id);
-    if (!linked()) {
-      this.node.connectToPeer(id);
-      for (const until = Date.now() + 6e3; !linked() && Date.now() < until && !stop.done; ) await new Promise((r) => setTimeout(r, 100));
-    }
-    for (let attempt = 0; attempt < BLOB_TRIES && !stop.done && linked(); attempt++) {
-      const a = await this.ask(id, { pp: PP, t: "bget", req: newReq(), addr: address, bin: 1 }, BLOB_GET_MS);
-      if (!a) continue;
-      this.answered(id);
-      return a.t !== "bgot" ? null : a.bytes instanceof Uint8Array ? a.bytes : typeof a.d === "string" ? fromB64(a.d) : null;
-    }
-    if (!stop.done && linked()) this.unanswered(id);
-    return null;
-  }
-  /**
-   * Content by its SHA-256, checked; null if nobody has it. From this page's own copy first, else asked
-   * of the neighbours (pages that have had it: see swarm) and of the servers at once, the first that has
-   * it wins. Then kept here, for this page and for neighbours that ask.
-   */
-  async getBlob(hash) {
-    const address = await blobAddress(hash);
-    const kept = await this.cache.get(address).catch(() => null);
-    if (kept) {
-      const bytes = await openBlob(hash, kept);
-      if (bytes) return bytes;
-    }
-    const stop = { done: false };
-    const open = (from) => async (sealed) => {
-      const bytes = sealed ? await openBlob(hash, sealed) : null;
-      if (bytes) {
-        if (from) this.heldBy(from);
-        void this.cache.put(address, sealed).catch(() => {
-        });
-      }
-      return bytes;
-    };
-    const fromPeers = this.swarmPeers().map((peer) => () => this.askPeer(peer, address).then(open(null)));
-    const fromServers = async () => {
-      for (const until = Date.now() + 4e3; !(await this.knownServers()).length && Date.now() < until && !stop.done; ) {
-        await new Promise((r) => setTimeout(r, 200));
-      }
-      const linkedNow = new Set(this.node.getConnectedPeers());
-      const known = await this.knownServers();
-      const first = [.../* @__PURE__ */ new Set([...this.blobHolders.filter((id) => linkedNow.has(id)), ...closestIds(address, known, this.hashed)])];
-      const found = await race(first.map((id) => () => this.blobFrom(id, address, stop).then(open(id))), stop);
-      if (found || stop.done) return found;
-      const rest = (await this.knownServers()).filter((id) => !first.includes(id));
-      return race(rest.map((id) => () => this.blobFrom(id, address, stop).then(open(id))), stop);
-    };
-    return race([...fromPeers, fromServers], stop);
-  }
-  /**
-   * Share blobs with the neighbours on the app's own mesh (`host`: the app's node): this page answers
-   * their asks for blobs it has had, and asks them as it asks the servers. A blob is sealed by its hash
-   * and checked against it on arrival, so a neighbour can neither read one it was not given the hash of
-   * nor pass off anything else.
-   */
-  swarm(host) {
-    this.swarmHost = host;
-    host.onMessage((from, data) => void this.onSwarm(from, data));
-    host.onPeerGone((peerId) => this.failPending(peerId));
-  }
-  /** The neighbours to ask, a few at most. */
-  swarmPeers() {
-    return (this.swarmHost?.getConnectedPeers() ?? []).slice(0, SWARM_PEERS);
-  }
-  askPeer(peer, address) {
-    const host = this.swarmHost;
-    if (!host) return Promise.resolve(null);
-    const req = newReq();
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(req);
-        resolve(null);
-      }, SWARM_ASK_MS);
-      this.pending.set(req, { resolve, timer, from: `swarm:${peer}` });
-      if (!host.sendDirect(peer, { __ppType: BLOB_SWARM_TYPE, t: "sget", req, addr: address, bin: 1 })) {
-        clearTimeout(timer);
-        this.pending.delete(req);
-        resolve(null);
-      }
-    }).then((a) => a?.t !== "bgot" ? null : a.bytes instanceof Uint8Array ? a.bytes : typeof a.d === "string" ? fromB64(a.d) : null);
-  }
-  async onSwarm(from, data) {
-    const host = this.swarmHost;
-    if (!host || typeof data.req !== "string" || data.req.length > 64) return;
-    if (data.t === "sget") {
-      if (!validId(data.addr) || !host.getConnectedPeers().includes(from)) return;
-      const sealed = await this.cache.get(data.addr).catch(() => null);
-      const meta = { __ppType: BLOB_SWARM_TYPE, t: "shave", req: data.req };
-      if (sealed && data.bin && await sendBytesSoon(host, from, meta, sealed)) return;
-      try {
-        host.sendDirect(from, { ...meta, d: sealed ? toB64(sealed) : null });
-      } catch {
-      }
-      return;
-    }
-    if (data.t === "shave") {
-      const p = this.pending.get(data.req);
-      if (!p || p.from !== `swarm:${from}`) return;
-      clearTimeout(p.timer);
-      this.pending.delete(data.req);
-      p.resolve({ pp: PP, t: "bgot", req: data.req, ...data.bytes instanceof Uint8Array ? { bytes: data.bytes } : { d: typeof data.d === "string" ? data.d : null } });
-    }
-  }
-  /**
-   * What the room's servers took after the times given (by server: their own clocks, as an earlier answer
-   * gave them), of one space (`tag`), the newest copy of each; and each server's time now. A server not in
-   * `since`, or one from before `since` existed, answers with everything it holds.
-   */
-  async listSince(room, tag, since) {
-    const ids = this.serversFor(room);
-    const answers = await Promise.all(ids.map((id) => {
-      const req = newReq();
-      this.listings.set(req, []);
-      return this.ask(id, { pp: PP, t: "list", req, room, ...tag ? { tag } : {}, ...typeof since[id] === "number" ? { since: since[id] } : {} });
-    }));
-    const best = /* @__PURE__ */ new Map();
-    const now3 = {};
-    answers.forEach((a, i) => {
-      if (a?.t !== "listed") return;
-      if (typeof a.now === "number") now3[ids[i]] = a.now;
-      for (const r of a.recs) if (r.room === room && (!tag || r.tag === tag) && (best.get(r.slot)?.at ?? -1) < r.at) best.set(r.slot, r);
-    });
-    return { recs: [...best.values()], now: now3 };
-  }
-  /** Every record the room's servers hold (of one space, with `tag`), the newest copy of each. */
-  async list(room, tag) {
-    const answers = await Promise.all(this.serversFor(room).map((id) => {
-      const req = newReq();
-      this.listings.set(req, []);
-      return this.ask(id, { pp: PP, t: "list", req, room, ...tag ? { tag } : {} });
-    }));
-    const best = /* @__PURE__ */ new Map();
-    for (const a of answers) {
-      if (a?.t !== "listed") continue;
-      for (const r of a.recs) if (r.room === room && (!tag || r.tag === tag) && (best.get(r.slot)?.at ?? -1) < r.at) best.set(r.slot, r);
-    }
-    return [...best.values()];
-  }
-};
-var MemoryServerRecordStore = class {
-  constructor() {
-    this.byRoom = /* @__PURE__ */ new Map();
-    this.blobMap = /* @__PURE__ */ new Map();
-    this.leases = /* @__PURE__ */ new Map();
-    this.clearedMap = /* @__PURE__ */ new Map();
-  }
-  async get(room, slot) {
-    return this.byRoom.get(room)?.get(slot) ?? null;
-  }
-  async put(rec) {
-    let m = this.byRoom.get(rec.room);
-    if (!m) this.byRoom.set(rec.room, m = /* @__PURE__ */ new Map());
-    m.set(rec.slot, rec);
-  }
-  async list(room, tag) {
-    return [...this.byRoom.get(room)?.values() ?? []].filter((r) => !tag || r.tag === tag);
-  }
-  async rooms() {
-    return [...this.byRoom.keys()];
-  }
-  async getBlob(address) {
-    return this.blobMap.get(address) ?? null;
-  }
-  async putBlob(address, sealed) {
-    this.blobMap.set(address, sealed);
-  }
-  async blobs() {
-    return [...this.blobMap.keys()];
-  }
-  async blobUsage() {
-    let bytes = 0;
-    for (const b of this.blobMap.values()) bytes += b.length;
-    return { count: this.blobMap.size, bytes };
-  }
-  async leaseBlob(address, at) {
-    this.leases.set(address, at);
-  }
-  async keepBlob(address) {
-    this.leases.delete(address);
-  }
-  async blobLease(address) {
-    return this.blobMap.has(address) ? this.leases.get(address) ?? null : null;
-  }
-  async dropExpiredBlobs(before) {
-    const out = [];
-    for (const [a, at] of this.leases) if (at < before) {
-      this.leases.delete(a);
-      this.blobMap.delete(a);
-      out.push(a);
-    }
-    return out;
-  }
-  async remove(room, slots, at, _options) {
-    let moved = 0;
-    for (const slot of slots) {
-      if (this.byRoom.get(room)?.delete(slot)) moved++;
-      this.clearedMap.set(`${room}:${slot}`, Math.max(at, this.clearedMap.get(`${room}:${slot}`) ?? 0));
-    }
-    if (this.byRoom.get(room)?.size === 0) this.byRoom.delete(room);
-    return moved;
-  }
-  async clearedAt(room, slot) {
-    return this.clearedMap.get(`${room}:${slot}`) ?? 0;
-  }
-};
-var visitorOf = (room, key) => sha256Hex(`peerpigeon:visitor:v1:${room}:${key}`);
-var statsText = (serverId, at) => `pp-ss-stats-v1:${serverId}:${at}`;
-var STATS_SKEW_MS = 5 * 6e4;
-var grantText = (owner, member, until) => JSON.stringify(["pp-console-grant", 1, owner, member, until]);
-var revokeText = (serverId, member, at, restore) => JSON.stringify(["pp-ss-revoke", 1, serverId, member, at, restore]);
-var CLEAR_MAX_SLOTS = 200;
-var clearText = (serverId, room, slots, at, erase = false) => erase ? JSON.stringify(["pp-ss-clear", 2, serverId, room, [...slots].sort(), at, "erase"]) : JSON.stringify(["pp-ss-clear", 1, serverId, room, [...slots].sort(), at]);
-var StorageServer = class {
-  constructor(node, store = new MemoryServerRecordStore(), options = {}) {
-    this.node = node;
-    this.store = store;
-    this.options = options;
-    this.hashed = /* @__PURE__ */ new Map();
-    /** For each room: the peers watching it, who each is (its visitor id, else the peer id), and its role. */
-    this.watchers = /* @__PURE__ */ new Map();
-    /** §19.1: for each room, the servers closest to it that are owed its records, or have them. */
-    this.placed = /* @__PURE__ */ new Map();
-    /**
-     * §19.1: for each server, the records it is still owed: by room, 'all' of them or each slot with the time
-     * (`at`) of the record owed. Taken out only once that server has them.
-     */
-    this.owed = /* @__PURE__ */ new Map();
-    /** §19.4: the servers being handed what they are owed right now. */
-    this.handing = /* @__PURE__ */ new Set();
-    /** §19.2: servers that said they are full, and until when they are left alone. */
-    this.fullUntil = /* @__PURE__ */ new Map();
-    /** For each blob: the servers last given it. */
-    this.placedBlobs = /* @__PURE__ */ new Map();
-    this.selfHash = "";
-    this.timer = null;
-    this.onChange = null;
-    this.startedAt = Date.now();
-    /** The peers following this server's own numbers, and whose pass each came with (null: the owner's). */
-    this.statsFollowers = /* @__PURE__ */ new Map();
-    this.statsTimer = null;
-    this.statsSent = "";
-    /** For each room: the peers following its history, and whose pass each came with (null: the owner's). */
-    this.followers = /* @__PURE__ */ new Map();
-    this.sampler = null;
-    this.sweeper = null;
-    /** §15.4: each peer's listing parts not yet in its link, in order, and whether they are being sent. */
-    this.listingQueues = /* @__PURE__ */ new Map();
-    /** Set by close(): a copy under way stops at its next blob. */
-    this.stopped = false;
-    this.rebalancing = null;
-    this.rebalanceAgain = false;
-    this.placing = null;
-    this.placeAgain = false;
-    /** Whether another server has a record this one asked it about, by req: its `at` there, 0 for none (§19.3). */
-    this.asked = /* @__PURE__ */ new Map();
-    /** Copies waiting for the receiving server's answer ('back'), by req. */
-    this.copies = /* @__PURE__ */ new Map();
-    const kept = /* @__PURE__ */ new Set();
-    this.history = new RoomStats(options.roomStats);
-    this.revoked = options.revoked ?? { has: (m) => kept.has(m), set: (m, r) => {
-      if (r) kept.add(m);
-      else kept.delete(m);
-    } };
-    node.on("message", (m) => {
-      if (m.kind === "direct" && m.fromPeerId) void this.onMessage(m.fromPeerId, m.data).catch(() => {
-      });
-    });
-    node.on("peerConnected", () => void this.rebalance());
-    node.on("peerDisconnected", (peerId) => {
-      for (const [room, w] of this.watchers) if (w.delete(peerId)) void this.sampleRoom(room);
-      for (const f of this.followers.values()) f.delete(peerId);
-      this.statsFollowers.delete(peerId);
-      void this.rebalance();
-    });
-    node.mesh?.on?.("peer:discovered", () => void this.rebalance());
-  }
-  /** Called with each record this server takes (a write, or one handed to it). */
-  onRecord(listener) {
-    this.onChange = listener;
-  }
-  async start() {
-    await this.node.start();
-    this.timer = setInterval(() => void this.rebalance(), 1e4);
-    this.timer.unref?.();
-    this.sampler = setInterval(() => void this.sampleRooms(), MINUTE_MS);
-    this.sampler.unref?.();
-    this.sweeper = setInterval(() => void this.dropOldPages(), 60 * MINUTE_MS);
-    this.sweeper.unref?.();
-  }
-  /** Room pages-store pages nobody renewed for pageDays: dropped. Resolves with how many. */
-  async dropOldPages(now3 = Date.now()) {
-    if (!this.store.dropExpiredBlobs) return 0;
-    const days = Number(this.options.pageDays ?? 7);
-    if (!(days > 0)) return 0;
-    const gone = await this.store.dropExpiredBlobs(now3 - days * 24 * 60 * MINUTE_MS).catch(() => []);
-    for (const a of gone) this.placedBlobs.delete(a);
-    return gone.length;
-  }
-  /** The server's numbers to those following them, when they changed. */
-  async sendStats() {
-    if (!this.statsFollowers.size) {
-      if (this.statsTimer) clearInterval(this.statsTimer);
-      this.statsTimer = null;
-      this.statsSent = "";
-      return;
-    }
-    const stats = await this.stats();
-    const text = JSON.stringify(stats);
-    if (text === this.statsSent) return;
-    this.statsSent = text;
-    const linked = new Set(this.node.getConnectedPeers());
-    for (const peer of this.statsFollowers.keys()) if (linked.has(peer)) this.send(peer, { pp: PP, t: "statsnow", stats });
-  }
-  /** Once a minute: how many are in each room watched here (people, and peers with a role). */
-  async sampleRooms(now3 = Date.now()) {
-    for (const room of this.watchers.keys()) await this.sampleRoom(room, now3);
-  }
-  /**
-   * One room's count now (the minute's, replaced as it changes), sent at once to the pages following it.
-   * Taken each minute, and also the moment someone starts or stops watching the room, so a page sees a
-   * peer come and go within seconds, not at the next minute.
-   */
-  async sampleRoom(room, now3 = Date.now()) {
-    const peers = this.watchers.get(room);
-    if (!peers) return;
-    const linked = new Set(this.node.getConnectedPeers());
-    const people = [];
-    let roles = 0;
-    for (const [peer, { who, role: told }] of peers) {
-      if (!linked.has(peer)) continue;
-      const role = told ?? this.node.getPeerRole(peer);
-      if (role && role !== "client") roles++;
-      else people.push(who);
-    }
-    await this.history.sample(room, people, roles, now3).catch(() => {
-    });
-    const following = this.followers.get(room);
-    if (following?.size) {
-      const c = await this.history.current(room, now3);
-      const one = (p) => p ? packPoints([p])[0] : void 0;
-      const msg = { pp: PP, t: "roomnow", room, minute: one(c.minute), five: one(c.five), hour: one(c.hour), day: one(c.day) };
-      for (const peer of following.keys()) if (linked.has(peer)) this.send(peer, msg);
-    }
-  }
-  async close() {
-    this.stopped = true;
-    if (this.timer) clearInterval(this.timer);
-    if (this.sampler) clearInterval(this.sampler);
-    if (this.sweeper) clearInterval(this.sweeper);
-    if (this.statsTimer) clearInterval(this.statsTimer);
-    await this.node.destroy().catch(() => {
-    });
-  }
-  async stats() {
-    const rooms = await this.store.rooms();
-    let records = 0;
-    for (const room of rooms) records += (await this.store.list(room)).length;
-    const linked = this.node.getConnectedPeers();
-    const servers = linked.filter((id) => this.node.getPeerRole(id) === STORAGE_SERVER_ROLE).length;
-    const b = await this.store.blobUsage?.() ?? { count: 0, bytes: 0 };
-    return { rooms: rooms.length, records, blobs: b.count, blobBytes: b.bytes, servers, clients: linked.length - servers };
-  }
-  /** What this server tells its owner about the machine it runs on (options.machine; storage spec §10.4), or null. */
-  async machine() {
-    if (!this.options.machine) return null;
-    try {
-      const m = await this.options.machine();
-      return m && typeof m === "object" && !Array.isArray(m) ? m : null;
-    } catch {
-      return null;
-    }
-  }
-  /** The owner this server was given, or null. */
-  owner() {
-    const value = typeof this.options.owner === "function" ? this.options.owner() : this.options.owner;
-    return typeof value === "string" && value.trim() ? value.trim() : null;
-  }
-  async self() {
-    const id = this.node.getClientId() ?? "";
-    if (id && !this.hashed.has(id)) this.hashed.set(id, await sha256Hex(id));
-    this.selfHash = this.hashed.get(id) ?? "";
-    return id;
-  }
-  /** Every server known in the scope, this one included. */
-  async servers() {
-    const ids = /* @__PURE__ */ new Set();
-    const selfId = await this.self();
-    if (selfId) ids.add(selfId);
-    for (const id of [...this.node.getDiscoveredPeers(), ...this.node.getConnectedPeers()]) {
-      if (this.node.getPeerRole(id) === STORAGE_SERVER_ROLE) ids.add(id);
-    }
-    for (const id of ids) if (!this.hashed.has(id)) this.hashed.set(id, await sha256Hex(id));
-    return [...ids];
-  }
-  /**
-   * §15.4: a listing's parts, put into the link one at a time and only while its send buffer is low, so
-   * other answers to that peer (sent at once by send) never wait behind more than about one part.
-   */
-  sendListing(peerId, parts) {
-    let q = this.listingQueues.get(peerId);
-    if (!q) this.listingQueues.set(peerId, q = { parts: [], running: false });
-    q.parts.push(...parts);
-    if (!q.running) void this.pumpListing(peerId, q);
-  }
-  async pumpListing(peerId, q) {
-    q.running = true;
-    let wait = 10, stalledSince = 0;
-    try {
-      while (q.parts.length) {
-        if (!this.node.getConnectedPeers().includes(peerId)) {
-          q.parts.length = 0;
-          break;
-        }
-        const buffered = this.node.sendBuffered?.(peerId) ?? null;
-        const room = buffered === null || buffered <= LISTING_LOW_WATER;
-        if (room && this.node.sendDirect(peerId, q.parts[0]) !== null) {
-          q.parts.shift();
-          wait = 10;
-          stalledSince = 0;
-          continue;
-        }
-        if (!stalledSince) stalledSince = Date.now();
-        else if (Date.now() - stalledSince > LISTING_STALL_MS) {
-          q.parts.length = 0;
-          break;
-        }
-        await new Promise((r) => setTimeout(r, wait));
-        wait = Math.min(200, wait * 2);
-      }
-    } finally {
-      q.running = false;
-      if (!q.parts.length) this.listingQueues.delete(peerId);
-    }
-  }
-  send(peerId, msg) {
-    if (this.node.sendDirect(peerId, msg) !== null) return true;
-    void sendLater(this.node, peerId, msg);
-    return true;
-  }
-  /** Takes a record if it is new or newer, and its write token (or hash) is the slot's. */
-  async take(rec) {
-    if (!await ownerSigned(rec)) return { ok: false, why: "bad-signature" };
-    if (rec.room.startsWith("o") && (typeof rec.owner !== "string" || await ownedRoomOf(rec.owner) !== rec.room)) return { ok: false, why: "not-owner" };
-    const have = await this.store.get(rec.room, rec.slot);
-    if (have) {
-      if (have.wh !== rec.wh) return { ok: false, why: "not-yours" };
-      if (have.owner !== void 0 && have.owner !== rec.owner) return { ok: false, why: "not-owner" };
-      if (have.once) return { ok: have.at === rec.at, ...have.at === rec.at ? {} : { why: "frozen" } };
-      if (have.at >= rec.at) return { ok: true };
-    }
-    if (this.store.clearedAt && rec.at <= await this.store.clearedAt(rec.room, rec.slot)) return { ok: true, why: "cleared" };
-    rec.seen = Date.now();
-    try {
-      await this.store.put(rec);
-    } catch {
-      return { ok: false, why: "full" };
-    }
-    this.onChange?.(rec);
-    return { ok: true };
-  }
-  /** An ask signed, for this server and recently, by its owner or by someone holding the owner's pass. */
-  async askedByOwner(data) {
-    const owner = this.owner();
-    if (!owner || typeof data.sig !== "string" || typeof data.at !== "number" || Math.abs(Date.now() - data.at) > STATS_SKEW_MS) return false;
-    let signer = owner;
-    if (typeof data.by === "string") {
-      const now3 = Date.now();
-      const valid = typeof data.until === "number" && (data.until === 0 || data.until >= now3) && typeof data.gsig === "string" && await (0, import_unsea2.verifyMessage)(grantText(owner, data.by, data.until), data.gsig, owner).catch(() => false) && !await this.revoked.has(data.by);
-      signer = valid ? data.by : null;
-    }
-    if (!signer) return false;
-    try {
-      return await (0, import_unsea2.verifyMessage)(statsText(this.node.getClientId() ?? "", data.at), data.sig, signer);
-    } catch {
-      return false;
-    }
-  }
-  async onMessage(from, data) {
-    if (!isMsg(data)) return;
-    switch (data.t) {
-      case "back": {
-        if (typeof data.req === "string") this.copies.get(data.req)?.(data.ok === true);
-        return;
-      }
-      case "got": {
-        if (typeof data.req === "string") this.asked.get(data.req)?.(typeof data.rec?.at === "number" ? data.rec.at : 0);
-        return;
-      }
-      case "put": {
-        if (!validRecord(data.rec) || !validId(data.write)) return void this.send(from, { pp: PP, t: "ack", req: data.req, ok: false, why: "bad" });
-        const rec = {
-          room: data.rec.room,
-          slot: data.rec.slot,
-          tag: data.rec.tag,
-          at: data.rec.at,
-          blob: data.rec.blob,
-          wh: await sha256Hex(data.write),
-          ...data.rec.once ? { once: true } : {},
-          ...typeof data.rec.owner === "string" ? { owner: data.rec.owner, osig: String(data.rec.osig ?? "") } : {}
-        };
-        const before = await this.store.get(rec.room, rec.slot);
-        const result = await this.take(rec);
-        this.send(from, { pp: PP, t: "ack", req: data.req, ...result, at: rec.at });
-        if (result.ok && !result.why && (!before || before.at < rec.at)) {
-          for (const peer of this.watchers.get(rec.room)?.keys() ?? []) if (peer !== from) this.send(peer, { pp: PP, t: "changed", rec: strip(rec) });
-          for (const id of await this.place(rec.room)) this.oweRecord(id, rec);
-        }
-        return;
-      }
-      case "get": {
-        const rec = validRoom(data.room) && validId(data.slot) ? await this.store.get(data.room, data.slot) : null;
-        this.send(from, { pp: PP, t: "got", req: data.req, rec: rec ? strip(rec) : null });
-        return;
-      }
-      case "list": {
-        const now3 = Date.now();
-        const since = typeof data.since === "number" && Number.isFinite(data.since) ? data.since : null;
-        const recs = validRoom(data.room) ? (await this.store.list(data.room, typeof data.tag === "string" ? data.tag : void 0)).filter((r) => since === null || (r.seen ?? 0) > since).map(strip) : [];
-        const parts = batches(recs);
-        if (!parts.length) parts.push([]);
-        this.sendListing(from, parts.map((part, i) => ({ pp: PP, t: "listed", req: data.req, recs: part, more: i < parts.length - 1, now: now3 })));
-        return;
-      }
-      case "watch": {
-        if (!validRoom(data.room)) return;
-        let w = this.watchers.get(data.room);
-        if (!w) this.watchers.set(data.room, w = /* @__PURE__ */ new Map());
-        const fresh = !w.has(from);
-        w.set(from, { who: validId(data.v) ? data.v : from, role: typeof data.r === "string" && /^[a-z0-9][a-z0-9-]{0,31}$/.test(data.r) ? data.r : null });
-        if (fresh) void this.sampleRoom(data.room);
-        return;
-      }
-      case "bput": {
-        const sealed = data.bytes instanceof Uint8Array ? data.bytes : typeof data.d === "string" && data.d.length <= Math.ceil(MAX_BLOB_BYTES / 3) * 4 + 64 ? fromB64(data.d) : null;
-        let ok = !!this.store.putBlob && validId(data.addr) && !!sealed && sealed.length <= MAX_BLOB_BYTES + 64;
-        if (ok) {
-          const have = await this.store.getBlob(data.addr);
-          const lease = data.lease === 1;
-          if (!have) {
-            const kept = await this.store.putBlob(data.addr, sealed).then(() => true, () => false);
-            if (!kept) ok = false;
-            else if (lease) await this.store.leaseBlob?.(data.addr, Date.now());
-            if (this.node.getPeerRole(from) !== STORAGE_SERVER_ROLE) {
-              const selfId = this.node.getClientId();
-              for (const id of closestIds(data.addr, await this.servers(), this.hashed)) {
-                if (id !== selfId && id !== from && this.node.getConnectedPeers().includes(id)) this.send(id, { pp: PP, t: "bput", addr: data.addr, d: typeof data.d === "string" ? data.d : toB64(sealed), ...lease ? { lease: 1 } : {} });
-              }
-            }
-          } else if (!lease) {
-            await this.store.keepBlob?.(data.addr);
-          } else if (await this.store.blobLease?.(data.addr) != null) {
-            await this.store.leaseBlob?.(data.addr, Date.now());
-          }
-        }
-        if (data.req) this.send(from, { pp: PP, t: "back", req: data.req, ok });
-        return;
-      }
-      case "renew": {
-        if (!Array.isArray(data.addrs) || !this.store.blobLease || !this.store.leaseBlob) return;
-        const now3 = Date.now();
-        for (const a of data.addrs.slice(0, 5e3)) if (validId(a) && await this.store.blobLease(a) != null) await this.store.leaseBlob(a, now3);
-        return;
-      }
-      case "bget": {
-        const sealed = validId(data.addr) && this.store.getBlob ? await this.store.getBlob(data.addr) : null;
-        if (sealed && data.bin && await sendBytesSoon(this.node, from, { pp: PP, t: "bgot", req: data.req }, sealed)) return;
-        this.send(from, { pp: PP, t: "bgot", req: data.req, d: sealed ? toB64(sealed) : null });
-        return;
-      }
-      case "stats": {
-        const owner = this.owner();
-        const ok = await this.askedByOwner(data);
-        const machine = ok ? await this.machine() : null;
-        this.send(from, { pp: PP, t: "statsr", req: data.req, owner, ...ok ? { stats: { ...await this.stats(), uptimeMs: Date.now() - this.startedAt }, ...machine ? { machine } : {} } : {} });
-        return;
-      }
-      case "roomstats": {
-        const fine = validRoom(data.room) && typeof data.from === "number" && typeof data.to === "number" && data.to > data.from && await this.askedByOwner(data);
-        if (!fine) return void this.send(from, { pp: PP, t: "roomstatsr", req: data.req, ok: false });
-        const got = await this.history.read(data.room, data.from, data.to);
-        this.send(from, { pp: PP, t: "roomstatsr", req: data.req, ok: true, step: got.step, points: packPoints(got.points) });
-        return;
-      }
-      case "statsfollow": {
-        if (data.stop) {
-          this.statsFollowers.delete(from);
-          return;
-        }
-        if (!await this.askedByOwner(data)) return void this.send(from, { pp: PP, t: "statsfollowed", req: data.req, ok: false });
-        this.statsFollowers.set(from, typeof data.by === "string" ? data.by : null);
-        this.send(from, { pp: PP, t: "statsfollowed", req: data.req, ok: true, startedAt: this.startedAt });
-        this.send(from, { pp: PP, t: "statsnow", stats: await this.stats() });
-        if (!this.statsTimer) {
-          this.statsTimer = setInterval(() => void this.sendStats(), 5e3);
-          this.statsTimer.unref?.();
-        }
-        return;
-      }
-      case "roomfollow": {
-        if (!validRoom(data.room)) return void this.send(from, { pp: PP, t: "roomfollowed", req: data.req, ok: false });
-        if (data.stop) {
-          this.followers.get(data.room)?.delete(from);
-          return;
-        }
-        if (!await this.askedByOwner(data)) return void this.send(from, { pp: PP, t: "roomfollowed", req: data.req, ok: false });
-        let f = this.followers.get(data.room);
-        if (!f) this.followers.set(data.room, f = /* @__PURE__ */ new Map());
-        f.set(from, typeof data.by === "string" ? data.by : null);
-        this.send(from, { pp: PP, t: "roomfollowed", req: data.req, ok: true });
-        return;
-      }
-      case "revoke": {
-        const owner = this.owner();
-        let ok = false;
-        if (owner && typeof data.member === "string" && typeof data.sig === "string" && typeof data.at === "number" && Math.abs(Date.now() - data.at) <= STATS_SKEW_MS) {
-          try {
-            ok = await (0, import_unsea2.verifyMessage)(revokeText(this.node.getClientId() ?? "", data.member, data.at, !!data.restore), data.sig, owner);
-          } catch {
-            ok = false;
-          }
-          if (ok) await this.revoked.set(data.member, !data.restore);
-          if (ok && !data.restore) {
-            for (const f of this.followers.values()) for (const [peer, by] of f) if (by === data.member) f.delete(peer);
-          }
-          if (ok && !data.restore) {
-            for (const [peer, by] of this.statsFollowers) if (by === data.member) this.statsFollowers.delete(peer);
-          }
-        }
-        this.send(from, { pp: PP, t: "revoked", req: data.req, ok });
-        return;
-      }
-      case "clear": {
-        const by = typeof data.by === "string" && data.by ? data.by : null;
-        const signer = by ? validRoom(data.room) && data.room === await ownedRoomOf(by) ? by : null : this.owner();
-        const erase = data.erase === true;
-        const id = this.node.getClientId() ?? "";
-        const fine = !!signer && validRoom(data.room) && validSlots(data.slots) && typeof data.sig === "string" && typeof data.at === "number" && Math.abs(Date.now() - data.at) <= STATS_SKEW_MS && await (0, import_unsea2.verifyMessage)(clearText(id, data.room, data.slots, data.at, erase), data.sig, signer).catch(() => false);
-        if (!fine) return void this.send(from, { pp: PP, t: "clearr", req: data.req, ok: false, why: "not-owner" });
-        if (!this.store.remove) return void this.send(from, { pp: PP, t: "clearr", req: data.req, ok: false, why: "unsupported" });
-        const moved = await this.store.remove(data.room, data.slots, data.at, erase ? { erase: true } : void 0);
-        this.send(from, { pp: PP, t: "clearr", req: data.req, ok: true, moved });
-        for (const peer of this.watchers.get(data.room)?.keys() ?? []) {
-          this.send(peer, { pp: PP, t: "cleared", room: data.room, slots: data.slots, at: data.at, sig: data.sig, by: signer, ...erase ? { erase: true } : {} });
-        }
-        return;
-      }
-      case "sync": {
-        if (this.node.getPeerRole(from) !== STORAGE_SERVER_ROLE || !Array.isArray(data.recs)) return;
-        let ok = true;
-        for (const rec of data.recs) {
-          if (!validRecord(rec) || !validId(rec.wh)) continue;
-          const before = await this.store.get(rec.room, rec.slot);
-          const result = await this.take(rec);
-          if (!result.ok && result.why === "full") ok = false;
-          if (result.ok && !result.why && (!before || before.at < rec.at)) {
-            for (const peer of this.watchers.get(rec.room)?.keys() ?? []) this.send(peer, { pp: PP, t: "changed", rec: strip(rec) });
-          }
-        }
-        if (typeof data.req === "string") this.send(from, { pp: PP, t: "back", req: data.req, ok });
-        return;
-      }
-    }
-  }
-  rebalance() {
-    const records = this.placeRecords();
-    if (this.rebalancing) {
-      this.rebalanceAgain = true;
-      return records;
-    }
-    this.rebalancing = (async () => {
-      do {
-        this.rebalanceAgain = false;
-        await this.copyBlobs().catch(() => {
-        });
-      } while (this.rebalanceAgain);
-    })().finally(() => {
-      this.rebalancing = null;
-    });
-    return Promise.all([records, this.rebalancing]).then(() => {
-    });
-  }
-  /**
-   * §19.1: each room's records owed to the servers now closest to it that weren't before (a server that joins
-   * gets the rooms it is now closest for, and when one leaves, the next closest gets its rooms), and whatever
-   * is owed to a linked server handed to it.
-   */
-  placeRecords() {
-    if (this.placing) {
-      this.placeAgain = true;
-      return this.placing;
-    }
-    return this.placing = (async () => {
-      do {
-        this.placeAgain = false;
-        try {
-          for (const room of await this.store.rooms()) await this.place(room);
-          const linked = new Set(this.node.getConnectedPeers());
-          for (const [id, rooms] of this.owed) {
-            if (!rooms.size) this.owed.delete(id);
-            else if (linked.has(id)) void this.handOver(id);
-            else this.node.connectToPeer(id);
-          }
-        } catch {
-        }
-      } while (this.placeAgain);
-    })().finally(() => {
-      this.placing = null;
-    });
-  }
-  /** The other servers closest to a room now; one that wasn't before is owed all of it, one that no longer is, nothing. */
-  async place(room) {
-    const selfId = this.node.getClientId();
-    const closest = new Set(closestIds(room, await this.servers(), this.hashed).filter((id) => id !== selfId));
-    const before = this.placed.get(room);
-    for (const id of before ?? []) if (!closest.has(id)) this.owed.get(id)?.delete(room);
-    for (const id of closest) {
-      if (before?.has(id)) continue;
-      let rooms = this.owed.get(id);
-      if (!rooms) this.owed.set(id, rooms = /* @__PURE__ */ new Map());
-      rooms.set(room, "all");
-    }
-    this.placed.set(room, closest);
-    return closest;
-  }
-  /** A record just taken: owed to that server, and sent to it at once (§19.4: not behind what else it is owed). */
-  oweRecord(id, rec) {
-    let rooms = this.owed.get(id);
-    if (!rooms) this.owed.set(id, rooms = /* @__PURE__ */ new Map());
-    let slots = rooms.get(rec.room);
-    if (!slots) rooms.set(rec.room, slots = /* @__PURE__ */ new Map());
-    if (slots !== "all") slots.set(rec.slot, rec.at);
-    if (!this.node.getConnectedPeers().includes(id)) {
-      this.node.connectToPeer(id);
-      return;
-    }
-    if (this.handing.has(id) || slots === "all") {
-      this.send(id, { pp: PP, t: "sync", recs: [rec] });
-      void this.handOver(id);
-      return;
-    }
-    void this.syncPart(id, [rec]).then((how) => {
-      if (how === "kept") this.settle(id, [rec]);
-    }).catch(() => {
-    });
-  }
-  /** These records are with that server now. One written again meanwhile (a later `at`) is still owed. */
-  settle(id, recs) {
-    for (const rec of recs) {
-      const slots = this.owed.get(id)?.get(rec.room);
-      if (!(slots instanceof Map)) continue;
-      if ((slots.get(rec.slot) ?? Infinity) <= rec.at) slots.delete(rec.slot);
-      if (!slots.size) this.owed.get(id).delete(rec.room);
-    }
-  }
-  /** Hands a linked server what it is owed, a part at a time, until it has it all or stops answering (§19.4). */
-  async handOver(id) {
-    if (this.handing.has(id) || (this.fullUntil.get(id) ?? 0) > Date.now()) return;
-    this.handing.add(id);
-    try {
-      for (; ; ) {
-        const next = this.owed.get(id)?.entries().next().value;
-        if (!next || this.stopped) return;
-        const [room, what] = next;
-        const recs = what === "all" ? await this.store.list(room) : (await Promise.all([...what.keys()].map((slot) => this.store.get(room, slot)))).filter((rec) => !!rec);
-        const rooms = this.owed.get(id);
-        if (!rooms || rooms.get(room) !== what) continue;
-        if (what === "all") rooms.set(room, new Map(recs.map((rec) => [rec.slot, rec.at])));
-        else for (const slot of [...what.keys()]) if (!recs.some((rec) => rec.slot === slot)) what.delete(slot);
-        if (!recs.length) {
-          const left = rooms.get(room);
-          if (left instanceof Map && !left.size) rooms.delete(room);
-          continue;
-        }
-        for (const part of batches(recs)) {
-          const how = await this.syncPart(id, part);
-          if (how === "full") {
-            this.fullUntil.set(id, Date.now() + SYNC_FULL_MS);
-            return;
-          }
-          if (how === "unknown") {
-            const left = rooms.get(room);
-            if (left) {
-              rooms.delete(room);
-              rooms.set(room, left);
-            }
-            return;
-          }
-          this.settle(id, part);
-          if (this.stopped) return;
-        }
-      }
-    } catch {
-    } finally {
-      this.handing.delete(id);
-    }
-  }
-  /** One message whose answer comes back under its req, or null when none does in time. */
-  answered(waiting, id, msg) {
-    return new Promise((resolve) => {
-      const done = (v) => {
-        clearTimeout(timer);
-        waiting.delete(msg.req);
-        resolve(v);
-      };
-      const timer = setTimeout(() => done(null), SYNC_ANSWER_MS);
-      waiting.set(msg.req, done);
-      this.send(id, msg);
-    });
-  }
-  /** Records handed to a linked server: 'kept' once it says so or has them, 'full', or 'unknown' when it doesn't answer. */
-  async syncPart(id, recs) {
-    for (let i = 0; i < SYNC_TRIES; i++) {
-      if (this.stopped || !this.node.getConnectedPeers().includes(id)) return "unknown";
-      const ok = await this.answered(this.copies, id, { pp: PP, t: "sync", recs, req: newReq() });
-      if (ok !== null) return ok ? "kept" : "full";
-      const last = recs[recs.length - 1];
-      const at = await this.answered(this.asked, id, { pp: PP, t: "get", req: newReq(), room: last.room, slot: last.slot });
-      if (at === null) return "unknown";
-      if (at >= last.at) return "kept";
-    }
-    return "kept";
-  }
-  /** Each blob to the closest servers it was not given yet, one at a time (§17). */
-  async copyBlobs() {
-    const servers = await this.servers();
-    const selfId = this.node.getClientId();
-    if (this.store.blobs && this.store.getBlob) {
-      const stalled = /* @__PURE__ */ new Set();
-      for (const addr of await this.store.blobs()) {
-        if (this.stopped) return;
-        const closest = closestIds(addr, servers, this.hashed).filter((id) => id !== selfId);
-        const given = this.placedBlobs.get(addr) ?? [];
-        const todo = closest.filter((id) => !given.includes(id) && !stalled.has(id) && this.node.getConnectedPeers().includes(id));
-        if (!todo.length) continue;
-        const sealed = await this.store.getBlob(addr);
-        if (!sealed) continue;
-        const d = toB64(sealed);
-        const lease = await this.store.blobLease?.(addr) != null;
-        const sent = [];
-        const started = Date.now();
-        for (const id of todo) {
-          if (await this.copyBlob(id, { pp: PP, t: "bput", addr, d, ...lease ? { lease: 1 } : {} })) sent.push(id);
-          else stalled.add(id);
-        }
-        if (sent.length) this.placedBlobs.set(addr, [...given.filter((id) => closest.includes(id)), ...sent]);
-        await new Promise((r) => setTimeout(r, Math.max(BLOB_COPY_GAP_MS, Date.now() - started)));
-      }
-    }
-  }
-  /** One blob to another server, true once it says it kept it (BLOB_PUT_MS at most). */
-  copyBlob(peerId, msg) {
-    const req = newReq();
-    return new Promise((resolve) => {
-      const done = (ok) => {
-        clearTimeout(timer);
-        this.copies.delete(req);
-        resolve(ok);
-      };
-      const timer = setTimeout(() => done(false), BLOB_PUT_MS);
-      this.copies.set(req, done);
-      void this.sendInTurn(peerId, { ...msg, req }).then((went) => {
-        if (!went) this.copies.get(req)?.(false);
-      });
-    });
-  }
-  /** One message to a linked peer, waiting (up to 15 s) while its send buffer is full; false if it didn't go. */
-  async sendInTurn(peerId, msg) {
-    if (this.node.sendDirect(peerId, msg) !== null) return true;
-    return sendLater(this.node, peerId, msg);
-  }
-};
 
 // src/pages.ts
 var ROOT_KEY = "pages";
@@ -5935,7 +4250,2105 @@ var PeerPigeonPages = class {
   }
 };
 
+// src/wrote.ts
+var import_unsea2 = require("unsea");
+var WROTE = "pp-wrote-v1";
+var PAGE_BYTES = 4 * 1024;
+var DAY_MS2 = 24 * 60 * 6e4;
+var TRIES = 6;
+var FRESH_MS = 6e4;
+var MAX_READERS = 200;
+var digest = async (text) => new Uint8Array(await subtle().digest("SHA-256", new TextEncoder().encode(text)));
+var hexOf = async (text) => [...await digest(text)].map((x) => x.toString(16).padStart(2, "0")).join("");
+var wroteHash = async (text) => btoa(String.fromCharCode(...await digest(text))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+var wroteRoomOf = (pub, qpub) => hexOf(`pp-wrote-room-v1:${pub}:${qpub}`);
+var wroteSlotOf = (room) => hexOf(`pp-wrote-root-v1:${room}`);
+var tag = null;
+var wroteTag = () => tag ?? (tag = hexOf("pp-wrote-tag-v1").then((h) => h.slice(0, 16)));
+var wroteSlotKey = (room, slot) => wroteHash(`pp-wrote-slot-v1:${room}:${slot}`);
+var wroteText = (r) => JSON.stringify([WROTE, r.pub, r.qpub, r.seq, r.prev, r.root]);
+function isWroteKeys(k) {
+  const v = k;
+  return !!v && [v.pub, v.priv, v.qpub, v.qpriv].every((x) => typeof x === "string" && x.length > 0);
+}
+async function wroteRootOf(rec) {
+  try {
+    const r = rec?.blob;
+    if (!rec || !r || r.pp !== WROTE || typeof r.pub !== "string" || typeof r.qpub !== "string" || !r.pub || !r.qpub || typeof r.qsig !== "string") return null;
+    if (!Number.isSafeInteger(r.seq) || !Number.isSafeInteger(r.prev) || r.prev < 0 || r.seq <= r.prev || rec.at !== r.seq) return null;
+    if (rec.tag !== await wroteTag() || rec.room !== await wroteRoomOf(r.pub, r.qpub) || rec.slot !== await wroteSlotOf(rec.room)) return null;
+    if (!r.qsig.startsWith("pq1.")) return null;
+    return await (0, import_unsea2.verifyMessage)(wroteText(r), r.qsig, { pub: r.pub, qpub: r.qpub }) ? r : null;
+  } catch {
+    return null;
+  }
+}
+var WroteList = class {
+  constructor(link, pub, qpub) {
+    this.link = link;
+    this.pub = pub;
+    this.qpub = qpub;
+    /** The newest root seen (never gone back from: §20.6), and its record's place. */
+    this.current = null;
+    this.place = null;
+    this.keys = null;
+    this.readAt = 0;
+    this.reading = null;
+    this.readNext = null;
+    /** Entries not yet seen in a root from the servers, by K. */
+    this.waiting = /* @__PURE__ */ new Map();
+    this.writing = null;
+    this.writeAgain = null;
+    this.renewedAt = 0;
+    this.refused = false;
+    /** The root a write under way started from. */
+    this.base = 0;
+    /** Bytes of roots sent (for measuring). */
+    this.sent = 0;
+    const room = {
+      get: async () => this.current ? { value: { v: 1, enc: false, root: this.current.root } } : null,
+      put: async (_space, _key, value) => this.putRoot(value.root)
+    };
+    this.pages = new PeerPigeonPages(room, link, { name: `peerpigeon-wrote:${pub}`, search: false, pageBytes: PAGE_BYTES, lease: true });
+  }
+  where() {
+    return this.place ?? (this.place = wroteRoomOf(this.pub, this.qpub).then(async (room) => ({ room, slot: await wroteSlotOf(room) })));
+  }
+  /** Entries in the list as last read. */
+  get seq() {
+    return this.current?.seq ?? 0;
+  }
+  get root() {
+    return this.current;
+  }
+  async size() {
+    return this.current ? (await this.pages.stats()).entries : 0;
+  }
+  async take(root) {
+    if (this.current && root.seq <= this.current.seq) return false;
+    this.current = root;
+    await this.pages.load();
+    return true;
+  }
+  // ---------------------------------------------------------------- reading
+  /** The newest root the servers have, asked now; asks made meanwhile share the next one. */
+  refresh() {
+    if (!this.reading) return this.reading = this.readRoot().finally(() => {
+      this.reading = null;
+    });
+    return this.readNext ?? (this.readNext = this.reading.catch(() => {
+    }).then(() => {
+      this.readNext = null;
+      return this.refresh();
+    }));
+  }
+  async readRoot() {
+    const { room, slot } = await this.where();
+    const { asked, answers } = await this.link.getEach(room, slot);
+    let best = null;
+    for (const rec of answers.filter((r) => !!r).sort((a, b) => b.at - a.at)) {
+      if (this.current && rec.at <= this.current.seq) break;
+      if (best = await wroteRootOf(rec)) break;
+    }
+    if (best) await this.take(best);
+    if (this.current && answers.length) {
+      this.readAt = Date.now();
+      return "ok";
+    }
+    if (!answers.length) return "unreached";
+    return answers.length === asked ? "none" : "unreached";
+  }
+  async entry(k) {
+    const e = await this.pages.get(k);
+    return Array.isArray(e) && typeof e[0] === "string" && typeof e[1] === "number" ? e : void 0;
+  }
+  /** Whether the list holds this entry (§20.6). v null: only that the slot was written at that time (§20.8). */
+  async holds(k, v, at) {
+    const ok = (e) => !!e && e[1] === at && (v === null || e[0] === v);
+    try {
+      if (this.current && ok(await this.entry(k))) return "proven";
+      if (this.current && Date.now() - this.readAt < FRESH_MS && this.current.seq > at + FRESH_MS) return "unproven";
+      const before = this.seq;
+      const now3 = await this.refresh();
+      if (this.current && this.seq !== before && ok(await this.entry(k))) return "proven";
+      return now3 === "ok" && this.seq >= at ? "unproven" : "unknown";
+    } catch {
+      return "unknown";
+    }
+  }
+  // ---------------------------------------------------------------- writing
+  /** Writes with these keys from now on (this person's own list). */
+  own(keys) {
+    if (this.keys) return this;
+    this.keys = keys;
+    void this.where().then(({ room }) => {
+      this.link.on((event) => {
+        if (event.type === "servers" && event.room === room && event.servers.length && (this.waiting.size || !this.renewedAt)) void this.flush();
+        if (event.type === "changed" && event.rec.room === room && event.rec.at > this.seq) {
+          void wroteRootOf(event.rec).then(async (r) => {
+            if (r && await this.take(r) && this.waiting.size) await this.flush();
+          }).catch(() => {
+          });
+        }
+      });
+      this.link.keep(room);
+    });
+    return this;
+  }
+  /** Puts entries in the list; resolves true once a server has the root that holds them. */
+  add(items) {
+    for (const item of items) {
+      const had = this.waiting.get(item.k);
+      if (!had || had.at <= item.at) this.waiting.set(item.k, item);
+    }
+    return this.flush();
+  }
+  /** Writes what waits, now; changes made during a write go together in the next one. */
+  flush() {
+    if (!this.keys) return Promise.resolve(false);
+    if (!this.writing) return this.writing = this.write().catch(() => false).finally(() => {
+      this.writing = null;
+    });
+    return this.writeAgain ?? (this.writeAgain = this.writing.then(() => {
+      this.writeAgain = null;
+      return this.flush();
+    }));
+  }
+  async write() {
+    let again = false;
+    for (let attempt = 0; attempt < TRIES; attempt++) {
+      if (attempt > 1) await new Promise((r) => setTimeout(r, Math.random() * 200 * attempt));
+      if (await this.refresh() === "unreached") return false;
+      const items = [...this.waiting.values()];
+      const have = await Promise.all(items.map((i) => this.current ? this.entry(i.k) : void 0));
+      const need = [];
+      items.forEach((item, i) => {
+        const h = have[i];
+        if (h && !again && (h[1] > item.at || h[1] === item.at && h[0] === item.v)) {
+          if (this.waiting.get(item.k) === item) this.waiting.delete(item.k);
+          item.done?.();
+        } else need.push(item);
+      });
+      if (!need.length) {
+        this.renew();
+        return true;
+      }
+      this.refused = false;
+      this.base = this.seq;
+      try {
+        await this.pages.setMany(need.map((i) => [i.k, [i.v, i.at]]));
+        if (!this.refused) {
+          this.renew();
+          return true;
+        }
+        again = true;
+      } catch {
+      }
+    }
+    return false;
+  }
+  async putRoot(root) {
+    const keys = this.keys;
+    if (!keys) throw new Error("Not this person\u2019s list to write");
+    const { room, slot } = await this.where();
+    const prev = this.seq;
+    if (prev !== this.base) throw new Error("A newer list came meanwhile");
+    const seq = Math.max(Date.now(), prev + 1);
+    const bare = { pp: WROTE, pub: this.pub, qpub: this.qpub, seq, prev, root };
+    const signed = { ...bare, qsig: await (0, import_unsea2.signMessage)(wroteText(bare), keys) };
+    const rec = { room, slot, tag: await wroteTag(), at: seq, blob: signed };
+    this.sent += JSON.stringify(rec).length;
+    const acks = await this.link.putEach(rec, await hexOf(`pp-wrote-write-v1:${keys.qpriv}`));
+    const took = acks.filter((a) => a.ok).length;
+    if (acks.some((a) => a.why === "behind")) this.refused = true;
+    if (!took) throw new Error("No storage server took the list");
+    if (!this.current || seq > this.current.seq) {
+      this.current = signed;
+      this.readAt = Date.now();
+    }
+  }
+  /** §20.5: the pages' leases start again, once a day at most. */
+  renew() {
+    if (!this.current || Date.now() - this.renewedAt < DAY_MS2) return;
+    this.renewedAt = Date.now();
+    void this.renewPages().catch(() => {
+      this.renewedAt = 0;
+    });
+  }
+  renewPages() {
+    return this.pages.renew();
+  }
+};
+var _WroteBook = class _WroteBook {
+  constructor(link) {
+    this.link = link;
+    this.lists = /* @__PURE__ */ new Map();
+    this.mine = /* @__PURE__ */ new Map();
+  }
+  static of(link) {
+    let b = this.books.get(link);
+    if (!b) this.books.set(link, b = new _WroteBook(link));
+    return b;
+  }
+  /** Someone's list, to read. */
+  reader(pub, qpub) {
+    const id = `${pub}:${qpub}`;
+    const own = this.mine.get(id);
+    if (own) return own;
+    const l = this.lists.get(id) ?? new WroteList(this.link, pub, qpub);
+    this.lists.delete(id);
+    this.lists.set(id, l);
+    if (this.lists.size > MAX_READERS) this.lists.delete(this.lists.keys().next().value);
+    return l;
+  }
+  /** One's own list, to write. */
+  writer(keys) {
+    const id = `${keys.pub}:${keys.qpub}`;
+    let l = this.mine.get(id);
+    if (!l) {
+      l = this.lists.get(id) ?? new WroteList(this.link, keys.pub, keys.qpub);
+      this.lists.delete(id);
+      this.mine.set(id, l);
+    }
+    return l.own(keys);
+  }
+};
+_WroteBook.books = /* @__PURE__ */ new WeakMap();
+var WroteBook = _WroteBook;
+
+// src/storage-servers.ts
+var STORAGE_SERVER_NETWORK = "peerpigeon-storage";
+var STORAGE_SERVER_ROOM = "servers";
+var STORAGE_SERVER_ROLE = "storage";
+var STORAGE_REPLICAS = 3;
+var REQUEST_TIMEOUT_MS = 4e3;
+var BLOB_GET_MS = 5e3;
+var BLOB_PUT_MS = 8e3;
+var BLOB_TRIES = 2;
+var PUT_GRACE_MS = 1500;
+var SWARM_PEERS = 6;
+var SWARM_ASK_MS = 3e3;
+var BLOB_SWARM_TYPE = "pp-blob-swarm";
+var BYTES_WAIT_MS = 1500;
+var BATCH_RECORDS = 64;
+var BATCH_BYTES = 96 * 1024;
+var LISTING_LOW_WATER = 64 * 1024;
+var LISTING_STALL_MS = 3e4;
+var SYNC_ANSWER_MS = 4e3;
+var SYNC_TRIES = 3;
+var SYNC_FULL_MS = 6e4;
+var PP = "pp-ss-v1";
+async function ownerText(rec) {
+  return `pp-ss-owner-v1:${rec.room}:${rec.slot}:${rec.at}:${await sha256Hex(JSON.stringify(rec.blob))}`;
+}
+async function ownerSigned(rec) {
+  if (rec.owner === void 0 && rec.osig === void 0) return true;
+  if (typeof rec.owner !== "string" || typeof rec.osig !== "string") return false;
+  try {
+    return await (0, import_unsea3.verifyMessage)(await ownerText(rec), rec.osig, rec.owner);
+  } catch {
+    return false;
+  }
+}
+var MAX_BLOB_BYTES = 160 * 1024;
+var hexBytes2 = (hex2) => Uint8Array.from(hex2.match(/../g), (h) => parseInt(h, 16));
+async function sha256Bytes2(bytes) {
+  const digest2 = await subtle().digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest2), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+async function blobKey(hash) {
+  const key = await subtle().importKey("raw", hexBytes2(await sha256Hex(`pp-blob-key-v1:${hash}`)), "AES-GCM", false, ["encrypt", "decrypt"]);
+  return { key, iv: hexBytes2(await sha256Hex(`pp-blob-iv-v1:${hash}`)).slice(0, 12) };
+}
+function blobAddress(hash) {
+  return sha256Hex(`pp-blob-addr-v1:${hash}`);
+}
+async function sealBlob(bytes) {
+  const hash = await sha256Bytes2(bytes);
+  const { key, iv } = await blobKey(hash);
+  const sealed = new Uint8Array(await subtle().encrypt({ name: "AES-GCM", iv }, key, bytes));
+  return { hash, address: await blobAddress(hash), sealed };
+}
+async function openBlob(hash, sealed) {
+  try {
+    const { key, iv } = await blobKey(hash);
+    const bytes = new Uint8Array(await subtle().decrypt({ name: "AES-GCM", iv }, key, sealed));
+    return await sha256Bytes2(bytes) === hash ? bytes : null;
+  } catch {
+    return null;
+  }
+}
+function toB64(bytes) {
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 32768) s += String.fromCharCode(...bytes.subarray(i, i + 32768));
+  return btoa(s);
+}
+function fromB64(text) {
+  const s = atob(text);
+  const out = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+  return out;
+}
+async function sha256Hex(text) {
+  const digest2 = await subtle().digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(digest2), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+function xorDistance(a, b) {
+  return BigInt(`0x${a.startsWith("o") ? a.slice(1) : a}`) ^ BigInt(`0x${b.startsWith("o") ? b.slice(1) : b}`);
+}
+async function ownedRoomOf(owner) {
+  return `o${await sha256Hex(`pp-ss-owned-room-v1:${owner}`)}`;
+}
+function validRoom(v) {
+  if (typeof v !== "string") return false;
+  const id = v;
+  return /^o?[0-9a-f]{64}$/.test(id);
+}
+function closestIds(target, ids, hashed, count = STORAGE_REPLICAS) {
+  return [...ids].filter((id) => hashed.has(id)).map((id) => ({ id, d: xorDistance(hashed.get(id), target) })).sort((x, y) => x.d < y.d ? -1 : x.d > y.d ? 1 : 0).slice(0, count).map((x) => x.id);
+}
+function soonAfter(asks, wanted) {
+  return new Promise((resolve) => {
+    const out = asks.map(() => null);
+    let open = asks.length, good = 0;
+    if (!open) return resolve(out);
+    asks.forEach((ask, i) => void ask.catch(() => null).then((v) => {
+      out[i] = v;
+      if (--open === 0) resolve(out);
+      else if (!wanted(v)) return;
+      else if (++good * 2 > asks.length) resolve(out.slice());
+      else setTimeout(() => resolve(out.slice()), PUT_GRACE_MS);
+    }));
+  });
+}
+var strip = ({ wh: _wh, ...rec }) => rec;
+function isMsg(data) {
+  return !!data && typeof data === "object" && data.pp === PP && typeof data.t === "string";
+}
+function validId(v, len = 64) {
+  return typeof v === "string" && v.length === len && /^[0-9a-f]+$/.test(v);
+}
+function validSlots(v, max = CLEAR_MAX_SLOTS) {
+  return Array.isArray(v) && v.length > 0 && v.length <= max && v.every((s) => validId(s));
+}
+function validRecord(rec) {
+  const r = rec;
+  return !!r && validRoom(r.room) && validId(r.slot) && validId(r.tag, 16) && Number.isFinite(r.at) && r.blob !== void 0;
+}
+function batches(items) {
+  const out = [];
+  let cur = [], bytes = 0;
+  for (const item of items) {
+    const size = JSON.stringify(item).length;
+    if (cur.length && (cur.length >= BATCH_RECORDS || bytes + size > BATCH_BYTES)) {
+      out.push(cur);
+      cur = [];
+      bytes = 0;
+    }
+    cur.push(item);
+    bytes += size;
+  }
+  if (cur.length) out.push(cur);
+  return out;
+}
+var BLOB_COPY_GAP_MS = 20;
+async function sendLater(node, peerId, msg) {
+  for (let wait = 50, spent = 0; spent < 15e3; spent += wait, wait = Math.min(500, wait * 2)) {
+    await new Promise((r) => setTimeout(r, wait));
+    if (!node.getConnectedPeers().includes(peerId)) return false;
+    if (node.sendDirect(peerId, msg) !== null) return true;
+  }
+  return false;
+}
+async function sendBytesSoon(node, peerId, meta, bytes) {
+  if (node.sendBytes(peerId, meta, bytes)) {
+    noBytesTo.get(node)?.delete(peerId);
+    return true;
+  }
+  const until = noBytesTo.get(node)?.get(peerId) ?? 0;
+  if (until > Date.now()) return false;
+  for (let wait = 10, spent = 0; spent < BYTES_WAIT_MS; spent += wait, wait = Math.min(200, wait * 2)) {
+    await new Promise((r) => setTimeout(r, wait));
+    if (!node.getConnectedPeers().includes(peerId)) return false;
+    if (node.sendBytes(peerId, meta, bytes)) return true;
+  }
+  let peers = noBytesTo.get(node);
+  if (!peers) noBytesTo.set(node, peers = /* @__PURE__ */ new Map());
+  peers.set(peerId, Date.now() + NO_BYTES_MS);
+  return false;
+}
+var noBytesTo = /* @__PURE__ */ new WeakMap();
+var NO_BYTES_MS = 3e4;
+var reqCounter = 0;
+var newReq = () => `${Date.now().toString(36)}-${(reqCounter++).toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+function race(tasks, stop) {
+  return new Promise((resolve) => {
+    if (!tasks.length) {
+      resolve(null);
+      return;
+    }
+    let open = tasks.length, settled = false;
+    for (const task of tasks) {
+      void task().catch(() => null).then((v) => {
+        if (settled) return;
+        if (v !== null && v !== void 0) {
+          settled = true;
+          stop.done = true;
+          resolve(v);
+          return;
+        }
+        if (--open === 0) {
+          settled = true;
+          resolve(null);
+        }
+      });
+    }
+  });
+}
+var MemoryBlobCache = class {
+  constructor(maxBytes = 48 * 1024 * 1024) {
+    this.maxBytes = maxBytes;
+    this.map = /* @__PURE__ */ new Map();
+    this.bytes = 0;
+  }
+  async get(address) {
+    const v = this.map.get(address);
+    if (!v) return null;
+    this.map.delete(address);
+    this.map.set(address, v);
+    return v;
+  }
+  async put(address, sealed) {
+    if (this.map.has(address)) return;
+    this.map.set(address, sealed);
+    this.bytes += sealed.length;
+    for (const [k, v] of this.map) {
+      if (this.bytes <= this.maxBytes) break;
+      this.map.delete(k);
+      this.bytes -= v.length;
+    }
+  }
+};
+var IndexedDbBlobCache = class {
+  constructor(dbName = "peerpigeon-blobs-v1", maxBlobs = 1024) {
+    this.dbName = dbName;
+    this.maxBlobs = maxBlobs;
+    this.db = null;
+    this.memory = new MemoryBlobCache(16 * 1024 * 1024);
+    this.puts = 0;
+  }
+  open() {
+    return this.db ?? (this.db = new Promise((resolve) => {
+      try {
+        const req = indexedDB.open(this.dbName, 1);
+        req.onupgradeneeded = () => {
+          const store = req.result.createObjectStore("b");
+          store.createIndex("at", "at");
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    }));
+  }
+  async get(address) {
+    const hit = await this.memory.get(address);
+    if (hit) return hit;
+    const db = await this.open();
+    if (!db) return null;
+    const v = await new Promise((resolve) => {
+      try {
+        const r = db.transaction("b", "readonly").objectStore("b").get(address);
+        r.onsuccess = () => resolve(r.result);
+        r.onerror = () => resolve(void 0);
+      } catch {
+        resolve(void 0);
+      }
+    });
+    const sealed = v?.s instanceof Uint8Array ? v.s : v?.s instanceof ArrayBuffer ? new Uint8Array(v.s) : null;
+    if (sealed) await this.memory.put(address, sealed);
+    return sealed;
+  }
+  async put(address, sealed) {
+    await this.memory.put(address, sealed);
+    const db = await this.open();
+    if (!db) return;
+    await new Promise((resolve) => {
+      try {
+        const tx = db.transaction("b", "readwrite");
+        tx.objectStore("b").put({ s: sealed.slice(), at: Date.now() }, address);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+    if (++this.puts % 32 === 0) await this.trim(db);
+  }
+  /** The oldest go once there are more than maxBlobs. */
+  trim(db) {
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction("b", "readwrite");
+        const store = tx.objectStore("b");
+        const count = store.count();
+        count.onsuccess = () => {
+          let extra = count.result - this.maxBlobs;
+          if (extra <= 0) return;
+          const cursor = store.index("at").openKeyCursor();
+          cursor.onsuccess = () => {
+            const c = cursor.result;
+            if (!c || extra-- <= 0) return;
+            store.delete(c.primaryKey);
+            c.continue();
+          };
+        };
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  }
+};
+function defaultBlobCache() {
+  return typeof indexedDB !== "undefined" ? new IndexedDbBlobCache() : new MemoryBlobCache();
+}
+var StorageServerLink = class {
+  constructor(node) {
+    this.node = node;
+    this.hashed = /* @__PURE__ */ new Map();
+    this.pending = /* @__PURE__ */ new Map();
+    /** Servers that have sent us bytes (a blob, as bytes): they read them too. */
+    this.readsBytes = /* @__PURE__ */ new Set();
+    this.listings = /* @__PURE__ */ new Map();
+    this.rooms = /* @__PURE__ */ new Map();
+    this.visitors = /* @__PURE__ */ new Map();
+    /** This peer's role in its own network (a bot's 'bot'), told to the servers with each watch. */
+    this.role = null;
+    this.listeners = /* @__PURE__ */ new Set();
+    /** Servers whose own numbers this peer follows. */
+    this.statsFollowing = /* @__PURE__ */ new Map();
+    /** What to call when a follow ends because the link to its server dropped, by server (and room). */
+    this.followEnds = /* @__PURE__ */ new Map();
+    /** Rooms whose history this peer follows, by server and room. */
+    this.following = /* @__PURE__ */ new Map();
+    this.timer = null;
+    this.closed = false;
+    this.refreshing = null;
+    this.refreshAgain = false;
+    /** Servers that answered this page's recent blob reads, newest first. */
+    this.blobHolders = [];
+    /** Blob asks in a row that a linked server did not answer at all, by server. */
+    this.silent = /* @__PURE__ */ new Map();
+    // ---------- the swarm: pages that have had a blob give it to their neighbours
+    this.swarmHost = null;
+    /** Where this page keeps the blobs it has had (sealed, as the servers keep them). */
+    this.cache = defaultBlobCache();
+    node.on("message", (m) => {
+      if (m.kind === "direct" && m.fromPeerId) this.onMessage(m.fromPeerId, m.data);
+    });
+    node.on("peerConnected", () => void this.refresh());
+    node.on("peerDisconnected", (peerId) => {
+      this.failPending(peerId);
+      this.endFollowing(peerId);
+      void this.refresh();
+    });
+    node.mesh?.on?.("peer:discovered", () => void this.refresh());
+  }
+  endFollowing(serverId) {
+    for (const [key, end] of [...this.followEnds]) {
+      if (key !== serverId && !key.startsWith(`${serverId}:`)) continue;
+      this.followEnds.delete(key);
+      this.statsFollowing.delete(key);
+      this.following.delete(key);
+      try {
+        end();
+      } catch {
+      }
+    }
+  }
+  /** The link's own relay socket closed, links kept (PeerPigeonNode.pauseRelay), and back. */
+  pauseRelay() {
+    this.node.pauseRelay();
+  }
+  resumeRelay() {
+    this.node.resumeRelay();
+  }
+  async start() {
+    await this.node.start();
+    this.timer = setInterval(() => void this.refresh(), 2e3);
+    this.timer.unref?.();
+  }
+  async close() {
+    this.closed = true;
+    if (this.timer) clearInterval(this.timer);
+    for (const p of this.pending.values()) {
+      clearTimeout(p.timer);
+      p.resolve(null);
+    }
+    this.pending.clear();
+    await this.node.destroy().catch(() => {
+    });
+  }
+  on(listener) {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+  /**
+   * Keep this room: link to its closest servers, and hear of changes to it. `visitor` (see visitorOf) lets
+   * the servers count the same person once, from visit to visit, though the peer id is new each time.
+   */
+  keep(room, visitor) {
+    if (!this.rooms.has(room)) this.rooms.set(room, []);
+    if (visitor) this.visitors.set(room, visitor);
+    void this.refresh();
+  }
+  /** The linked servers that keep this room, closest first. */
+  serversFor(room) {
+    return this.rooms.get(room) ?? [];
+  }
+  /** Every server listed in the servers' scope. */
+  async knownServers() {
+    const ids = /* @__PURE__ */ new Set();
+    for (const id of [...this.node.getDiscoveredPeers(), ...this.node.getConnectedPeers()]) {
+      if (this.node.getPeerRole(id) === STORAGE_SERVER_ROLE) ids.add(id);
+    }
+    for (const id of ids) if (!this.hashed.has(id)) this.hashed.set(id, await sha256Hex(id));
+    return [...ids];
+  }
+  /** Looks again at the servers; one asked for while a look is under way runs after it. */
+  refresh() {
+    if (this.refreshing) {
+      this.refreshAgain = true;
+      return this.refreshing;
+    }
+    return this.refreshing = (async () => {
+      do {
+        this.refreshAgain = false;
+        await this.refreshNow().catch(() => {
+        });
+      } while (this.refreshAgain && !this.closed);
+    })().finally(() => {
+      this.refreshing = null;
+    });
+  }
+  async refreshNow() {
+    if (this.closed) return;
+    const known = await this.knownServers();
+    const linked = new Set(this.node.getConnectedPeers());
+    const wanted = /* @__PURE__ */ new Set();
+    for (const [room, before] of this.rooms) {
+      const closest = closestIds(room, known, this.hashed);
+      for (const id of closest) {
+        wanted.add(id);
+        if (!linked.has(id)) this.node.connectToPeer(id);
+      }
+      const now3 = closest.filter((id) => linked.has(id));
+      const fresh = now3.filter((id) => !before.includes(id));
+      this.rooms.set(room, now3);
+      for (const id of fresh) this.send(id, { pp: PP, t: "watch", room, ...this.visitors.has(room) ? { v: this.visitors.get(room) } : {}, ...this.role ? { r: this.role } : {} });
+      if (fresh.length || now3.length !== before.length) this.emit({ type: "servers", room, servers: now3 });
+    }
+  }
+  emit(event) {
+    for (const l of this.listeners) {
+      try {
+        l(event);
+      } catch {
+      }
+    }
+  }
+  send(peerId, msg) {
+    if (this.node.sendDirect(peerId, msg) !== null) return true;
+    void sendLater(this.node, peerId, msg);
+    return true;
+  }
+  ask(peerId, msg, timeoutMs = REQUEST_TIMEOUT_MS, bytes) {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(msg.req);
+        this.listings.delete(msg.req);
+        resolve(null);
+      }, timeoutMs);
+      this.pending.set(msg.req, { resolve, timer, from: peerId });
+      if (bytes) {
+        void sendBytesSoon(this.node, peerId, msg, bytes).then((ok) => {
+          if (!ok) this.send(peerId, { ...msg, d: toB64(bytes) });
+        });
+        return;
+      }
+      if (!this.send(peerId, msg)) {
+        clearTimeout(timer);
+        this.pending.delete(msg.req);
+        resolve(null);
+      }
+    });
+  }
+  failPending(peerId) {
+    for (const [req, p] of this.pending) if (p.from === peerId || p.from === `swarm:${peerId}`) {
+      clearTimeout(p.timer);
+      this.pending.delete(req);
+      this.listings.delete(req);
+      p.resolve(null);
+    }
+  }
+  onMessage(from, data) {
+    if (!isMsg(data)) return;
+    if (data.t === "statsnow") {
+      const f = this.statsFollowing.get(from);
+      if (f && data.stats && typeof data.stats === "object") {
+        try {
+          f(data.stats);
+        } catch {
+        }
+      }
+      return;
+    }
+    if (data.t === "roomnow") {
+      const f = this.following.get(`${from}:${data.room}`);
+      if (f) {
+        const one = (v) => unpackPoints(Array.isArray(v) ? [v] : [])[0] ?? null;
+        try {
+          f({ minute: one(data.minute), five: one(data.five), hour: one(data.hour), day: one(data.day) });
+        } catch {
+        }
+      }
+      return;
+    }
+    if (data.t === "changed") {
+      if (validRecord(data.rec)) this.emit({ type: "changed", rec: data.rec });
+      return;
+    }
+    if (data.t === "cleared") {
+      if (validRoom(data.room) && validSlots(data.slots) && typeof data.at === "number" && typeof data.sig === "string" && typeof data.by === "string") {
+        this.emit({ type: "cleared", server: from, room: data.room, slots: data.slots, at: data.at, sig: data.sig, by: data.by, ...data.erase ? { erase: true } : {} });
+      }
+      return;
+    }
+    if (data.t === "listed") {
+      const got = this.listings.get(data.req) ?? [];
+      got.push(...Array.isArray(data.recs) ? data.recs.filter(validRecord) : []);
+      if (data.more) {
+        this.listings.set(data.req, got);
+        const p2 = this.pending.get(data.req);
+        if (p2 && p2.from === from) {
+          clearTimeout(p2.timer);
+          p2.timer = setTimeout(() => {
+            this.pending.delete(data.req);
+            this.listings.delete(data.req);
+            p2.resolve(null);
+          }, REQUEST_TIMEOUT_MS);
+        }
+        return;
+      }
+      this.listings.delete(data.req);
+      const p = this.pending.get(data.req);
+      if (p && p.from === from) {
+        clearTimeout(p.timer);
+        this.pending.delete(data.req);
+        p.resolve({ ...data, recs: got });
+      }
+      return;
+    }
+    if (data.t === "ack" || data.t === "got" || data.t === "back" || data.t === "bgot" || data.t === "statsr" || data.t === "revoked" || data.t === "clearr" || data.t === "roomstatsr" || data.t === "roomfollowed" || data.t === "statsfollowed") {
+      if ("bytes" in data && data.bytes instanceof Uint8Array) this.readsBytes.add(from);
+      const p = this.pending.get(data.req);
+      if (p && p.from === from) {
+        clearTimeout(p.timer);
+        this.pending.delete(data.req);
+        p.resolve(data);
+      }
+    }
+  }
+  /**
+   * Who runs a server, and its stats when `sign` (the owner's signer, given the text to sign) is that
+   * owner's. Links to the server first if needed (waiting up to `waitMs`); null if it cannot be reached.
+   */
+  async serverStats(serverId, sign, waitMs = 6e3, pass) {
+    if (!this.node.getConnectedPeers().includes(serverId)) {
+      this.node.connectToPeer(serverId);
+      const until = Date.now() + waitMs;
+      while (!this.node.getConnectedPeers().includes(serverId) && Date.now() < until && !this.closed) await new Promise((r) => setTimeout(r, 100));
+      if (!this.node.getConnectedPeers().includes(serverId)) return null;
+    }
+    const at = Date.now();
+    const sig = sign ? await sign(statsText(serverId, at)).catch(() => void 0) : void 0;
+    const answer = await this.ask(serverId, { pp: PP, t: "stats", req: newReq(), ...sig ? { at, sig } : {}, ...sig && pass ? { by: pass.by, until: pass.until, gsig: pass.gsig } : {} });
+    if (answer?.t !== "statsr") return null;
+    const owner = typeof answer.owner === "string" ? answer.owner : null;
+    const machine = answer.stats && answer.machine && typeof answer.machine === "object" && !Array.isArray(answer.machine) ? answer.machine : void 0;
+    return answer.stats && typeof answer.stats === "object" ? { owner, stats: answer.stats, ...machine ? { machine } : {} } : { owner };
+  }
+  /**
+   * How many were in `room` (a storage room id) from `from` to `to`, as one server saw it, asked as the
+   * owner or with the owner's pass (signed the same way as serverStats). Null if it cannot be reached or
+   * the ask is refused.
+   */
+  async roomStats(serverId, room, from, to, sign, pass, waitMs = 6e3) {
+    if (!this.node.getConnectedPeers().includes(serverId)) {
+      this.node.connectToPeer(serverId);
+      const until = Date.now() + waitMs;
+      while (!this.node.getConnectedPeers().includes(serverId) && Date.now() < until && !this.closed) await new Promise((r) => setTimeout(r, 100));
+      if (!this.node.getConnectedPeers().includes(serverId)) return null;
+    }
+    const at = Date.now();
+    const sig = await sign(statsText(serverId, at)).catch(() => null);
+    if (!sig) return null;
+    const answer = await this.ask(serverId, { pp: PP, t: "roomstats", req: newReq(), room, from, to, at, sig, ...pass ? { by: pass.by, until: pass.until, gsig: pass.gsig } : {} });
+    if (answer?.t !== "roomstatsr" || !answer.ok || typeof answer.step !== "number") return null;
+    return { step: answer.step, points: unpackPoints(answer.points) };
+  }
+  /**
+   * Follow a server's own numbers: `onStats` gets them now and again whenever they change. Asked as
+   * serverStats is (the owner, or a pass). Resolves to { startedAt, stop }, or null if refused or not
+   * reached. Ends by itself when the link to the server drops.
+   */
+  async followServerStats(serverId, sign, onStats, pass, onEnd, waitMs = 6e3) {
+    if (!this.node.getConnectedPeers().includes(serverId)) {
+      this.node.connectToPeer(serverId);
+      const until = Date.now() + waitMs;
+      while (!this.node.getConnectedPeers().includes(serverId) && Date.now() < until && !this.closed) await new Promise((r) => setTimeout(r, 100));
+      if (!this.node.getConnectedPeers().includes(serverId)) return null;
+    }
+    const at = Date.now();
+    const sig = await sign(statsText(serverId, at)).catch(() => null);
+    if (!sig) return null;
+    this.statsFollowing.set(serverId, onStats);
+    const answer = await this.ask(serverId, { pp: PP, t: "statsfollow", req: newReq(), at, sig, ...pass ? { by: pass.by, until: pass.until, gsig: pass.gsig } : {} });
+    if (answer?.t !== "statsfollowed" || !answer.ok) {
+      if (this.statsFollowing.get(serverId) === onStats) this.statsFollowing.delete(serverId);
+      return null;
+    }
+    if (onEnd) this.followEnds.set(serverId, onEnd);
+    return {
+      startedAt: typeof answer.startedAt === "number" ? answer.startedAt : Date.now(),
+      stop: () => {
+        if (this.statsFollowing.get(serverId) !== onStats) return;
+        this.statsFollowing.delete(serverId);
+        this.followEnds.delete(serverId);
+        this.send(serverId, { pp: PP, t: "statsfollow", req: newReq(), stop: true });
+      }
+    };
+  }
+  /**
+   * Follow a room's history at a server: after each minute's count, `onNow` gets the room's newest point in
+   * each step. Asked as roomStats is (the owner, or a pass). Resolves to a function that stops it, or null
+   * if the server refused or could not be reached. Ends by itself when the link to the server drops.
+   */
+  async followRoomStats(serverId, room, sign, onNow, pass, waitMs = 6e3, onEnd) {
+    if (!this.node.getConnectedPeers().includes(serverId)) {
+      this.node.connectToPeer(serverId);
+      const until = Date.now() + waitMs;
+      while (!this.node.getConnectedPeers().includes(serverId) && Date.now() < until && !this.closed) await new Promise((r) => setTimeout(r, 100));
+      if (!this.node.getConnectedPeers().includes(serverId)) return null;
+    }
+    const at = Date.now();
+    const sig = await sign(statsText(serverId, at)).catch(() => null);
+    if (!sig) return null;
+    const key = `${serverId}:${room}`;
+    this.following.set(key, onNow);
+    const answer = await this.ask(serverId, { pp: PP, t: "roomfollow", req: newReq(), room, at, sig, ...pass ? { by: pass.by, until: pass.until, gsig: pass.gsig } : {} });
+    if (answer?.t !== "roomfollowed" || !answer.ok) {
+      if (this.following.get(key) === onNow) this.following.delete(key);
+      return null;
+    }
+    if (onEnd) this.followEnds.set(key, onEnd);
+    return () => {
+      if (this.following.get(key) !== onNow) return;
+      this.following.delete(key);
+      this.followEnds.delete(key);
+      this.send(serverId, { pp: PP, t: "roomfollow", req: newReq(), room, stop: true });
+    };
+  }
+  /**
+   * The owner takes `member`'s pass back at a server (restore: gives it back); `sign` signs as the owner.
+   * Resolves true once the server has it, false if it refused or could not be reached.
+   */
+  async revokePass(serverId, member, sign, restore = false, waitMs = 6e3) {
+    if (!this.node.getConnectedPeers().includes(serverId)) {
+      this.node.connectToPeer(serverId);
+      const until = Date.now() + waitMs;
+      while (!this.node.getConnectedPeers().includes(serverId) && Date.now() < until && !this.closed) await new Promise((r) => setTimeout(r, 100));
+      if (!this.node.getConnectedPeers().includes(serverId)) return false;
+    }
+    const at = Date.now();
+    const sig = await sign(revokeText(serverId, member, at, restore)).catch(() => null);
+    if (!sig) return false;
+    const answer = await this.ask(serverId, { pp: PP, t: "revoke", req: newReq(), member, at, sig, ...restore ? { restore: true } : {} });
+    return answer?.t === "revoked" && answer.ok === true;
+  }
+  /** Links to a server if it is not linked yet, waiting up to `waitMs`; whether it is linked. */
+  async linkTo(serverId, waitMs) {
+    if (this.node.getConnectedPeers().includes(serverId)) return true;
+    this.node.connectToPeer(serverId);
+    const until = Date.now() + waitMs;
+    while (!this.node.getConnectedPeers().includes(serverId) && Date.now() < until && !this.closed) await new Promise((r) => setTimeout(r, 100));
+    return this.node.getConnectedPeers().includes(serverId);
+  }
+  /** Every record one server holds for a room (links to it first if needed); null if it cannot be reached. */
+  async listAt(serverId, room, waitMs = 6e3) {
+    if (!validRoom(room) || !await this.linkTo(serverId, waitMs)) return null;
+    const req = newReq();
+    this.listings.set(req, []);
+    const answer = await this.ask(serverId, { pp: PP, t: "list", req, room });
+    return answer?.t === "listed" ? answer.recs.filter((r) => r.room === room) : null;
+  }
+  /**
+   * The owner clears records (by slot) of a room off one of its servers; `sign` signs as the owner. The
+   * server moves them aside and takes no copy of them as old or older again, and tells the peers watching
+   * the room. Resolves with how many it moved, or null if it refused or could not be reached.
+   */
+  /**
+   * Clears records off one server, signed by `sign`: as its owner (the default), or as an owned room's owner
+   * (options.by, their key). options.erase: the server deletes them outright instead of setting them aside.
+   */
+  async clearAt(serverId, room, slots, sign, waitMs = 6e3, options = {}) {
+    const all = [...new Set(slots)];
+    if (!validRoom(room) || !validSlots(all, Infinity) || !await this.linkTo(serverId, waitMs)) return null;
+    let moved = 0;
+    for (let i = 0; i < all.length; i += CLEAR_MAX_SLOTS) {
+      const part = all.slice(i, i + CLEAR_MAX_SLOTS);
+      const at = Date.now();
+      const sig = await sign(clearText(serverId, room, part, at, !!options.erase)).catch(() => null);
+      if (!sig) return null;
+      const answer = await this.ask(serverId, {
+        pp: PP,
+        t: "clear",
+        req: newReq(),
+        room,
+        slots: part,
+        at,
+        sig,
+        ...options.erase ? { erase: true } : {},
+        ...options.by ? { by: options.by } : {}
+      });
+      if (answer?.t !== "clearr" || !answer.ok) return null;
+      moved += answer.moved ?? 0;
+    }
+    return moved;
+  }
+  /** Writes a record to the servers closest to its room (linking to them if needed): what each answered. */
+  async putEach(rec, write) {
+    const acks = await soonAfter((await this.serversForBlob(rec.room)).map((id) => this.ask(id, { pp: PP, t: "put", req: newReq(), rec, write })), (a) => a?.t === "ack");
+    return acks.map((a) => a?.t === "ack" ? { ok: a.ok, ...a.why ? { why: a.why } : {} } : { ok: false });
+  }
+  /**
+   * A record as each server closest to its room has it (linking to them if needed; the room need not be
+   * kept): how many there are to ask, and the answers of those that gave one (null: it has none).
+   */
+  async getEach(room, slot) {
+    const linked = await this.serversForBlob(room);
+    const asked = closestIds(room, await this.knownServers(), this.hashed).length;
+    const got = await soonAfter(linked.map((id) => this.ask(id, { pp: PP, t: "get", req: newReq(), room, slot })), (a) => a?.t === "got" && !!a.rec);
+    const answers = [];
+    for (const a of got) if (a?.t === "got") answers.push(a.rec && validRecord(a.rec) && a.rec.room === room && a.rec.slot === slot ? a.rec : null);
+    return { asked, answers };
+  }
+  /** Writes a record to the room's servers; resolves with how many took it. */
+  async put(rec, write) {
+    const servers = this.serversFor(rec.room);
+    const acks = await Promise.all(servers.map((id) => this.ask(id, { pp: PP, t: "put", req: newReq(), rec, write })));
+    return acks.filter((a) => a?.t === "ack" && a.ok).length;
+  }
+  /** The newest copy of a record the room's servers hold, or null. */
+  async get(room, slot) {
+    const answers = await Promise.all(this.serversFor(room).map((id) => this.ask(id, { pp: PP, t: "get", req: newReq(), room, slot })));
+    let best = null;
+    for (const a of answers) if (a?.t === "got" && a.rec && validRecord(a.rec) && a.rec.slot === slot && (!best || a.rec.at > best.at)) best = a.rec;
+    return best;
+  }
+  /** The servers closest to a blob's address, linked (waits up to `waitMs` for new links). */
+  async serversForBlob(address, waitMs = 4e3) {
+    const closest = closestIds(address, await this.knownServers(), this.hashed);
+    const linked = () => closest.filter((id) => this.node.getConnectedPeers().includes(id));
+    for (const id of closest) if (!this.node.getConnectedPeers().includes(id)) this.node.connectToPeer(id);
+    const until = Date.now() + waitMs;
+    while (!linked().length && closest.length && Date.now() < until) await new Promise((r) => setTimeout(r, 100));
+    return linked();
+  }
+  /** Whether any server is known in the scope (linked or not). */
+  async hasServers() {
+    return (await this.knownServers()).length > 0;
+  }
+  /**
+   * Keeps content on the servers closest to it; resolves with how many took it. It resolves once one has
+   * taken it and the others have had a moment more (the servers pass it on among themselves), not after
+   * the slowest: a server whose answer was lost held each piece of a picture up to 20 s.
+   */
+  async putBlob(bytes, options = {}) {
+    if (bytes.length > MAX_BLOB_BYTES) throw new Error(`a blob is at most ${MAX_BLOB_BYTES} bytes`);
+    const { address, sealed } = await sealBlob(bytes);
+    void this.cache.put(address, sealed).catch(() => {
+    });
+    const servers = await this.serversForBlob(address);
+    if (!servers.length) return 0;
+    return new Promise((resolve) => {
+      let took = 0, open = servers.length, done = false;
+      let grace = null;
+      const finish = () => {
+        if (!done) {
+          done = true;
+          if (grace) clearTimeout(grace);
+          resolve(took);
+        }
+      };
+      for (const id of servers) {
+        void this.putOn(id, address, sealed, options.lease === true).then((ok) => {
+          if (ok) {
+            took++;
+            grace ?? (grace = setTimeout(finish, PUT_GRACE_MS));
+          }
+          if (--open === 0) finish();
+        });
+      }
+    });
+  }
+  /**
+   * Room pages-store pages still in use (by their content hash, as getBlob takes them): each of their servers
+   * starts their time again. Pages put without a lease aren't affected.
+   */
+  async renewBlobs(hashes) {
+    const byServer = /* @__PURE__ */ new Map();
+    for (const h of hashes) {
+      if (!validId(h)) continue;
+      const address = await blobAddress(h);
+      for (const id of await this.serversForBlob(address, 0)) {
+        let l = byServer.get(id);
+        if (!l) byServer.set(id, l = []);
+        l.push(address);
+      }
+    }
+    for (const [id, addrs] of byServer) for (let i = 0; i < addrs.length; i += 2e3) this.send(id, { pp: PP, t: "renew", addrs: addrs.slice(i, i + 2e3) });
+  }
+  /** One server takes a blob: asked again when its answer does not come (a frame lost on the way). */
+  async putOn(id, address, sealed, lease = false) {
+    for (let attempt = 0; attempt < BLOB_TRIES && !this.closed; attempt++) {
+      if (!this.node.getConnectedPeers().includes(id)) return false;
+      const req = newReq();
+      const a = this.readsBytes.has(id) ? await this.ask(id, { pp: PP, t: "bput", req, addr: address, ...lease ? { lease: 1 } : {} }, BLOB_PUT_MS, sealed) : await this.ask(id, { pp: PP, t: "bput", req, addr: address, d: toB64(sealed), ...lease ? { lease: 1 } : {} }, BLOB_PUT_MS);
+      if (a) {
+        this.answered(id);
+        return a.t === "back" && a.ok;
+      }
+    }
+    this.unanswered(id);
+    return false;
+  }
+  heldBy(id) {
+    const at = this.blobHolders.indexOf(id);
+    if (at !== 0) {
+      if (at > 0) this.blobHolders.splice(at, 1);
+      this.blobHolders.unshift(id);
+      this.blobHolders.length = Math.min(this.blobHolders.length, 4);
+    }
+  }
+  answered(id) {
+    this.silent.delete(id);
+  }
+  /**
+   * A linked server that answers no blob ask, twice over, has a link that only looks alive (after a
+   * computer slept, say): it is dropped, so the link is made again (refresh) instead of every piece
+   * waiting it out.
+   */
+  unanswered(id) {
+    const n = (this.silent.get(id) ?? 0) + 1;
+    this.silent.set(id, n);
+    if (n < 2 || !this.node.getConnectedPeers().includes(id)) return;
+    this.silent.delete(id);
+    try {
+      this.node.mesh?.disconnectFromPeer?.(id, "storage_unanswered");
+    } catch {
+    }
+  }
+  /** A blob from one server (linking to it first, a while at most); the sealed bytes, or null. */
+  async blobFrom(id, address, stop) {
+    const linked = () => this.node.getConnectedPeers().includes(id);
+    if (!linked()) {
+      this.node.connectToPeer(id);
+      for (const until = Date.now() + 6e3; !linked() && Date.now() < until && !stop.done; ) await new Promise((r) => setTimeout(r, 100));
+    }
+    for (let attempt = 0; attempt < BLOB_TRIES && !stop.done && linked(); attempt++) {
+      const a = await this.ask(id, { pp: PP, t: "bget", req: newReq(), addr: address, bin: 1 }, BLOB_GET_MS);
+      if (!a) continue;
+      this.answered(id);
+      return a.t !== "bgot" ? null : a.bytes instanceof Uint8Array ? a.bytes : typeof a.d === "string" ? fromB64(a.d) : null;
+    }
+    if (!stop.done && linked()) this.unanswered(id);
+    return null;
+  }
+  /**
+   * Content by its SHA-256, checked; null if nobody has it. From this page's own copy first, else asked
+   * of the neighbours (pages that have had it: see swarm) and of the servers at once, the first that has
+   * it wins. Then kept here, for this page and for neighbours that ask.
+   */
+  async getBlob(hash) {
+    const address = await blobAddress(hash);
+    const kept = await this.cache.get(address).catch(() => null);
+    if (kept) {
+      const bytes = await openBlob(hash, kept);
+      if (bytes) return bytes;
+    }
+    const stop = { done: false };
+    const open = (from) => async (sealed) => {
+      const bytes = sealed ? await openBlob(hash, sealed) : null;
+      if (bytes) {
+        if (from) this.heldBy(from);
+        void this.cache.put(address, sealed).catch(() => {
+        });
+      }
+      return bytes;
+    };
+    const fromPeers = this.swarmPeers().map((peer) => () => this.askPeer(peer, address).then(open(null)));
+    const fromServers = async () => {
+      for (const until = Date.now() + 4e3; !(await this.knownServers()).length && Date.now() < until && !stop.done; ) {
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      const linkedNow = new Set(this.node.getConnectedPeers());
+      const known = await this.knownServers();
+      const first = [.../* @__PURE__ */ new Set([...this.blobHolders.filter((id) => linkedNow.has(id)), ...closestIds(address, known, this.hashed)])];
+      const found = await race(first.map((id) => () => this.blobFrom(id, address, stop).then(open(id))), stop);
+      if (found || stop.done) return found;
+      const rest = (await this.knownServers()).filter((id) => !first.includes(id));
+      return race(rest.map((id) => () => this.blobFrom(id, address, stop).then(open(id))), stop);
+    };
+    return race([...fromPeers, fromServers], stop);
+  }
+  /**
+   * Share blobs with the neighbours on the app's own mesh (`host`: the app's node): this page answers
+   * their asks for blobs it has had, and asks them as it asks the servers. A blob is sealed by its hash
+   * and checked against it on arrival, so a neighbour can neither read one it was not given the hash of
+   * nor pass off anything else.
+   */
+  swarm(host) {
+    this.swarmHost = host;
+    host.onMessage((from, data) => void this.onSwarm(from, data));
+    host.onPeerGone((peerId) => this.failPending(peerId));
+  }
+  /** The neighbours to ask, a few at most. */
+  swarmPeers() {
+    return (this.swarmHost?.getConnectedPeers() ?? []).slice(0, SWARM_PEERS);
+  }
+  askPeer(peer, address) {
+    const host = this.swarmHost;
+    if (!host) return Promise.resolve(null);
+    const req = newReq();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(req);
+        resolve(null);
+      }, SWARM_ASK_MS);
+      this.pending.set(req, { resolve, timer, from: `swarm:${peer}` });
+      if (!host.sendDirect(peer, { __ppType: BLOB_SWARM_TYPE, t: "sget", req, addr: address, bin: 1 })) {
+        clearTimeout(timer);
+        this.pending.delete(req);
+        resolve(null);
+      }
+    }).then((a) => a?.t !== "bgot" ? null : a.bytes instanceof Uint8Array ? a.bytes : typeof a.d === "string" ? fromB64(a.d) : null);
+  }
+  async onSwarm(from, data) {
+    const host = this.swarmHost;
+    if (!host || typeof data.req !== "string" || data.req.length > 64) return;
+    if (data.t === "sget") {
+      if (!validId(data.addr) || !host.getConnectedPeers().includes(from)) return;
+      const sealed = await this.cache.get(data.addr).catch(() => null);
+      const meta = { __ppType: BLOB_SWARM_TYPE, t: "shave", req: data.req };
+      if (sealed && data.bin && await sendBytesSoon(host, from, meta, sealed)) return;
+      try {
+        host.sendDirect(from, { ...meta, d: sealed ? toB64(sealed) : null });
+      } catch {
+      }
+      return;
+    }
+    if (data.t === "shave") {
+      const p = this.pending.get(data.req);
+      if (!p || p.from !== `swarm:${from}`) return;
+      clearTimeout(p.timer);
+      this.pending.delete(data.req);
+      p.resolve({ pp: PP, t: "bgot", req: data.req, ...data.bytes instanceof Uint8Array ? { bytes: data.bytes } : { d: typeof data.d === "string" ? data.d : null } });
+    }
+  }
+  /**
+   * What the room's servers took after the times given (by server: their own clocks, as an earlier answer
+   * gave them), of one space (`tag`), the newest copy of each; and each server's time now. A server not in
+   * `since`, or one from before `since` existed, answers with everything it holds.
+   */
+  async listSince(room, tag2, since) {
+    const ids = this.serversFor(room);
+    const answers = await Promise.all(ids.map((id) => {
+      const req = newReq();
+      this.listings.set(req, []);
+      return this.ask(id, { pp: PP, t: "list", req, room, ...tag2 ? { tag: tag2 } : {}, ...typeof since[id] === "number" ? { since: since[id] } : {} });
+    }));
+    const best = /* @__PURE__ */ new Map();
+    const now3 = {};
+    answers.forEach((a, i) => {
+      if (a?.t !== "listed") return;
+      if (typeof a.now === "number") now3[ids[i]] = a.now;
+      for (const r of a.recs) if (r.room === room && (!tag2 || r.tag === tag2) && (best.get(r.slot)?.at ?? -1) < r.at) best.set(r.slot, r);
+    });
+    return { recs: [...best.values()], now: now3 };
+  }
+  /** Every record the room's servers hold (of one space, with `tag`), the newest copy of each. */
+  async list(room, tag2) {
+    const answers = await Promise.all(this.serversFor(room).map((id) => {
+      const req = newReq();
+      this.listings.set(req, []);
+      return this.ask(id, { pp: PP, t: "list", req, room, ...tag2 ? { tag: tag2 } : {} });
+    }));
+    const best = /* @__PURE__ */ new Map();
+    for (const a of answers) {
+      if (a?.t !== "listed") continue;
+      for (const r of a.recs) if (r.room === room && (!tag2 || r.tag === tag2) && (best.get(r.slot)?.at ?? -1) < r.at) best.set(r.slot, r);
+    }
+    return [...best.values()];
+  }
+};
+var MemoryServerRecordStore = class {
+  constructor() {
+    this.byRoom = /* @__PURE__ */ new Map();
+    this.blobMap = /* @__PURE__ */ new Map();
+    this.leases = /* @__PURE__ */ new Map();
+    this.clearedMap = /* @__PURE__ */ new Map();
+  }
+  async get(room, slot) {
+    return this.byRoom.get(room)?.get(slot) ?? null;
+  }
+  async put(rec) {
+    let m = this.byRoom.get(rec.room);
+    if (!m) this.byRoom.set(rec.room, m = /* @__PURE__ */ new Map());
+    m.set(rec.slot, rec);
+  }
+  async list(room, tag2) {
+    return [...this.byRoom.get(room)?.values() ?? []].filter((r) => !tag2 || r.tag === tag2);
+  }
+  async rooms() {
+    return [...this.byRoom.keys()];
+  }
+  async getBlob(address) {
+    return this.blobMap.get(address) ?? null;
+  }
+  async putBlob(address, sealed) {
+    this.blobMap.set(address, sealed);
+  }
+  async blobs() {
+    return [...this.blobMap.keys()];
+  }
+  async blobUsage() {
+    let bytes = 0;
+    for (const b of this.blobMap.values()) bytes += b.length;
+    return { count: this.blobMap.size, bytes };
+  }
+  async leaseBlob(address, at) {
+    this.leases.set(address, at);
+  }
+  async keepBlob(address) {
+    this.leases.delete(address);
+  }
+  async blobLease(address) {
+    return this.blobMap.has(address) ? this.leases.get(address) ?? null : null;
+  }
+  async dropExpiredBlobs(before) {
+    const out = [];
+    for (const [a, at] of this.leases) if (at < before) {
+      this.leases.delete(a);
+      this.blobMap.delete(a);
+      out.push(a);
+    }
+    return out;
+  }
+  async remove(room, slots, at, _options) {
+    let moved = 0;
+    for (const slot of slots) {
+      if (this.byRoom.get(room)?.delete(slot)) moved++;
+      this.clearedMap.set(`${room}:${slot}`, Math.max(at, this.clearedMap.get(`${room}:${slot}`) ?? 0));
+    }
+    if (this.byRoom.get(room)?.size === 0) this.byRoom.delete(room);
+    return moved;
+  }
+  async clearedAt(room, slot) {
+    return this.clearedMap.get(`${room}:${slot}`) ?? 0;
+  }
+};
+var visitorOf = (room, key) => sha256Hex(`peerpigeon:visitor:v1:${room}:${key}`);
+var statsText = (serverId, at) => `pp-ss-stats-v1:${serverId}:${at}`;
+var STATS_SKEW_MS = 5 * 6e4;
+var grantText = (owner, member, until) => JSON.stringify(["pp-console-grant", 1, owner, member, until]);
+var revokeText = (serverId, member, at, restore) => JSON.stringify(["pp-ss-revoke", 1, serverId, member, at, restore]);
+var CLEAR_MAX_SLOTS = 200;
+var clearText = (serverId, room, slots, at, erase = false) => erase ? JSON.stringify(["pp-ss-clear", 2, serverId, room, [...slots].sort(), at, "erase"]) : JSON.stringify(["pp-ss-clear", 1, serverId, room, [...slots].sort(), at]);
+var StorageServer = class {
+  constructor(node, store = new MemoryServerRecordStore(), options = {}) {
+    this.node = node;
+    this.store = store;
+    this.options = options;
+    this.hashed = /* @__PURE__ */ new Map();
+    /** For each room: the peers watching it, who each is (its visitor id, else the peer id), and its role. */
+    this.watchers = /* @__PURE__ */ new Map();
+    /** §19.1: for each room, the servers closest to it that are owed its records, or have them. */
+    this.placed = /* @__PURE__ */ new Map();
+    /**
+     * §19.1: for each server, the records it is still owed: by room, 'all' of them or each slot with the time
+     * (`at`) of the record owed. Taken out only once that server has them.
+     */
+    this.owed = /* @__PURE__ */ new Map();
+    /** §19.4: the servers being handed what they are owed right now. */
+    this.handing = /* @__PURE__ */ new Set();
+    /** §19.2: servers that said they are full, and until when they are left alone. */
+    this.fullUntil = /* @__PURE__ */ new Map();
+    /** For each blob: the servers last given it. */
+    this.placedBlobs = /* @__PURE__ */ new Map();
+    this.selfHash = "";
+    this.timer = null;
+    this.onChange = null;
+    this.startedAt = Date.now();
+    /** The peers following this server's own numbers, and whose pass each came with (null: the owner's). */
+    this.statsFollowers = /* @__PURE__ */ new Map();
+    this.statsTimer = null;
+    this.statsSent = "";
+    /** For each room: the peers following its history, and whose pass each came with (null: the owner's). */
+    this.followers = /* @__PURE__ */ new Map();
+    this.sampler = null;
+    this.sweeper = null;
+    /** §15.4: each peer's listing parts not yet in its link, in order, and whether they are being sent. */
+    this.listingQueues = /* @__PURE__ */ new Map();
+    this.taking = /* @__PURE__ */ new Map();
+    this.reads = null;
+    this.writers = /* @__PURE__ */ new Map();
+    /** Set by close(): a copy under way stops at its next blob. */
+    this.stopped = false;
+    this.rebalancing = null;
+    this.rebalanceAgain = false;
+    this.placing = null;
+    this.placeAgain = false;
+    /** Whether another server has a record this one asked it about, by req: its `at` there, 0 for none (§19.3). */
+    this.asked = /* @__PURE__ */ new Map();
+    /** Copies waiting for the receiving server's answer ('back'), by req. */
+    this.copies = /* @__PURE__ */ new Map();
+    const kept = /* @__PURE__ */ new Set();
+    this.history = new RoomStats(options.roomStats);
+    this.revoked = options.revoked ?? { has: (m) => kept.has(m), set: (m, r) => {
+      if (r) kept.add(m);
+      else kept.delete(m);
+    } };
+    node.on("message", (m) => {
+      if (m.kind === "direct" && m.fromPeerId) void this.onMessage(m.fromPeerId, m.data).catch(() => {
+      });
+    });
+    node.on("peerConnected", () => void this.rebalance());
+    node.on("peerDisconnected", (peerId) => {
+      for (const [room, w] of this.watchers) if (w.delete(peerId)) void this.sampleRoom(room);
+      for (const f of this.followers.values()) f.delete(peerId);
+      this.statsFollowers.delete(peerId);
+      void this.rebalance();
+    });
+    node.mesh?.on?.("peer:discovered", () => void this.rebalance());
+  }
+  /** Called with each record this server takes (a write, or one handed to it). */
+  onRecord(listener) {
+    this.onChange = listener;
+  }
+  async start() {
+    await this.node.start();
+    this.timer = setInterval(() => void this.rebalance(), 1e4);
+    this.timer.unref?.();
+    this.sampler = setInterval(() => void this.sampleRooms(), MINUTE_MS);
+    this.sampler.unref?.();
+    let hours = 0;
+    this.sweeper = setInterval(() => void (hours++ % 24 ? Promise.resolve(0) : this.renewLists().catch(() => 0)).then(() => this.dropOldPages()), 60 * MINUTE_MS);
+    this.sweeper.unref?.();
+  }
+  /** Room pages-store pages nobody renewed for pageDays: dropped. Resolves with how many. */
+  async dropOldPages(now3 = Date.now()) {
+    if (!this.store.dropExpiredBlobs) return 0;
+    const days = Number(this.options.pageDays ?? 7);
+    if (!(days > 0)) return 0;
+    const gone = await this.store.dropExpiredBlobs(now3 - days * 24 * 60 * MINUTE_MS).catch(() => []);
+    for (const a of gone) this.placedBlobs.delete(a);
+    return gone.length;
+  }
+  /** The server's numbers to those following them, when they changed. */
+  async sendStats() {
+    if (!this.statsFollowers.size) {
+      if (this.statsTimer) clearInterval(this.statsTimer);
+      this.statsTimer = null;
+      this.statsSent = "";
+      return;
+    }
+    const stats = await this.stats();
+    const text = JSON.stringify(stats);
+    if (text === this.statsSent) return;
+    this.statsSent = text;
+    const linked = new Set(this.node.getConnectedPeers());
+    for (const peer of this.statsFollowers.keys()) if (linked.has(peer)) this.send(peer, { pp: PP, t: "statsnow", stats });
+  }
+  /** Once a minute: how many are in each room watched here (people, and peers with a role). */
+  async sampleRooms(now3 = Date.now()) {
+    for (const room of this.watchers.keys()) await this.sampleRoom(room, now3);
+  }
+  /**
+   * One room's count now (the minute's, replaced as it changes), sent at once to the pages following it.
+   * Taken each minute, and also the moment someone starts or stops watching the room, so a page sees a
+   * peer come and go within seconds, not at the next minute.
+   */
+  async sampleRoom(room, now3 = Date.now()) {
+    const peers = this.watchers.get(room);
+    if (!peers) return;
+    const linked = new Set(this.node.getConnectedPeers());
+    const people = [];
+    let roles = 0;
+    for (const [peer, { who, role: told }] of peers) {
+      if (!linked.has(peer)) continue;
+      const role = told ?? this.node.getPeerRole(peer);
+      if (role && role !== "client") roles++;
+      else people.push(who);
+    }
+    await this.history.sample(room, people, roles, now3).catch(() => {
+    });
+    const following = this.followers.get(room);
+    if (following?.size) {
+      const c = await this.history.current(room, now3);
+      const one = (p) => p ? packPoints([p])[0] : void 0;
+      const msg = { pp: PP, t: "roomnow", room, minute: one(c.minute), five: one(c.five), hour: one(c.hour), day: one(c.day) };
+      for (const peer of following.keys()) if (linked.has(peer)) this.send(peer, msg);
+    }
+  }
+  async close() {
+    this.stopped = true;
+    if (this.timer) clearInterval(this.timer);
+    if (this.sampler) clearInterval(this.sampler);
+    if (this.sweeper) clearInterval(this.sweeper);
+    if (this.statsTimer) clearInterval(this.statsTimer);
+    await this.node.destroy().catch(() => {
+    });
+  }
+  async stats() {
+    const rooms = await this.store.rooms();
+    let records = 0;
+    for (const room of rooms) records += (await this.store.list(room)).length;
+    const linked = this.node.getConnectedPeers();
+    const servers = linked.filter((id) => this.node.getPeerRole(id) === STORAGE_SERVER_ROLE).length;
+    const b = await this.store.blobUsage?.() ?? { count: 0, bytes: 0 };
+    return { rooms: rooms.length, records, blobs: b.count, blobBytes: b.bytes, servers, clients: linked.length - servers };
+  }
+  /** What this server tells its owner about the machine it runs on (options.machine; storage spec §10.4), or null. */
+  async machine() {
+    if (!this.options.machine) return null;
+    try {
+      const m = await this.options.machine();
+      return m && typeof m === "object" && !Array.isArray(m) ? m : null;
+    } catch {
+      return null;
+    }
+  }
+  /** The owner this server was given, or null. */
+  owner() {
+    const value = typeof this.options.owner === "function" ? this.options.owner() : this.options.owner;
+    return typeof value === "string" && value.trim() ? value.trim() : null;
+  }
+  async self() {
+    const id = this.node.getClientId() ?? "";
+    if (id && !this.hashed.has(id)) this.hashed.set(id, await sha256Hex(id));
+    this.selfHash = this.hashed.get(id) ?? "";
+    return id;
+  }
+  /** Every server known in the scope, this one included. */
+  async servers() {
+    const ids = /* @__PURE__ */ new Set();
+    const selfId = await this.self();
+    if (selfId) ids.add(selfId);
+    for (const id of [...this.node.getDiscoveredPeers(), ...this.node.getConnectedPeers()]) {
+      if (this.node.getPeerRole(id) === STORAGE_SERVER_ROLE) ids.add(id);
+    }
+    for (const id of ids) if (!this.hashed.has(id)) this.hashed.set(id, await sha256Hex(id));
+    return [...ids];
+  }
+  /**
+   * §15.4: a listing's parts, put into the link one at a time and only while its send buffer is low, so
+   * other answers to that peer (sent at once by send) never wait behind more than about one part.
+   */
+  sendListing(peerId, parts) {
+    let q = this.listingQueues.get(peerId);
+    if (!q) this.listingQueues.set(peerId, q = { parts: [], running: false });
+    q.parts.push(...parts);
+    if (!q.running) void this.pumpListing(peerId, q);
+  }
+  async pumpListing(peerId, q) {
+    q.running = true;
+    let wait = 10, stalledSince = 0;
+    try {
+      while (q.parts.length) {
+        if (!this.node.getConnectedPeers().includes(peerId)) {
+          q.parts.length = 0;
+          break;
+        }
+        const buffered = this.node.sendBuffered?.(peerId) ?? null;
+        const room = buffered === null || buffered <= LISTING_LOW_WATER;
+        if (room && this.node.sendDirect(peerId, q.parts[0]) !== null) {
+          q.parts.shift();
+          wait = 10;
+          stalledSince = 0;
+          continue;
+        }
+        if (!stalledSince) stalledSince = Date.now();
+        else if (Date.now() - stalledSince > LISTING_STALL_MS) {
+          q.parts.length = 0;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, wait));
+        wait = Math.min(200, wait * 2);
+      }
+    } finally {
+      q.running = false;
+      if (!q.parts.length) this.listingQueues.delete(peerId);
+    }
+  }
+  send(peerId, msg) {
+    if (this.node.sendDirect(peerId, msg) !== null) return true;
+    void sendLater(this.node, peerId, msg);
+    return true;
+  }
+  /** Takes a record if it is new or newer, and its write token (or hash) is the slot's. */
+  async take(rec, handedOver = false) {
+    if (rec.wl !== void 0) {
+      const why = await this.unproven(rec);
+      if (why) return { ok: false, why };
+    }
+    const id = `${rec.room}:${rec.slot}`;
+    const turn2 = (this.taking.get(id) ?? Promise.resolve()).catch(() => {
+    }).then(() => this.takeNow(rec, handedOver));
+    this.taking.set(id, turn2);
+    void turn2.catch(() => {
+    }).then(() => {
+      if (this.taking.get(id) === turn2) this.taking.delete(id);
+    });
+    return turn2;
+  }
+  async takeNow(rec, handedOver) {
+    const have = await this.store.get(rec.room, rec.slot);
+    const asRoot = await this.takeRoot(rec, have, handedOver);
+    if (asRoot) return asRoot;
+    if (!await ownerSigned(rec)) return { ok: false, why: "bad-signature" };
+    if (rec.room.startsWith("o") && (typeof rec.owner !== "string" || await ownedRoomOf(rec.owner) !== rec.room)) return { ok: false, why: "not-owner" };
+    if (have?.wl !== void 0 && have.wl !== rec.wl) return { ok: false, why: "not-proven" };
+    if (have) {
+      if (have.wh !== rec.wh) return { ok: false, why: "not-yours" };
+      if (have.owner !== void 0 && have.owner !== rec.owner) return { ok: false, why: "not-owner" };
+      if (have.once) return { ok: have.at === rec.at, ...have.at === rec.at ? {} : { why: "frozen" } };
+      if (have.at >= rec.at) return { ok: true };
+    }
+    if (this.store.clearedAt && rec.at <= await this.store.clearedAt(rec.room, rec.slot)) return { ok: true, why: "cleared" };
+    rec.seen = Date.now();
+    try {
+      await this.store.put(rec);
+    } catch {
+      return { ok: false, why: "full" };
+    }
+    this.onChange?.(rec);
+    return { ok: true };
+  }
+  /**
+   * A list's root (§20.4): it proves itself, so it is taken on that alone, over anything in its slot that is not
+   * one. null: neither this record nor the one in its slot is a root.
+   */
+  async takeRoot(rec, have, handedOver) {
+    const tag2 = await wroteTag();
+    if (rec.tag !== tag2 && have?.tag !== tag2) return null;
+    const root = await wroteRootOf(rec);
+    if (!root) return { ok: false, why: "bad-signature" };
+    if (have && have.tag === tag2 && await wroteRootOf(have)) {
+      if (have.at === rec.at && JSON.stringify(have.blob) === JSON.stringify(rec.blob)) return { ok: true };
+      if (!handedOver && root.prev < have.at) return { ok: false, why: "behind" };
+      if (have.at >= rec.at) return { ok: true };
+    }
+    try {
+      await this.store.put({ ...rec, seen: Date.now() });
+    } catch {
+      return { ok: false, why: "full" };
+    }
+    this.onChange?.(rec);
+    return { ok: true };
+  }
+  /** This server as someone who reads lists: its own copy first, then the other servers'. */
+  asReader() {
+    if (this.reads) return this.reads;
+    const link = new StorageServerLink(this.node);
+    const { store } = this;
+    const others = { getEach: link.getEach.bind(link), getBlob: link.getBlob.bind(link), renewBlobs: link.renewBlobs.bind(link) };
+    link.getEach = async (room, slot) => {
+      const mine = await store.get(room, slot);
+      const rest = await others.getEach(room, slot);
+      return { asked: rest.asked + 1, answers: [mine ? strip(mine) : null, ...rest.answers] };
+    };
+    link.getBlob = async (hash) => {
+      const kept = await store.getBlob?.(await blobAddress(hash));
+      return (kept ? await openBlob(hash, kept) : null) ?? others.getBlob(hash);
+    };
+    link.renewBlobs = async (hashes) => {
+      const now3 = Date.now();
+      for (const h of hashes) {
+        const address = await blobAddress(h);
+        if (store.leaseBlob && await store.blobLease?.(address) != null) await store.leaseBlob(address, now3);
+      }
+      await others.renewBlobs(hashes);
+    };
+    return this.reads = link;
+  }
+  /** §20.8: why a record may not be taken for want of its writer's proof; null when it may. */
+  async unproven(rec) {
+    if (!validId(rec.wl) || typeof rec.owner !== "string") return "not-proven";
+    const have = await this.store.get(rec.room, rec.slot);
+    if (have && have.at >= rec.at) return null;
+    let list = this.writers.get(rec.wl);
+    if (!list) {
+      const { answers } = await this.asReader().getEach(rec.wl, await wroteSlotOf(rec.wl));
+      for (const a of answers) {
+        const root = await wroteRootOf(a);
+        if (root) {
+          list = new WroteList(this.asReader(), root.pub, root.qpub);
+          break;
+        }
+      }
+      if (!list) return "later";
+      this.writers.set(rec.wl, list);
+      if (this.writers.size > 500) this.writers.delete(this.writers.keys().next().value);
+    }
+    if (list.pub !== rec.owner) return "not-proven";
+    const proof = await list.holds(await wroteSlotKey(rec.room, rec.slot), null, rec.at);
+    return proof === "proven" ? null : proof === "unproven" ? "not-proven" : "later";
+  }
+  /** §20.5: the pages of every list whose root is here, their leases started again. Resolves with how many lists. */
+  async renewLists() {
+    let lists = 0;
+    for (const room of await this.store.rooms()) {
+      if (this.stopped) break;
+      if (!validId(room)) continue;
+      const root = await wroteRootOf(await this.store.get(room, await wroteSlotOf(room)));
+      if (!root) continue;
+      const pages = new PeerPigeonPages({ get: async () => ({ value: { v: 1, enc: false, root: root.root } }), put: async () => {
+      } }, this.asReader(), { name: `peerpigeon-wrote:${root.pub}`, search: false, lease: true });
+      if ((await pages.renew().catch(() => null))?.whole) lists++;
+    }
+    return lists;
+  }
+  /** An ask signed, for this server and recently, by its owner or by someone holding the owner's pass. */
+  async askedByOwner(data) {
+    const owner = this.owner();
+    if (!owner || typeof data.sig !== "string" || typeof data.at !== "number" || Math.abs(Date.now() - data.at) > STATS_SKEW_MS) return false;
+    let signer = owner;
+    if (typeof data.by === "string") {
+      const now3 = Date.now();
+      const valid = typeof data.until === "number" && (data.until === 0 || data.until >= now3) && typeof data.gsig === "string" && await (0, import_unsea3.verifyMessage)(grantText(owner, data.by, data.until), data.gsig, owner).catch(() => false) && !await this.revoked.has(data.by);
+      signer = valid ? data.by : null;
+    }
+    if (!signer) return false;
+    try {
+      return await (0, import_unsea3.verifyMessage)(statsText(this.node.getClientId() ?? "", data.at), data.sig, signer);
+    } catch {
+      return false;
+    }
+  }
+  async onMessage(from, data) {
+    if (!isMsg(data)) return;
+    switch (data.t) {
+      case "back": {
+        if (typeof data.req === "string") this.copies.get(data.req)?.(data.ok === true);
+        return;
+      }
+      case "got": {
+        if (typeof data.req === "string") this.asked.get(data.req)?.(typeof data.rec?.at === "number" ? data.rec.at : 0);
+        return;
+      }
+      case "put": {
+        if (!validRecord(data.rec) || !validId(data.write)) return void this.send(from, { pp: PP, t: "ack", req: data.req, ok: false, why: "bad" });
+        const rec = {
+          room: data.rec.room,
+          slot: data.rec.slot,
+          tag: data.rec.tag,
+          at: data.rec.at,
+          blob: data.rec.blob,
+          wh: await sha256Hex(data.write),
+          ...data.rec.once ? { once: true } : {},
+          ...typeof data.rec.owner === "string" ? { owner: data.rec.owner, osig: String(data.rec.osig ?? "") } : {}
+        };
+        if (typeof data.rec.wl === "string") rec.wl = data.rec.wl;
+        const before = await this.store.get(rec.room, rec.slot);
+        const result = await this.take(rec);
+        this.send(from, { pp: PP, t: "ack", req: data.req, ...result, at: rec.at });
+        if (result.ok && !result.why && (!before || before.at < rec.at)) {
+          for (const peer of this.watchers.get(rec.room)?.keys() ?? []) if (peer !== from) this.send(peer, { pp: PP, t: "changed", rec: strip(rec) });
+          for (const id of await this.place(rec.room)) this.oweRecord(id, rec);
+        }
+        return;
+      }
+      case "get": {
+        const rec = validRoom(data.room) && validId(data.slot) ? await this.store.get(data.room, data.slot) : null;
+        this.send(from, { pp: PP, t: "got", req: data.req, rec: rec ? strip(rec) : null });
+        return;
+      }
+      case "list": {
+        const now3 = Date.now();
+        const since = typeof data.since === "number" && Number.isFinite(data.since) ? data.since : null;
+        const recs = validRoom(data.room) ? (await this.store.list(data.room, typeof data.tag === "string" ? data.tag : void 0)).filter((r) => since === null || (r.seen ?? 0) > since).map(strip) : [];
+        const parts = batches(recs);
+        if (!parts.length) parts.push([]);
+        this.sendListing(from, parts.map((part, i) => ({ pp: PP, t: "listed", req: data.req, recs: part, more: i < parts.length - 1, now: now3 })));
+        return;
+      }
+      case "watch": {
+        if (!validRoom(data.room)) return;
+        let w = this.watchers.get(data.room);
+        if (!w) this.watchers.set(data.room, w = /* @__PURE__ */ new Map());
+        const fresh = !w.has(from);
+        w.set(from, { who: validId(data.v) ? data.v : from, role: typeof data.r === "string" && /^[a-z0-9][a-z0-9-]{0,31}$/.test(data.r) ? data.r : null });
+        if (fresh) void this.sampleRoom(data.room);
+        return;
+      }
+      case "bput": {
+        const sealed = data.bytes instanceof Uint8Array ? data.bytes : typeof data.d === "string" && data.d.length <= Math.ceil(MAX_BLOB_BYTES / 3) * 4 + 64 ? fromB64(data.d) : null;
+        let ok = !!this.store.putBlob && validId(data.addr) && !!sealed && sealed.length <= MAX_BLOB_BYTES + 64;
+        if (ok) {
+          const have = await this.store.getBlob(data.addr);
+          const lease = data.lease === 1;
+          if (!have) {
+            const kept = await this.store.putBlob(data.addr, sealed).then(() => true, () => false);
+            if (!kept) ok = false;
+            else if (lease) await this.store.leaseBlob?.(data.addr, Date.now());
+            if (this.node.getPeerRole(from) !== STORAGE_SERVER_ROLE) {
+              const selfId = this.node.getClientId();
+              for (const id of closestIds(data.addr, await this.servers(), this.hashed)) {
+                if (id !== selfId && id !== from && this.node.getConnectedPeers().includes(id)) this.send(id, { pp: PP, t: "bput", addr: data.addr, d: typeof data.d === "string" ? data.d : toB64(sealed), ...lease ? { lease: 1 } : {} });
+              }
+            }
+          } else if (!lease) {
+            await this.store.keepBlob?.(data.addr);
+          } else if (await this.store.blobLease?.(data.addr) != null) {
+            await this.store.leaseBlob?.(data.addr, Date.now());
+          }
+        }
+        if (data.req) this.send(from, { pp: PP, t: "back", req: data.req, ok });
+        return;
+      }
+      case "renew": {
+        if (!Array.isArray(data.addrs) || !this.store.blobLease || !this.store.leaseBlob) return;
+        const now3 = Date.now();
+        for (const a of data.addrs.slice(0, 5e3)) if (validId(a) && await this.store.blobLease(a) != null) await this.store.leaseBlob(a, now3);
+        return;
+      }
+      case "bget": {
+        const sealed = validId(data.addr) && this.store.getBlob ? await this.store.getBlob(data.addr) : null;
+        if (sealed && data.bin && await sendBytesSoon(this.node, from, { pp: PP, t: "bgot", req: data.req }, sealed)) return;
+        this.send(from, { pp: PP, t: "bgot", req: data.req, d: sealed ? toB64(sealed) : null });
+        return;
+      }
+      case "stats": {
+        const owner = this.owner();
+        const ok = await this.askedByOwner(data);
+        const machine = ok ? await this.machine() : null;
+        this.send(from, { pp: PP, t: "statsr", req: data.req, owner, ...ok ? { stats: { ...await this.stats(), uptimeMs: Date.now() - this.startedAt }, ...machine ? { machine } : {} } : {} });
+        return;
+      }
+      case "roomstats": {
+        const fine = validRoom(data.room) && typeof data.from === "number" && typeof data.to === "number" && data.to > data.from && await this.askedByOwner(data);
+        if (!fine) return void this.send(from, { pp: PP, t: "roomstatsr", req: data.req, ok: false });
+        const got = await this.history.read(data.room, data.from, data.to);
+        this.send(from, { pp: PP, t: "roomstatsr", req: data.req, ok: true, step: got.step, points: packPoints(got.points) });
+        return;
+      }
+      case "statsfollow": {
+        if (data.stop) {
+          this.statsFollowers.delete(from);
+          return;
+        }
+        if (!await this.askedByOwner(data)) return void this.send(from, { pp: PP, t: "statsfollowed", req: data.req, ok: false });
+        this.statsFollowers.set(from, typeof data.by === "string" ? data.by : null);
+        this.send(from, { pp: PP, t: "statsfollowed", req: data.req, ok: true, startedAt: this.startedAt });
+        this.send(from, { pp: PP, t: "statsnow", stats: await this.stats() });
+        if (!this.statsTimer) {
+          this.statsTimer = setInterval(() => void this.sendStats(), 5e3);
+          this.statsTimer.unref?.();
+        }
+        return;
+      }
+      case "roomfollow": {
+        if (!validRoom(data.room)) return void this.send(from, { pp: PP, t: "roomfollowed", req: data.req, ok: false });
+        if (data.stop) {
+          this.followers.get(data.room)?.delete(from);
+          return;
+        }
+        if (!await this.askedByOwner(data)) return void this.send(from, { pp: PP, t: "roomfollowed", req: data.req, ok: false });
+        let f = this.followers.get(data.room);
+        if (!f) this.followers.set(data.room, f = /* @__PURE__ */ new Map());
+        f.set(from, typeof data.by === "string" ? data.by : null);
+        this.send(from, { pp: PP, t: "roomfollowed", req: data.req, ok: true });
+        return;
+      }
+      case "revoke": {
+        const owner = this.owner();
+        let ok = false;
+        if (owner && typeof data.member === "string" && typeof data.sig === "string" && typeof data.at === "number" && Math.abs(Date.now() - data.at) <= STATS_SKEW_MS) {
+          try {
+            ok = await (0, import_unsea3.verifyMessage)(revokeText(this.node.getClientId() ?? "", data.member, data.at, !!data.restore), data.sig, owner);
+          } catch {
+            ok = false;
+          }
+          if (ok) await this.revoked.set(data.member, !data.restore);
+          if (ok && !data.restore) {
+            for (const f of this.followers.values()) for (const [peer, by] of f) if (by === data.member) f.delete(peer);
+          }
+          if (ok && !data.restore) {
+            for (const [peer, by] of this.statsFollowers) if (by === data.member) this.statsFollowers.delete(peer);
+          }
+        }
+        this.send(from, { pp: PP, t: "revoked", req: data.req, ok });
+        return;
+      }
+      case "clear": {
+        const by = typeof data.by === "string" && data.by ? data.by : null;
+        const signer = by ? validRoom(data.room) && data.room === await ownedRoomOf(by) ? by : null : this.owner();
+        const erase = data.erase === true;
+        const id = this.node.getClientId() ?? "";
+        const fine = !!signer && validRoom(data.room) && validSlots(data.slots) && typeof data.sig === "string" && typeof data.at === "number" && Math.abs(Date.now() - data.at) <= STATS_SKEW_MS && await (0, import_unsea3.verifyMessage)(clearText(id, data.room, data.slots, data.at, erase), data.sig, signer).catch(() => false);
+        if (!fine) return void this.send(from, { pp: PP, t: "clearr", req: data.req, ok: false, why: "not-owner" });
+        if (!this.store.remove) return void this.send(from, { pp: PP, t: "clearr", req: data.req, ok: false, why: "unsupported" });
+        const moved = await this.store.remove(data.room, data.slots, data.at, erase ? { erase: true } : void 0);
+        this.send(from, { pp: PP, t: "clearr", req: data.req, ok: true, moved });
+        for (const peer of this.watchers.get(data.room)?.keys() ?? []) {
+          this.send(peer, { pp: PP, t: "cleared", room: data.room, slots: data.slots, at: data.at, sig: data.sig, by: signer, ...erase ? { erase: true } : {} });
+        }
+        return;
+      }
+      case "sync": {
+        if (this.node.getPeerRole(from) !== STORAGE_SERVER_ROLE || !Array.isArray(data.recs)) return;
+        let ok = true;
+        for (const rec of data.recs) {
+          if (!validRecord(rec) || !validId(rec.wh)) continue;
+          const before = await this.store.get(rec.room, rec.slot);
+          const result = await this.take(rec, true);
+          if (!result.ok && (result.why === "full" || result.why === "later")) ok = false;
+          if (result.ok && !result.why && (!before || before.at < rec.at)) {
+            for (const peer of this.watchers.get(rec.room)?.keys() ?? []) this.send(peer, { pp: PP, t: "changed", rec: strip(rec) });
+          }
+        }
+        if (typeof data.req === "string") this.send(from, { pp: PP, t: "back", req: data.req, ok });
+        return;
+      }
+    }
+  }
+  rebalance() {
+    const records = this.placeRecords();
+    if (this.rebalancing) {
+      this.rebalanceAgain = true;
+      return records;
+    }
+    this.rebalancing = (async () => {
+      do {
+        this.rebalanceAgain = false;
+        await this.copyBlobs().catch(() => {
+        });
+      } while (this.rebalanceAgain);
+    })().finally(() => {
+      this.rebalancing = null;
+    });
+    return Promise.all([records, this.rebalancing]).then(() => {
+    });
+  }
+  /**
+   * §19.1: each room's records owed to the servers now closest to it that weren't before (a server that joins
+   * gets the rooms it is now closest for, and when one leaves, the next closest gets its rooms), and whatever
+   * is owed to a linked server handed to it.
+   */
+  placeRecords() {
+    if (this.placing) {
+      this.placeAgain = true;
+      return this.placing;
+    }
+    return this.placing = (async () => {
+      do {
+        this.placeAgain = false;
+        try {
+          for (const room of await this.store.rooms()) await this.place(room);
+          const linked = new Set(this.node.getConnectedPeers());
+          for (const [id, rooms] of this.owed) {
+            if (!rooms.size) this.owed.delete(id);
+            else if (linked.has(id)) void this.handOver(id);
+            else this.node.connectToPeer(id);
+          }
+        } catch {
+        }
+      } while (this.placeAgain);
+    })().finally(() => {
+      this.placing = null;
+    });
+  }
+  /** The other servers closest to a room now; one that wasn't before is owed all of it, one that no longer is, nothing. */
+  async place(room) {
+    const selfId = this.node.getClientId();
+    const closest = new Set(closestIds(room, await this.servers(), this.hashed).filter((id) => id !== selfId));
+    const before = this.placed.get(room);
+    for (const id of before ?? []) if (!closest.has(id)) this.owed.get(id)?.delete(room);
+    for (const id of closest) {
+      if (before?.has(id)) continue;
+      let rooms = this.owed.get(id);
+      if (!rooms) this.owed.set(id, rooms = /* @__PURE__ */ new Map());
+      rooms.set(room, "all");
+    }
+    this.placed.set(room, closest);
+    return closest;
+  }
+  /** A record just taken: owed to that server, and sent to it at once (§19.4: not behind what else it is owed). */
+  oweRecord(id, rec) {
+    let rooms = this.owed.get(id);
+    if (!rooms) this.owed.set(id, rooms = /* @__PURE__ */ new Map());
+    let slots = rooms.get(rec.room);
+    if (!slots) rooms.set(rec.room, slots = /* @__PURE__ */ new Map());
+    if (slots !== "all") slots.set(rec.slot, rec.at);
+    if (!this.node.getConnectedPeers().includes(id)) {
+      this.node.connectToPeer(id);
+      return;
+    }
+    if (this.handing.has(id) || slots === "all") {
+      this.send(id, { pp: PP, t: "sync", recs: [rec] });
+      void this.handOver(id);
+      return;
+    }
+    void this.syncPart(id, [rec]).then((how) => {
+      if (how === "kept") this.settle(id, [rec]);
+    }).catch(() => {
+    });
+  }
+  /** These records are with that server now. One written again meanwhile (a later `at`) is still owed. */
+  settle(id, recs) {
+    for (const rec of recs) {
+      const slots = this.owed.get(id)?.get(rec.room);
+      if (!(slots instanceof Map)) continue;
+      if ((slots.get(rec.slot) ?? Infinity) <= rec.at) slots.delete(rec.slot);
+      if (!slots.size) this.owed.get(id).delete(rec.room);
+    }
+  }
+  /** Hands a linked server what it is owed, a part at a time, until it has it all or stops answering (§19.4). */
+  async handOver(id) {
+    if (this.handing.has(id) || (this.fullUntil.get(id) ?? 0) > Date.now()) return;
+    this.handing.add(id);
+    try {
+      for (; ; ) {
+        const next = this.owed.get(id)?.entries().next().value;
+        if (!next || this.stopped) return;
+        const [room, what] = next;
+        const recs = what === "all" ? await this.store.list(room) : (await Promise.all([...what.keys()].map((slot) => this.store.get(room, slot)))).filter((rec) => !!rec);
+        const rooms = this.owed.get(id);
+        if (!rooms || rooms.get(room) !== what) continue;
+        if (what === "all") rooms.set(room, new Map(recs.map((rec) => [rec.slot, rec.at])));
+        else for (const slot of [...what.keys()]) if (!recs.some((rec) => rec.slot === slot)) what.delete(slot);
+        if (!recs.length) {
+          const left = rooms.get(room);
+          if (left instanceof Map && !left.size) rooms.delete(room);
+          continue;
+        }
+        for (const part of batches(recs)) {
+          const how = await this.syncPart(id, part);
+          if (how === "full") {
+            this.fullUntil.set(id, Date.now() + SYNC_FULL_MS);
+            return;
+          }
+          if (how === "unknown") {
+            const left = rooms.get(room);
+            if (left) {
+              rooms.delete(room);
+              rooms.set(room, left);
+            }
+            return;
+          }
+          this.settle(id, part);
+          if (this.stopped) return;
+        }
+      }
+    } catch {
+    } finally {
+      this.handing.delete(id);
+    }
+  }
+  /** One message whose answer comes back under its req, or null when none does in time. */
+  answered(waiting, id, msg) {
+    return new Promise((resolve) => {
+      const done = (v) => {
+        clearTimeout(timer);
+        waiting.delete(msg.req);
+        resolve(v);
+      };
+      const timer = setTimeout(() => done(null), SYNC_ANSWER_MS);
+      waiting.set(msg.req, done);
+      this.send(id, msg);
+    });
+  }
+  /** Records handed to a linked server: 'kept' once it says so or has them, 'full', or 'unknown' when it doesn't answer. */
+  async syncPart(id, recs) {
+    for (let i = 0; i < SYNC_TRIES; i++) {
+      if (this.stopped || !this.node.getConnectedPeers().includes(id)) return "unknown";
+      const ok = await this.answered(this.copies, id, { pp: PP, t: "sync", recs, req: newReq() });
+      if (ok !== null) return ok ? "kept" : "full";
+      const last = recs[recs.length - 1];
+      const at = await this.answered(this.asked, id, { pp: PP, t: "get", req: newReq(), room: last.room, slot: last.slot });
+      if (at === null) return "unknown";
+      if (at >= last.at) return "kept";
+    }
+    return "kept";
+  }
+  /** Each blob to the closest servers it was not given yet, one at a time (§17). */
+  async copyBlobs() {
+    const servers = await this.servers();
+    const selfId = this.node.getClientId();
+    if (this.store.blobs && this.store.getBlob) {
+      const stalled = /* @__PURE__ */ new Set();
+      for (const addr of await this.store.blobs()) {
+        if (this.stopped) return;
+        const closest = closestIds(addr, servers, this.hashed).filter((id) => id !== selfId);
+        const given = this.placedBlobs.get(addr) ?? [];
+        const todo = closest.filter((id) => !given.includes(id) && !stalled.has(id) && this.node.getConnectedPeers().includes(id));
+        if (!todo.length) continue;
+        const sealed = await this.store.getBlob(addr);
+        if (!sealed) continue;
+        const d = toB64(sealed);
+        const lease = await this.store.blobLease?.(addr) != null;
+        const sent = [];
+        const started = Date.now();
+        for (const id of todo) {
+          if (await this.copyBlob(id, { pp: PP, t: "bput", addr, d, ...lease ? { lease: 1 } : {} })) sent.push(id);
+          else stalled.add(id);
+        }
+        if (sent.length) this.placedBlobs.set(addr, [...given.filter((id) => closest.includes(id)), ...sent]);
+        await new Promise((r) => setTimeout(r, Math.max(BLOB_COPY_GAP_MS, Date.now() - started)));
+      }
+    }
+  }
+  /** One blob to another server, true once it says it kept it (BLOB_PUT_MS at most). */
+  copyBlob(peerId, msg) {
+    const req = newReq();
+    return new Promise((resolve) => {
+      const done = (ok) => {
+        clearTimeout(timer);
+        this.copies.delete(req);
+        resolve(ok);
+      };
+      const timer = setTimeout(() => done(false), BLOB_PUT_MS);
+      this.copies.set(req, done);
+      void this.sendInTurn(peerId, { ...msg, req }).then((went) => {
+        if (!went) this.copies.get(req)?.(false);
+      });
+    });
+  }
+  /** One message to a linked peer, waiting (up to 15 s) while its send buffer is full; false if it didn't go. */
+  async sendInTurn(peerId, msg) {
+    if (this.node.sendDirect(peerId, msg) !== null) return true;
+    return sendLater(this.node, peerId, msg);
+  }
+};
+
 // src/storage.ts
+var UNLISTED_SPACE = "__unlisted";
 var TOMBSTONE_SPACE = "~deleted";
 var PAGES_SPACES = ["public", "user", "epublic"];
 var WRITTEN_SPACE = "pp-written";
@@ -6024,6 +6437,10 @@ var IndexedDbStorageDriver = class _IndexedDbStorageDriver {
     });
   }
 };
+function signerOf(k) {
+  if (!k?.pub || !k?.priv) return null;
+  return { pub: k.pub, priv: k.priv, ...isWroteKeys(k) ? { qpub: k.qpub, qpriv: k.qpriv } : {} };
+}
 var RETRIEVE_ANSWER_MIN_INTERVAL_MS = 1e3;
 var RETRIEVE_RETRY_ANSWER_MIN_INTERVAL_MS = 250;
 var RETRIEVE_RETRY_MS = 1200;
@@ -6095,7 +6512,9 @@ var PeerPigeonStorage = class {
     };
     this.owner = String(options.owner ?? "").trim() || null;
     this.clearers = new Set((Array.isArray(options.clearers) ? options.clearers : []).map((k) => String(k).trim()).filter(Boolean));
-    this.signingKeys = options.signingKeys?.pub && options.signingKeys?.priv ? { pub: options.signingKeys.pub, priv: options.signingKeys.priv } : null;
+    this.signingKeys = signerOf(options.signingKeys);
+    this.required = options.proofs === "required";
+    this.qpubOption = options.qpubOf;
     this.ownSigningKeys = this.signingKeys;
     this.onGossipMessageBound = (data) => {
       this.handleGossipMessage(data).catch(() => {
@@ -6183,6 +6602,7 @@ var PeerPigeonStorage = class {
       await this.readFromServers(space, key);
     }
     const mutation = await this.applyLocalUpsert(space, key, value, options, false);
+    await this.listFirst(mutation);
     if (space !== "private" && !options.silent) {
       await this.broadcastMutation(mutation);
     }
@@ -6204,6 +6624,7 @@ var PeerPigeonStorage = class {
       throw new Error("putSystem is only allowed for epublic space");
     }
     const mutation = await this.applyLocalUpsert(space, key, value, options, true);
+    await this.listFirst(mutation);
     await this.broadcastMutation(mutation);
     void this.pushToServers(mutation);
     return await this.get(space, key);
@@ -6312,6 +6733,7 @@ var PeerPigeonStorage = class {
     if (this.owner && this.signingKeys?.pub !== this.owner) throw new Error("Only its owner writes to this room");
     const mutation = await this.applyLocalDelete(space, key, false);
     if (!mutation) return false;
+    await this.listFirst(mutation);
     if (space !== "private") {
       await this.broadcastMutation(mutation);
       void this.pushToServers(mutation);
@@ -6324,6 +6746,7 @@ var PeerPigeonStorage = class {
     }
     const mutation = await this.applyLocalDelete(space, key, true);
     if (!mutation) return false;
+    await this.listFirst(mutation);
     await this.broadcastMutation(mutation);
     void this.pushToServers(mutation);
     return true;
@@ -6474,8 +6897,8 @@ var PeerPigeonStorage = class {
   async recentOf(space) {
     const out = /* @__PURE__ */ new Map();
     if (!this.servers || !this.serverIds) return out;
-    const { tag } = await this.slotOf(space, "");
-    const { recs } = await this.servers.listSince(this.serverIds.room, tag, this.pagesSeen);
+    const { tag: tag2 } = await this.slotOf(space, "");
+    const { recs } = await this.servers.listSince(this.serverIds.room, tag2, this.pagesSeen);
     for (const rec of recs) {
       const m = await this.decryptSyncEnvelope(rec.blob);
       if (!this.isStorageMutation(m) || m.space !== space) continue;
@@ -6544,16 +6967,105 @@ var PeerPigeonStorage = class {
       if (mutation.op === "delete") {
         if (typeof mutation.signer !== "string" || typeof mutation.sig !== "string") return null;
         const existing = await this.requireDriver().get(this.makePk(mutation.space, mutation.key));
-        const text = this.signedText("delete", { space: mutation.space, key: mutation.key, ownerId: existing?.ownerId ?? mutation.ownerId ?? null, value: null, version: 0, updatedAt: mutation.timestamp });
-        return await (0, import_unsea3.verifyMessage)(text, mutation.sig, mutation.signer) ? mutation.signer : null;
+        const text2 = this.signedText("delete", { space: mutation.space, key: mutation.key, ownerId: existing?.ownerId ?? mutation.ownerId ?? null, value: null, version: 0, updatedAt: mutation.timestamp });
+        return await (0, import_unsea4.verifyMessage)(text2, mutation.sig, mutation.signer) && await this.provenEnough(mutation, text2) ? mutation.signer : null;
       }
       const r = mutation.record;
       if (!r || typeof r.signer !== "string" || typeof r.sig !== "string") return null;
       if (r.updatedAt !== mutation.timestamp || r.space !== mutation.space || r.key !== mutation.key) return null;
-      return await (0, import_unsea3.verifyMessage)(this.signedText("upsert", r), r.sig, r.signer) ? r.signer : null;
+      const text = this.signedText("upsert", r);
+      return await (0, import_unsea4.verifyMessage)(text, r.sig, r.signer) && await this.provenEnough(mutation, text) ? r.signer : null;
     } catch {
       return null;
     }
+  }
+  // ---------------------------------------------------------------- what a person wrote (§20)
+  /** A change's entry in its writer's list (§20.1). */
+  async entryOf(space, key, text, at) {
+    const { room, seed } = this.serverIds ?? await this.idsOf();
+    const k = space === "user" || this.owner ? await wroteSlotKey(room, (await this.slotOf(space, key)).slot) : await wroteHash(`${seed}:wrote:${space}:${key}`);
+    return { k, v: await wroteHash(`${seed}
+${text}`), at };
+  }
+  /** This person's own list, when they have post-quantum keys and there are servers. */
+  ownList() {
+    return this.servers && isWroteKeys(this.signingKeys) ? WroteBook.of(this.servers).writer(this.signingKeys) : null;
+  }
+  unlistedPk(pub, k) {
+    return `__unlisted:${pub}:${k}`;
+  }
+  /**
+   * Puts a change this node just signed in its person's list (§20.3), first on this device. Resolves true once
+   * a server has the list with it. In `transition` nobody waits for that.
+   */
+  async listWritten(mutation) {
+    const keys = this.signingKeys;
+    if (!isWroteKeys(keys) || mutation.space === "private") return false;
+    const text = mutation.op === "delete" ? this.signedText("delete", { space: mutation.space, key: mutation.key, ownerId: mutation.ownerId ?? null, value: null, version: 0, updatedAt: mutation.timestamp }) : this.signedText("upsert", mutation.record);
+    const item = await this.entryOf(mutation.space, mutation.key, text, mutation.timestamp);
+    const row = { pk: this.unlistedPk(keys.pub, item.k), space: UNLISTED_SPACE, key: item.k, v: item.v, at: item.at, pub: keys.pub, qpub: keys.qpub };
+    await this.requireDriver().put(row);
+    return await this.ownList()?.add([this.asItem(row)]) ?? false;
+  }
+  asItem(row) {
+    return { k: row.key, v: row.v, at: row.at, done: () => {
+      void (async () => {
+        const kept = await this.driver?.get(row.pk);
+        if (kept && kept.at === row.at && kept.v === row.v) await this.driver?.delete(row.pk);
+      })().catch(() => {
+      });
+    } };
+  }
+  /** The list before the change goes out in `required` (§20.7), beside it otherwise. */
+  async listFirst(mutation) {
+    const listed = this.listWritten(mutation).catch(() => false);
+    if (this.required) await listed;
+  }
+  /** What was written while no server could be reached, or in a visit that ended first, goes in the list now. */
+  async listUnlisted() {
+    const list = this.ownList();
+    if (!list) return;
+    const rows = await this.requireDriver().listBySpace(UNLISTED_SPACE);
+    const mine = rows.filter((r) => r.pub === list.pub && r.qpub === list.qpub);
+    if (mine.length) await list.add(mine.map((r) => this.asItem(r)));
+  }
+  /** Whether what this node signed here before it kept a list is put in it: its own records, as this device keeps them. */
+  async listOwn() {
+    const list = this.ownList();
+    if (!list) return 0;
+    const items = [];
+    for (const space of ["public", "user", "frozen", "epublic"]) {
+      for (const r of await this.requireDriver().listBySpace(space)) {
+        if (r.signer === list.pub) items.push(await this.entryOf(space, r.key, this.signedText("upsert", r), r.updatedAt));
+      }
+    }
+    return items.length && await list.add(items) ? items.length : 0;
+  }
+  async prove(signer, space, key, text, at) {
+    if (!this.servers) return "unknown";
+    const own = this.signingKeys?.pub === signer ? this.signingKeys.qpub : void 0;
+    const qpub = own ?? await Promise.resolve(this.qpubOption?.(signer)).catch(() => null);
+    if (typeof qpub !== "string" || !qpub) return "unknown";
+    const { k, v } = await this.entryOf(space, key, text, at);
+    return WroteBook.of(this.servers).reader(signer, qpub).holds(k, v, at);
+  }
+  /** §20.7: in `required`, a change its writer's list does not prove counts as one with a bad signature. */
+  async provenEnough(m, text) {
+    if (!this.required) return true;
+    return await this.prove(m.op === "delete" ? m.signer : m.record?.signer, m.space, m.key, text, m.timestamp) === "proven";
+  }
+  /**
+   * Whether the record here (or on the room's servers) is proven by its writer's list, with a post-quantum
+   * signature (§20.6). 'unknown' when there is no way to tell; only 'proven' proves anything.
+   */
+  async proof(space, key) {
+    const k = this.normalizeKey(key);
+    if (space === "private" || !await this.get(space, k)) return "unknown";
+    const r = await this.requireDriver().get(this.makePk(space, k));
+    if (!r?.signer || !r.sig) return "unknown";
+    const text = this.signedText("upsert", r);
+    if (!await (0, import_unsea4.verifyMessage)(text, r.sig, r.signer).catch(() => false)) return "unproven";
+    return this.prove(r.signer, space, k, text, r.updatedAt);
   }
   // ---------------------------------------------------------------- servers
   /**
@@ -6563,8 +7075,7 @@ var PeerPigeonStorage = class {
    */
   async attachServers(link) {
     this.expectServers();
-    const seed = `peerpigeon:storage-servers:v1:${this.sessionId}:${this.syncSecret}`;
-    const room = this.owner ? await ownedRoomOf(this.owner) : await sha256Hex(`${seed}:room`);
+    const { room, seed } = await this.idsOf();
     this.servers = link;
     this.serverIds = { room, seed };
     link.on((event) => {
@@ -6575,6 +7086,8 @@ var PeerPigeonStorage = class {
         this.serversReady = ready;
         if (ready) this.serversWaitDone?.();
         if (cameUp) {
+          void this.listUnlisted().catch(() => {
+          });
           void this.migrateToServers().catch(() => {
           });
           void this.pullFromServers().catch(() => {
@@ -6593,6 +7106,8 @@ var PeerPigeonStorage = class {
     if (link.serversFor(room).length > 0 && !this.serversReady) {
       this.serversReady = true;
       this.serversWaitDone?.();
+      void this.listUnlisted().catch(() => {
+      });
       void this.migrateToServers().catch(() => {
       });
       void this.pullFromServers().catch(() => {
@@ -6635,8 +7150,8 @@ var PeerPigeonStorage = class {
           since = {};
         }
       }
-      const { tag } = await this.slotOf(space, "");
-      const { recs } = await this.servers.listSince(this.serverIds.room, tag, since);
+      const { tag: tag2 } = await this.slotOf(space, "");
+      const { recs } = await this.servers.listSince(this.serverIds.room, tag2, since);
       for (const rec of recs) await take(await this.decryptSyncEnvelope(rec.blob).catch(() => null));
       for (const mutation of newest.values()) {
         if (this.closed) return;
@@ -6665,7 +7180,7 @@ var PeerPigeonStorage = class {
         took = true;
         continue;
       }
-      const n = await this.servers.clearAt(id, room, slots, (text) => (0, import_unsea3.signMessage)(text, priv), waitMs, { erase: true, by: this.owner }).catch(() => null);
+      const n = await this.servers.clearAt(id, room, slots, (text) => (0, import_unsea4.signMessage)(text, priv), waitMs, { erase: true, by: this.owner }).catch(() => null);
       if (n !== null) {
         took = true;
         erased += n;
@@ -6679,7 +7194,9 @@ var PeerPigeonStorage = class {
    * in from. null goes back to the keys this storage started with (signing out).
    */
   signAs(keys) {
-    this.signingKeys = keys?.pub && keys?.priv ? { pub: keys.pub, priv: keys.priv } : this.ownSigningKeys;
+    this.signingKeys = signerOf(keys) ?? this.ownSigningKeys;
+    if (this.serversReady) void this.listUnlisted().catch(() => {
+    });
   }
   /** Who signs this peer's changes now (an account's key after signAs), or null when unsigned. */
   signer() {
@@ -6723,8 +7240,13 @@ var PeerPigeonStorage = class {
   serverCount() {
     return this.servers && this.serverIds ? this.servers.serversFor(this.serverIds.room).length : 0;
   }
+  /** The room's seed, and its room on the servers (§7.1). */
+  async idsOf() {
+    const seed = `peerpigeon:storage-servers:v1:${this.sessionId}:${this.syncSecret}`;
+    return { room: this.owner ? await ownedRoomOf(this.owner) : await sha256Hex(`${seed}:room`), seed };
+  }
   async slotOf(space, key) {
-    const seed = this.serverIds.seed;
+    const { seed } = this.serverIds ?? await this.idsOf();
     const slot = await sha256Hex(`${seed}:slot:${space}:${key}`);
     return { slot, tag: (await sha256Hex(`${seed}:space:${space}`)).slice(0, 16), write: await sha256Hex(`${seed}:write:${slot}`) };
   }
@@ -6732,20 +7254,21 @@ var PeerPigeonStorage = class {
   async pushToServers(mutation) {
     if (!this.servers || !this.serverIds || !this.serversUp() || mutation.space === "private") return 0;
     try {
-      const { slot, tag, write } = await this.slotOf(mutation.space, mutation.key);
+      const { slot, tag: tag2, write } = await this.slotOf(mutation.space, mutation.key);
       const blob = await this.encryptSyncPayload(mutation);
-      const rec = { room: this.serverIds.room, slot, tag, at: mutation.timestamp, blob, ...mutation.space === "frozen" ? { once: true } : {} };
+      const rec = { room: this.serverIds.room, slot, tag: tag2, at: mutation.timestamp, blob, ...mutation.space === "frozen" ? { once: true } : {} };
       if (this.owner) {
         const signer = mutation.op === "delete" ? mutation.signer : mutation.record?.signer;
         if (!this.signingKeys || this.signingKeys.pub !== this.owner || signer !== this.owner) return 0;
         rec.owner = this.owner;
-        rec.osig = await (0, import_unsea3.signMessage)(await ownerText(rec), this.signingKeys.priv);
+        rec.osig = await (0, import_unsea4.signMessage)(await ownerText(rec), this.signingKeys.priv);
       } else if (mutation.space === "user" && this.signingKeys) {
         const signer = mutation.op === "delete" ? mutation.signer : mutation.record?.signer;
         if (signer !== this.signingKeys.pub) return 0;
         rec.owner = this.signingKeys.pub;
-        rec.osig = await (0, import_unsea3.signMessage)(await ownerText(rec), this.signingKeys.priv);
+        rec.osig = await (0, import_unsea4.signMessage)(await ownerText(rec), this.signingKeys.priv);
       }
+      if (this.required && rec.owner && isWroteKeys(this.signingKeys)) rec.wl = await wroteRoomOf(this.signingKeys.pub, this.signingKeys.qpub);
       return await this.servers.put(rec, write);
     } catch {
       return 0;
@@ -6757,7 +7280,7 @@ var PeerPigeonStorage = class {
    */
   async applyServerClear(c) {
     if (!(this.clearers.has(c.by) || !!this.owner && c.by === this.owner) || !this.serverIds) return 0;
-    if (!await (0, import_unsea3.verifyMessage)(clearText(c.server, c.room, c.slots, c.at, !!c.erase), c.sig, c.by).catch(() => false)) return 0;
+    if (!await (0, import_unsea4.verifyMessage)(clearText(c.server, c.room, c.slots, c.at, !!c.erase), c.sig, c.by).catch(() => false)) return 0;
     const slots = new Set(c.slots);
     const driver = this.requireDriver();
     let dropped = 0;
@@ -6815,7 +7338,7 @@ var PeerPigeonStorage = class {
   async listFromServers(space) {
     if (!this.servers || !this.serverIds) return [];
     try {
-      const { tag } = await this.slotOf(space, "");
+      const { tag: tag2 } = await this.slotOf(space, "");
       const newest = /* @__PURE__ */ new Map();
       const pages = space === "frozen" ? null : await this.roomPages().catch(() => null);
       let since = {};
@@ -6830,10 +7353,10 @@ var PeerPigeonStorage = class {
           since = {};
         }
       }
-      const { recs } = await this.servers.listSince(this.serverIds.room, tag, since);
+      const { recs } = await this.servers.listSince(this.serverIds.room, tag2, since);
       for (const rec of recs) {
         const mutation = await this.decryptSyncEnvelope(rec.blob);
-        if (!this.isStorageMutation(mutation) || mutation.space !== space) continue;
+        if (!this.isStorageMutation(mutation) || mutation.space !== space || !await this.entryOk(mutation)) continue;
         const had = newest.get(mutation.key);
         if (!had || had.timestamp < mutation.timestamp) newest.set(mutation.key, mutation);
       }
@@ -6875,13 +7398,13 @@ var PeerPigeonStorage = class {
       fetch: read,
       put: async (_space, _key, value) => {
         if (!this.servers || !this.serverIds) throw new Error("No storage servers");
-        const { slot, tag, write } = await this.pagesSlot();
+        const { slot, tag: tag2, write } = await this.pagesSlot();
         const blob = await this.encryptSyncPayload({ __ppType: "pp-storage-pages-v1", root: value, seen: this.foldSeen });
-        const rec = { room: this.serverIds.room, slot, tag, at: Date.now(), blob };
+        const rec = { room: this.serverIds.room, slot, tag: tag2, at: Date.now(), blob };
         if (this.owner) {
           if (!this.signingKeys || this.signingKeys.pub !== this.owner) throw new Error("Only the owner writes an owned room");
           rec.owner = this.owner;
-          rec.osig = await (0, import_unsea3.signMessage)(await ownerText(rec), this.signingKeys.priv);
+          rec.osig = await (0, import_unsea4.signMessage)(await ownerText(rec), this.signingKeys.priv);
         }
         if (!await this.servers.put(rec, write)) throw new Error("No storage server took the pages store");
         this.pagesSeen = this.foldSeen;
@@ -6958,10 +7481,13 @@ var PeerPigeonStorage = class {
    * unsigned entry. Checked once for each signature.
    */
   async pagesEntryOk(m) {
-    if (!PAGES_SPACES.includes(m.space)) return false;
+    return PAGES_SPACES.includes(m.space) && await this.entryOk(m);
+  }
+  /** Whether a change read in a listing passes what a change from a peer does (§3.5). */
+  async entryOk(m) {
     const sig = m.op === "delete" ? m.sig : m.record?.sig;
-    const signerOf = m.op === "delete" ? m.signer : m.record?.signer;
-    if (typeof sig !== "string" || typeof signerOf !== "string") return !this.signingKeys && !this.owner;
+    const signerOf2 = m.op === "delete" ? m.signer : m.record?.signer;
+    if (typeof sig !== "string" || typeof signerOf2 !== "string") return !this.signingKeys && !this.owner && !this.required;
     const id = JSON.stringify([m.op, m.space, m.key, m.timestamp, m.ownerId ?? null, m.signer ?? null, sig, m.record ?? null]);
     const known = this.checkedEntries.get(id);
     if (known !== void 0) return known;
@@ -6972,7 +7498,7 @@ var PeerPigeonStorage = class {
       ok = m.space !== "user" || ownerId === signer;
     }
     if (this.checkedEntries.size > 5e4) this.checkedEntries.clear();
-    this.checkedEntries.set(id, ok);
+    if (ok || !this.required) this.checkedEntries.set(id, ok);
     return ok;
   }
   /**
@@ -7047,8 +7573,8 @@ var PeerPigeonStorage = class {
     const recent = [];
     let now3 = null;
     for (const space of PAGES_SPACES) {
-      const { tag } = await this.slotOf(space, "");
-      const got = await this.servers.listSince(this.serverIds.room, tag, since);
+      const { tag: tag2 } = await this.slotOf(space, "");
+      const got = await this.servers.listSince(this.serverIds.room, tag2, since);
       now3 ?? (now3 = got.now);
       for (const rec of got.recs) {
         const mutation = await this.decryptSyncEnvelope(rec.blob);
@@ -7146,7 +7672,7 @@ var PeerPigeonStorage = class {
     };
     if (this.signingKeys && space !== "private") {
       persisted.signer = this.signingKeys.pub;
-      persisted.sig = await (0, import_unsea3.signMessage)(this.signedText("upsert", persisted), this.signingKeys.priv);
+      persisted.sig = await (0, import_unsea4.signMessage)(this.signedText("upsert", persisted), this.signingKeys.priv);
     }
     await driver.put(persisted);
     if (space !== "private") await driver.delete(this.tombstonePk(space, normalizedKey));
@@ -7214,7 +7740,7 @@ var PeerPigeonStorage = class {
     };
     if (this.signingKeys && space !== "private") {
       mutation.signer = this.signingKeys.pub;
-      mutation.sig = await (0, import_unsea3.signMessage)(this.signedText("delete", { space, key: normalizedKey, ownerId: existing.ownerId, value: null, version: 0, updatedAt: mutation.timestamp }), this.signingKeys.priv);
+      mutation.sig = await (0, import_unsea4.signMessage)(this.signedText("delete", { space, key: normalizedKey, ownerId: existing.ownerId, value: null, version: 0, updatedAt: mutation.timestamp }), this.signingKeys.priv);
     }
     if (space !== "private") await this.keepTombstone(mutation, existing.ownerId ?? null);
     this.emitChange({
@@ -7275,13 +7801,13 @@ var PeerPigeonStorage = class {
   async applyRemoteMutation(mutation) {
     const driver = this.requireDriver();
     const pk = this.makePk(mutation.space, mutation.key);
-    if (this.signingKeys) {
+    if (this.signingKeys || this.required) {
       const signer = await this.verifiedSigner(mutation);
       if (!signer) return false;
       mutation = { ...mutation, actorId: signer };
     }
     if (this.owner) {
-      const signer = this.signingKeys ? mutation.actorId : await this.verifiedSigner(mutation);
+      const signer = this.signingKeys || this.required ? mutation.actorId : await this.verifiedSigner(mutation);
       if (signer !== this.owner) return false;
     }
     const existing = await driver.get(pk);
@@ -7911,7 +8437,7 @@ var PeerPigeonStorage = class {
       }
     }
     if (entries.length === 0 && !this.replicate.length || this.closed) return;
-    const digest = {
+    const digest2 = {
       __ppType: "pp-storage-digest-v1",
       actorId: this.userId,
       timestamp: Date.now(),
@@ -7919,7 +8445,7 @@ var PeerPigeonStorage = class {
       entries,
       ...this.replicate.length ? { prefixes: this.replicate } : {}
     };
-    const envelope = await this.syncEnvelope(digest);
+    const envelope = await this.syncEnvelope(digest2);
     for (let attempt = 0; attempt < DIGEST_SEND_ATTEMPTS && !this.closed; attempt++) {
       try {
         if (this.gossip.sendDirect(target, envelope)) return;
@@ -7933,13 +8459,13 @@ var PeerPigeonStorage = class {
    * than the version listed, and ask directly for every subscribed record
    * the neighbour holds newer than ours.
    */
-  async handleDigest(digest, fromPeerId) {
-    if (this.fromSelf(digest)) return;
-    const target = typeof digest.origin === "string" && digest.origin.trim() || String(fromPeerId ?? "").trim();
+  async handleDigest(digest2, fromPeerId) {
+    if (this.fromSelf(digest2)) return;
+    const target = typeof digest2.origin === "string" && digest2.origin.trim() || String(fromPeerId ?? "").trim();
     if (!target || !this.gossip?.sendDirect) return;
     const driver = this.requireDriver();
     let pushed = 0;
-    for (const entry of digest.entries.slice(0, DIGEST_MAX_ENTRIES)) {
+    for (const entry of digest2.entries.slice(0, DIGEST_MAX_ENTRIES)) {
       if (this.closed) return;
       if (!Array.isArray(entry) || entry.length < 3) continue;
       const [space, rawKey, rawVersion] = entry;
@@ -7996,10 +8522,10 @@ var PeerPigeonStorage = class {
       } catch {
       }
     }
-    const prefixes = Array.isArray(digest.prefixes) ? digest.prefixes.filter((p) => typeof p === "string" && p.length > 0).slice(0, 32) : [];
+    const prefixes = Array.isArray(digest2.prefixes) ? digest2.prefixes.filter((p) => typeof p === "string" && p.length > 0).slice(0, 32) : [];
     if (!prefixes.length) return;
     const theirs = /* @__PURE__ */ new Set();
-    for (const entry of digest.entries.slice(0, DIGEST_MAX_ENTRIES)) {
+    for (const entry of digest2.entries.slice(0, DIGEST_MAX_ENTRIES)) {
       if (Array.isArray(entry) && typeof entry[1] === "string") theirs.add(this.makePk(entry[0], entry[1].trim()));
     }
     for (const space of REPLICATED_SPACES) {
@@ -8069,10 +8595,10 @@ var PeerPigeonStorage = class {
   }
   async deriveAesKey(seed) {
     const seedBytes = new TextEncoder().encode(seed);
-    const digest = await subtle().digest("SHA-256", seedBytes);
+    const digest2 = await subtle().digest("SHA-256", seedBytes);
     return await subtle().importKey(
       "raw",
-      digest,
+      digest2,
       { name: "AES-GCM", length: 256 },
       false,
       ["encrypt", "decrypt"]
@@ -8299,7 +8825,7 @@ async function buildDiagnosis(input, options = {}) {
 }
 
 // src/crypto.ts
-var import_unsea4 = require("unsea");
+var import_unsea5 = require("unsea");
 var import_client2 = require("freertc/client");
 var CRYPTO_PUBLIC_INFO_TYPE = "pp-crypto-public-info-v1";
 var CRYPTO_PUBLIC_REQUEST_TYPE = "pp-crypto-public-request-v1";
@@ -8364,7 +8890,7 @@ var PeerPigeonCryptoProtocol = class {
       ...this.keyPair.kpub ? { kpub: this.keyPair.kpub } : {},
       timestamp: Date.now()
     };
-    this.signedLocalInfo = { ...info, idKey: identity.publicKey, idSig: await (0, import_unsea4.signMessage)(publicInfoText(info), identity.privateKey) };
+    this.signedLocalInfo = { ...info, idKey: identity.publicKey, idSig: await (0, import_unsea5.signMessage)(publicInfoText(info), identity.privateKey) };
   }
   /**
    * Keys another peer hands out count only when that peer's identity signed them. In transition an older
@@ -8380,7 +8906,7 @@ var PeerPigeonCryptoProtocol = class {
     if (typeof payload.idKey !== "string" || typeof payload.idSig !== "string" || !Number.isFinite(payload.timestamp)) return;
     try {
       if (await (0, import_client2.peerIdOf)(payload.idKey) !== payload.from) return;
-      if (!await (0, import_unsea4.verifyMessage)(publicInfoText(payload), payload.idSig, payload.idKey)) return;
+      if (!await (0, import_unsea5.verifyMessage)(publicInfoText(payload), payload.idSig, payload.idKey)) return;
     } catch {
       return;
     }
@@ -8389,9 +8915,9 @@ var PeerPigeonCryptoProtocol = class {
   }
   async init() {
     if (this.initialized) return;
-    const pair = this.options.keyPair ?? this.loadStoredKeyPair() ?? await (0, import_unsea4.generateRandomPair)();
+    const pair = this.options.keyPair ?? this.loadStoredKeyPair() ?? await (0, import_unsea5.generateRandomPair)();
     this.validateKeyPair(pair);
-    this.keyPair = (0, import_unsea4.hasPostQuantumKeys)(pair) && pair.kpriv ? pair : (0, import_unsea4.upgradePair)(pair);
+    this.keyPair = (0, import_unsea5.hasPostQuantumKeys)(pair) && pair.kpriv ? pair : (0, import_unsea5.upgradePair)(pair);
     this.persistKeyPair(this.keyPair);
     this.initialized = true;
     this.gossip.on("messageReceived", this.onGossipMessageBound);
@@ -8499,7 +9025,7 @@ var PeerPigeonCryptoProtocol = class {
       __ppType: ENCRYPTED_DIRECT_TYPE,
       from: String(this.mesh.getClientId() ?? "").trim(),
       to: target,
-      cipher: await (0, import_unsea4.encryptMessageWithMeta)(
+      cipher: await (0, import_unsea5.encryptMessageWithMeta)(
         String(plaintext),
         recipient.kpub ? { epub: recipient.epub, kpub: recipient.kpub } : { epub: recipient.epub }
       ),
@@ -8522,7 +9048,7 @@ var PeerPigeonCryptoProtocol = class {
   }
   async decryptEncryptedDirect(payload) {
     if (!this.keyPair) throw new Error("Crypto protocol has not been initialized");
-    return await (0, import_unsea4.decryptMessageWithMeta)(payload.cipher, this.keyPair);
+    return await (0, import_unsea5.decryptMessageWithMeta)(payload.cipher, this.keyPair);
   }
   on(event, callback) {
     const callbacks = this.callbacks[event];
@@ -10138,8 +10664,8 @@ var MAX_NAME = 200;
 var FRAME_HEADER = 14;
 var now2 = () => Date.now();
 async function sha256Hex2(bytes) {
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
-  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+  const digest2 = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest2), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 function manifestBytes(m) {
   return new TextEncoder().encode(JSON.stringify({ v: 1, name: m.name, size: m.size, type: m.type, piece: m.piece, hashes: m.hashes }));
@@ -10739,8 +11265,8 @@ async function relayRankingId(url, nodeId) {
   const id = NODE_ID_RE2.test(known) ? known : fromPath;
   if (id) return hexIdBytes(id);
   const hostname = new URL(url).hostname.toLowerCase();
-  const digest = await subtle().digest("SHA-256", new TextEncoder().encode(hostname));
-  return new Uint8Array(digest);
+  const digest2 = await subtle().digest("SHA-256", new TextEncoder().encode(hostname));
+  return new Uint8Array(digest2);
 }
 async function rankSignalingServersByDistance(peerId, relays) {
   const nodeIds = /* @__PURE__ */ new Map();
@@ -13759,6 +14285,8 @@ var PeerPigeonNode = class _PeerPigeonNode {
    * signingKeys: whose changes these are (an account's, after sign-in); by default this node's.
    * owner: a key, for a room only that key writes to (the storage servers take nothing else in it);
    * writes here must then be signed by it.
+   * With a whole key pair (qpub and qpriv too), what is written goes in that person's list, signed with a
+   * post-quantum signature (spec §20); proofs and qpubOf: as in StorageOptions.
    * Close it with storage.close() when done (the node closes those still open when it stops).
    */
   async openStorage(sessionId, options = {}) {
@@ -13776,6 +14304,8 @@ var PeerPigeonNode = class _PeerPigeonNode {
       signingKeys: options.signingKeys !== void 0 ? options.signingKeys : own,
       ...options.owner ? { owner: options.owner } : {},
       ...options.search !== void 0 ? { search: options.search } : {},
+      ...options.proofs !== void 0 ? { proofs: options.proofs } : {},
+      ...options.qpubOf !== void 0 ? { qpubOf: options.qpubOf } : {},
       gossip: this.gossip
     });
     await storage.init();
@@ -14270,6 +14800,8 @@ var index_default = PartialMesh;
   STORAGE_SERVER_ROOM,
   StorageServer,
   StorageServerLink,
+  WroteBook,
+  WroteList,
   appListing,
   blobAddress,
   checkIce,
@@ -14303,5 +14835,11 @@ var index_default = PartialMesh;
   validRoom,
   visitorOf,
   webRtcSource,
-  withoutAddresses
+  withoutAddresses,
+  wroteHash,
+  wroteRoomOf,
+  wroteRootOf,
+  wroteSlotKey,
+  wroteSlotOf,
+  wroteTag
 });

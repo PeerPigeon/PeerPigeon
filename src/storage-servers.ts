@@ -19,6 +19,8 @@
 import { verifyMessage } from 'unsea';
 import { subtle } from './subtle.js';
 import { RoomStats, packPoints, unpackPoints, MINUTE_MS, type RoomStatsStore, type RoomStatsPoint } from './room-stats.js';
+import { PeerPigeonPages } from './pages.js';
+import { WroteList, wroteRootOf, wroteSlotKey, wroteSlotOf, wroteTag } from './wrote.js';
 import type { PeerPigeonNode } from './index.js';
 
 export const STORAGE_SERVER_NETWORK = 'peerpigeon-storage';
@@ -84,6 +86,8 @@ export interface ServerRecord {
   owner?: string;
   /** The owner's signature of ownerText(this record). */
   osig?: string;
+  /** The room of its writer's list (spec §20.8): it is replaced only by a record that list proves. */
+  wl?: string;
 }
 
 /** What an owner signs for a server: the record's place, time and ciphertext, nothing it could read. */
@@ -240,6 +244,25 @@ export function closestIds(target: string, ids: Iterable<string>, hashed: Map<st
     .sort((x, y) => (x.d < y.d ? -1 : x.d > y.d ? 1 : 0))
     .slice(0, count)
     .map((x) => x.id);
+}
+
+/**
+ * What each gave: at once when more than half gave what was wanted, and PUT_GRACE_MS after the first did (null:
+ * nothing yet). A server that says nothing holds nobody up.
+ */
+function soonAfter<T>(asks: Promise<T | null>[], wanted: (v: T | null) => boolean): Promise<(T | null)[]> {
+  return new Promise((resolve) => {
+    const out: (T | null)[] = asks.map(() => null);
+    let open = asks.length, good = 0;
+    if (!open) return resolve(out);
+    asks.forEach((ask, i) => void ask.catch(() => null).then((v) => {
+      out[i] = v;
+      if (--open === 0) resolve(out);
+      else if (!wanted(v)) return;
+      else if (++good * 2 > asks.length) resolve(out.slice());
+      else setTimeout(() => resolve(out.slice()), PUT_GRACE_MS);
+    }));
+  });
 }
 
 const strip = ({ wh: _wh, ...rec }: ServerRecord): Omit<ServerRecord, 'wh'> => rec;
@@ -815,6 +838,25 @@ export class StorageServerLink {
     return moved;
   }
 
+  /** Writes a record to the servers closest to its room (linking to them if needed): what each answered. */
+  async putEach(rec: Omit<ServerRecord, 'wh'>, write: string): Promise<{ ok: boolean; why?: string }[]> {
+    const acks = await soonAfter((await this.serversForBlob(rec.room)).map((id) => this.ask(id, { pp: PP, t: 'put', req: newReq(), rec, write })), (a) => a?.t === 'ack');
+    return acks.map((a) => (a?.t === 'ack' ? { ok: a.ok, ...(a.why ? { why: a.why } : {}) } : { ok: false }));
+  }
+
+  /**
+   * A record as each server closest to its room has it (linking to them if needed; the room need not be
+   * kept): how many there are to ask, and the answers of those that gave one (null: it has none).
+   */
+  async getEach(room: string, slot: string): Promise<{ asked: number; answers: (Omit<ServerRecord, 'wh'> | null)[] }> {
+    const linked = await this.serversForBlob(room);
+    const asked = closestIds(room, await this.knownServers(), this.hashed).length;
+    const got = await soonAfter(linked.map((id) => this.ask(id, { pp: PP, t: 'get', req: newReq(), room, slot })), (a) => a?.t === 'got' && !!a.rec);
+    const answers: (Omit<ServerRecord, 'wh'> | null)[] = [];
+    for (const a of got) if (a?.t === 'got') answers.push(a.rec && validRecord(a.rec) && a.rec.room === room && a.rec.slot === slot ? a.rec : null);
+    return { asked, answers };
+  }
+
   /** Writes a record to the room's servers; resolves with how many took it. */
   async put(rec: Omit<ServerRecord, 'wh'>, write: string): Promise<number> {
     const servers = this.serversFor(rec.room);
@@ -1297,7 +1339,9 @@ export class StorageServer {
     (this.timer as { unref?: () => void }).unref?.();
     this.sampler = setInterval(() => void this.sampleRooms(), MINUTE_MS);
     (this.sampler as { unref?: () => void }).unref?.();
-    this.sweeper = setInterval(() => void this.dropOldPages(), 60 * MINUTE_MS);
+    let hours = 0;
+    // Lists are renewed once a day (§20.5): pages last pageDays, 7 by default.
+    this.sweeper = setInterval(() => void (hours++ % 24 ? Promise.resolve(0) : this.renewLists().catch(() => 0)).then(() => this.dropOldPages()), 60 * MINUTE_MS);
     (this.sweeper as { unref?: () => void }).unref?.();
   }
 
@@ -1454,11 +1498,28 @@ export class StorageServer {
   }
 
   /** Takes a record if it is new or newer, and its write token (or hash) is the slot's. */
-  private async take(rec: ServerRecord): Promise<{ ok: boolean; why?: string }> {
+  private async take(rec: ServerRecord, handedOver = false): Promise<{ ok: boolean; why?: string }> {
+    // Its writer's list first (§20.8): that can ask other servers, and nobody's write to the slot waits for it.
+    if (rec.wl !== undefined) {
+      const why = await this.unproven(rec);
+      if (why) return { ok: false, why };
+    }
+    // Then one at a time for each slot: what it holds is still so when the record is stored.
+    const id = `${rec.room}:${rec.slot}`;
+    const turn = (this.taking.get(id) ?? Promise.resolve()).catch(() => {}).then(() => this.takeNow(rec, handedOver));
+    this.taking.set(id, turn);
+    void turn.catch(() => {}).then(() => { if (this.taking.get(id) === turn) this.taking.delete(id); });
+    return turn;
+  }
+  private readonly taking = new Map<string, Promise<unknown>>();
+  private async takeNow(rec: ServerRecord, handedOver: boolean): Promise<{ ok: boolean; why?: string }> {
+    const have = await this.store.get(rec.room, rec.slot);
+    const asRoot = await this.takeRoot(rec, have, handedOver);
+    if (asRoot) return asRoot;
     if (!(await ownerSigned(rec))) return { ok: false, why: 'bad-signature' };
     // An owned room takes only its owner's records (signed: checked just above).
     if (rec.room.startsWith('o') && (typeof rec.owner !== 'string' || (await ownedRoomOf(rec.owner)) !== rec.room)) return { ok: false, why: 'not-owner' };
-    const have = await this.store.get(rec.room, rec.slot);
+    if (have?.wl !== undefined && have.wl !== rec.wl) return { ok: false, why: 'not-proven' };
     if (have) {
       if (have.wh !== rec.wh) return { ok: false, why: 'not-yours' };
       // A user record's owner is whoever wrote it first; only that key replaces it.
@@ -1474,6 +1535,88 @@ export class StorageServer {
     try { await this.store.put(rec); } catch { return { ok: false, why: 'full' }; }
     this.onChange?.(rec);
     return { ok: true };
+  }
+
+  /**
+   * A list's root (§20.4): it proves itself, so it is taken on that alone, over anything in its slot that is not
+   * one. null: neither this record nor the one in its slot is a root.
+   */
+  private async takeRoot(rec: ServerRecord, have: ServerRecord | null, handedOver: boolean): Promise<{ ok: boolean; why?: string } | null> {
+    const tag = await wroteTag();
+    if (rec.tag !== tag && have?.tag !== tag) return null;
+    const root = await wroteRootOf(rec);
+    if (!root) return { ok: false, why: 'bad-signature' };
+    if (have && have.tag === tag && await wroteRootOf(have)) {
+      if (have.at === rec.at && JSON.stringify(have.blob) === JSON.stringify(rec.blob)) return { ok: true };
+      if (!handedOver && root.prev < have.at) return { ok: false, why: 'behind' };
+      if (have.at >= rec.at) return { ok: true };
+    }
+    try { await this.store.put({ ...rec, seen: Date.now() }); } catch { return { ok: false, why: 'full' }; }
+    this.onChange?.(rec);
+    return { ok: true };
+  }
+
+  /** This server as someone who reads lists: its own copy first, then the other servers'. */
+  private asReader(): StorageServerLink {
+    if (this.reads) return this.reads;
+    const link = new StorageServerLink(this.node);
+    const { store } = this;
+    const others = { getEach: link.getEach.bind(link), getBlob: link.getBlob.bind(link), renewBlobs: link.renewBlobs.bind(link) };
+    link.getEach = async (room, slot) => {
+      const mine = await store.get(room, slot);
+      const rest = await others.getEach(room, slot);
+      return { asked: rest.asked + 1, answers: [mine ? strip(mine) : null, ...rest.answers] };
+    };
+    link.getBlob = async (hash) => {
+      const kept = await store.getBlob?.(await blobAddress(hash));
+      return (kept ? await openBlob(hash, kept) : null) ?? others.getBlob(hash);
+    };
+    link.renewBlobs = async (hashes) => {
+      const now = Date.now();
+      for (const h of hashes) {
+        const address = await blobAddress(h);
+        if (store.leaseBlob && await store.blobLease?.(address) != null) await store.leaseBlob(address, now);
+      }
+      await others.renewBlobs(hashes);
+    };
+    return (this.reads = link);
+  }
+  private reads: StorageServerLink | null = null;
+  private readonly writers = new Map<string, WroteList>();
+
+  /** §20.8: why a record may not be taken for want of its writer's proof; null when it may. */
+  private async unproven(rec: ServerRecord): Promise<string | null> {
+    if (!validId(rec.wl) || typeof rec.owner !== 'string') return 'not-proven';
+    const have = await this.store.get(rec.room, rec.slot);
+    if (have && have.at >= rec.at) return null; // not stored anyway
+    let list = this.writers.get(rec.wl);
+    if (!list) {
+      const { answers } = await this.asReader().getEach(rec.wl, await wroteSlotOf(rec.wl));
+      for (const a of answers) {
+        const root = await wroteRootOf(a);
+        if (root) { list = new WroteList(this.asReader(), root.pub, root.qpub); break; }
+      }
+      if (!list) return 'later';
+      this.writers.set(rec.wl, list);
+      if (this.writers.size > 500) this.writers.delete(this.writers.keys().next().value as string);
+    }
+    if (list.pub !== rec.owner) return 'not-proven';
+    const proof = await list.holds(await wroteSlotKey(rec.room, rec.slot), null, rec.at);
+    return proof === 'proven' ? null : proof === 'unproven' ? 'not-proven' : 'later';
+  }
+
+  /** §20.5: the pages of every list whose root is here, their leases started again. Resolves with how many lists. */
+  async renewLists(): Promise<number> {
+    let lists = 0;
+    for (const room of await this.store.rooms()) {
+      if (this.stopped) break;
+      if (!validId(room)) continue;
+      const root = await wroteRootOf(await this.store.get(room, await wroteSlotOf(room)));
+      if (!root) continue;
+      const pages = new PeerPigeonPages({ get: async () => ({ value: { v: 1, enc: false, root: root.root } }), put: async () => {} }, this.asReader(), { name: `peerpigeon-wrote:${root.pub}`, search: false, lease: true });
+      if ((await pages.renew().catch(() => null))?.whole) lists++;
+    }
+    return lists;
   }
 
   /** An ask signed, for this server and recently, by its owner or by someone holding the owner's pass. */
@@ -1512,6 +1655,7 @@ export class StorageServer {
           ...(data.rec.once ? { once: true } : {}),
           ...(typeof data.rec.owner === 'string' ? { owner: data.rec.owner, osig: String(data.rec.osig ?? '') } : {}),
         };
+        if (typeof data.rec.wl === 'string') rec.wl = data.rec.wl;
         const before = await this.store.get(rec.room, rec.slot);
         const result = await this.take(rec);
         this.send(from, { pp: PP, t: 'ack', req: data.req, ...result, at: rec.at });
@@ -1664,9 +1808,9 @@ export class StorageServer {
         for (const rec of data.recs) {
           if (!validRecord(rec) || !validId((rec as ServerRecord).wh)) continue;
           const before = await this.store.get(rec.room, rec.slot);
-          const result = await this.take(rec);
-          // Not kept for want of room: still owed (§19.2). Any other refusal is for good.
-          if (!result.ok && result.why === 'full') ok = false;
+          const result = await this.take(rec, true);
+          // Not kept for want of room, or its writer's list not read yet: still owed (§19.2, §20.8). Any other refusal is for good.
+          if (!result.ok && (result.why === 'full' || result.why === 'later')) ok = false;
           if (result.ok && !result.why && (!before || before.at < rec.at)) {
             for (const peer of this.watchers.get(rec.room)?.keys() ?? []) this.send(peer, { pp: PP, t: 'changed', rec: strip(rec) });
           }
