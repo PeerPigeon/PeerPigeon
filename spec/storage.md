@@ -188,6 +188,7 @@ peer comes back.
 | `pp-storage-res-v1` | the answer, addressed to the asker |
 | `pp-storage-digest-v1` | what this node holds, sent when a peer connects |
 | `pp-storage-cross-tab-v1` | the same between tabs of one browser |
+| `pp-storage-wrote-req-v1`, `pp-storage-wrote-res-v1` | a writer's list, asked and given (§20.10) |
 
 §6.2 On a new peer link a node MUST send a digest of the mutable keys it subscribes to (or the
 namespaces it replicates). Its neighbour MUST push what the sender lacks or holds older, and ask for what
@@ -334,6 +335,7 @@ and on storage servers, which are nodes.
 | §7.1, §7.4, §7.5, §10.2, §10.3 formats | `tests/storage-conformance.test.mjs` |
 | §3.5 | `tests/storage-listing-checked.test.mjs` |
 | §0.1 (signed changes), §20.1–§20.9 | `tests/storage-wrote.test.mjs` |
+| §20.10 | `tests/storage-wrote-mesh.test.mjs` |
 | §0.1 (clears, asks, passes) | not yet |
 | §13.1, §13.2, §13.3 | `tests/app-listing.test.mjs` |
 | §14.1, §14.2, §14.3 | `tests/storage-wait-servers.test.mjs` |
@@ -531,12 +533,12 @@ records the person wrote and when.) `private` records MUST NOT be in it.
 room = sha256("pp-wrote-room-v1:" + pub + ":" + qpub)
 slot = sha256("pp-wrote-root-v1:" + room)
 tag  = first 16 hex of sha256("pp-wrote-tag-v1")
-blob = { pp: 'pp-wrote-v1', pub, qpub, seq, prev, root, qsig }
-qsig = the hybrid signature of JSON.stringify(['pp-wrote-v1', pub, qpub, seq, prev, root])
+blob = { pp: 'pp-wrote-v1', pub, qpub, seq, prev, near, root, qsig }
+qsig = the hybrid signature of JSON.stringify(['pp-wrote-v1', pub, qpub, seq, prev, near, root])
 ```
 
 `root` is the pages store's root, `seq` MUST be higher than that of the root it was made from, whose `seq` is `prev` (0: none), and
-SHOULD be the time in ms. The record's `at` MUST equal `seq`. Pages are found by their SHA-256, so the signature on the
+SHOULD be the time in ms. `near` is `''` for this root; other values are for §20.10. The record's `at` MUST equal `seq`. Pages are found by their SHA-256, so the signature on the
 root covers every entry. The write token MUST be made from `qpriv`, so a server from before this revision, which
 checks nothing else, is written only by who has it (`sha256("pp-wrote-write-v1:" + qpriv)`).
 
@@ -570,11 +572,14 @@ server's bad or old answer does not hide a good one. A server or a peer that hol
 §20.7 **`transition` and `required`.** In `transition` (the default) lists are made and can be read, and nothing is refused
 for want of one, so apps and servers from before this revision go on working. In `required`, a node MUST treat a change
 that is not `proven` as one whose signature does not verify (§3.3), wherever it came from (the mesh, a server, a pages store),
-and MUST have its own entry in its list before it sends a change. `required` MUST NOT be turned on where someone still writes with an app that
+and MUST have its own entry kept for its list (§20.3) before it sends a change, and in the list on the servers before it sends
+the change to them. `required` MUST NOT be turned on where someone still writes with an app that
 makes no list.
 
 §20.8 **Overwriting on a server.** Someone with a forged P-256 key could also put a record over the real one. In `required`,
 a `user` record, or one of an owned room, goes to the servers with `wl`: the room (§20.2) of its writer's list. A server
+has the same two modes as a node. In `transition` (the default) it keeps `wl` and refuses nothing for it, so apps can go back to
+`transition`, or to a version from before this one, and still write over their records. In `required` it
 MUST take a record with `wl` only when that list is `owner`'s and its entry for the slot has the record's `at`
 (else `not-proven`; when it cannot read the list, `later`, and it stays owed), and MUST NOT replace a record that has `wl` with one that
 does not have the same. The record grows by 64 characters; no signature is kept with it.
@@ -582,11 +587,37 @@ does not have the same. The record grows by 64 characters; no signature is kept 
 §20.9 **The cost** MUST NOT depend on how many people are in a room: a room's records, and what a node downloads to join
 one, are the same size with lists as without.
 
+§20.10 **With no server: on the mesh.** What a writer has not yet seen in its list on the servers it also keeps in a
+list of its own on the device: the same pages store and root as §20.1 and §20.2, with `prev` 0 and `near` 16 random
+hex of that device and visit. It has only those entries, so it is made without knowing the list on the servers, and two devices
+that are both away make two. A server MUST refuse it (`bad-signature`), and a writer MUST NOT put it or its pages there: it never takes the place of the
+list on the servers. It MAY be made only once someone asks.
+
+Two messages (§6.1), in the envelope of §6.3, go to one peer, by any route, except an ask with `who`, which is broadcast:
+
+```
+{ __ppType: 'pp-storage-wrote-req-v1', req, actorId, origin, list, have?, addrs?, who? }
+{ __ppType: 'pp-storage-wrote-res-v1', req, actorId, roots?, blobs?, holds? }
+```
+
+`list` is the list's room (§20.2). `have` is `{ near: seq }`, what the asker has; `roots` are the newest records of
+§20.2 the peer has seen that are newer, at most 5. `addrs`, at most 4, are addresses of pages (`files.md` §3), and `blobs` those the peer has, sealed, by
+address, in base64. `who` asks which peers have the list at all, and is answered `holds: true` alone.
+
+- A node with a change to prove that came by the mesh MUST ask the neighbour that passed it on first, then the peer it
+  is from. That neighbour got it, and proves it, before this node, so asks follow the change's own way
+  back and do not all go to the writer. A peer still reading the list itself SHOULD answer when it has it.
+- A node MUST give what it has read of others' lists as well as its own, so a change can be proven when its writer is gone and a peer
+  that proved it is there.
+- A reader MUST check every root (§20.2) and every page (its hash), whoever gave it, and an entry in any root of the writer's proves a
+  record. That something is not in a root from the mesh MUST NOT be read as `unproven`.
+- A node from before this revision does not answer, and takes the messages as nothing.
+
 **Known gaps (revision 12).**
 
-- A root is read from the servers only. Its pages also come from neighbours (`files.md`), but with no server
-  linked everything is `unknown`; so `required` is not for rooms meant to work with no server (§16.4) until a root
-  also travels on the mesh.
+- With no server, a change is proven only while its writer, or a peer that has proven it since it started, is on the
+  mesh: a node keeps others' roots in memory, not on the device. In `required` a node that comes later takes the change once one
+  of them is back, or a server.
 - §20.8 keeps the first `wl` a slot had. A forger can still be first in a slot nobody has written, and a server that never
   had a record can be given a forged one with the same `at`. Readers refuse both.
 - A person's list whose page is gone from every server cannot be added to until that page is back.
