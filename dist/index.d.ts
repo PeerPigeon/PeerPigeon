@@ -486,6 +486,12 @@ interface StorageServerOptions {
      */
     pageDays?: number;
     /**
+     * 'required': a record saved with its writer's list named (`wl`) is replaced only by one that list proves (spec
+     * §20.8). Only where every writer's app is `required` too. 'transition' (the default): nothing is refused for it,
+     * so apps can go back to an earlier version and still write over their records.
+     */
+    proofs?: 'transition' | 'required';
+    /**
      * The signing key of the account that runs this server (a PigeonIdP account's `pub`), or a function
      * giving it. Anyone can ask a server who its owner is; only the owner gets its stats.
      */
@@ -610,6 +616,7 @@ declare class StorageServer {
     private takeRoot;
     /** This server as someone who reads lists: its own copy first, then the other servers'. */
     private asReader;
+    private readonly required;
     private reads;
     private readonly writers;
     /** §20.8: why a record may not be taken for want of its writer's proof; null when it may. */
@@ -1243,6 +1250,7 @@ interface WroteRoot {
     qpub: string;
     seq: number;
     prev: number;
+    near: string;
     root: unknown;
     qsig: string;
 }
@@ -1264,6 +1272,21 @@ declare const wroteTag: () => Promise<string>;
 declare const wroteSlotKey: (room: string, slot: string) => Promise<string>;
 /** The root a server record holds, when everything about it does (§20.2); else null. */
 declare function wroteRootOf(rec: Pick<ServerRecord, 'room' | 'slot' | 'tag' | 'at' | 'blob'> | null | undefined): Promise<WroteRoot | null>;
+/** What a peer gives of a list (§20.10). */
+interface WroteGiven {
+    roots?: unknown[];
+    blobs?: Record<string, Uint8Array>;
+}
+/** The mesh as a reader of one change uses it: who to ask, nearest to the change first, and how. */
+interface WroteMesh {
+    peers: string[];
+    ask(peer: string, list: string, q: {
+        have?: Record<string, number>;
+        addrs?: string[];
+    }): Promise<WroteGiven | null>;
+}
+/** The part of a link to the servers a list uses. */
+type WroteLink = Pick<StorageServerLink, 'getEach' | 'putEach' | 'getBlob' | 'putBlob' | 'renewBlobs' | 'on' | 'keep' | 'cache'>;
 /** One person's list, read by anyone who has their two public keys, and written with their private ones. */
 declare class WroteList {
     private readonly link;
@@ -1287,8 +1310,38 @@ declare class WroteList {
     private base;
     /** Bytes of roots sent (for measuring). */
     sent: number;
-    constructor(link: StorageServerLink, pub: string, qpub: string);
+    constructor(link: WroteLink, pub: string, qpub: string);
     private where;
+    /** Roots of this writer's devices that were away from the servers, by `near`, the newest last. */
+    private readonly nears;
+    private readonly meshes;
+    private meshReads;
+    private meshDone;
+    /** Pages from the link (this page's own, its neighbours', the servers'), or from the peer asked now. */
+    private blobs;
+    private reader;
+    /** A root a peer gave: kept when it holds and is newer than the one had. */
+    private takeGiven;
+    /** Whether any root had so far proves it. */
+    private had;
+    /** Asks the mesh, the peer nearest the change first, until one's list proves it. */
+    private fromMesh;
+    /** What this node has of the list that is newer than `have`, for a peer that asks. */
+    give(have?: Record<string, unknown>): Promise<Omit<ServerRecord, 'wh'>[]>;
+    /** Whether this node has anything of it to give. */
+    get held(): boolean;
+    /** A page of this device's own list, as sealed. */
+    page(address: string): Uint8Array | undefined;
+    private record;
+    /** This device's own list of what the servers have not been seen to have: its pages, kept while it is used. */
+    private readonly ownPages;
+    private readonly nearId;
+    private nearPages;
+    private nearRoot;
+    private readonly nearHas;
+    private makingNear;
+    private nearMade;
+    private makeNear;
     /** Entries in the list as last read. */
     get seq(): number;
     get root(): WroteRoot | null;
@@ -1298,10 +1351,19 @@ declare class WroteList {
     refresh(): Promise<'ok' | 'none' | 'unreached'>;
     private readRoot;
     private entry;
-    /** Whether the list holds this entry (§20.6). v null: only that the slot was written at that time (§20.8). */
-    holds(k: string, v: string | null, at: number): Promise<Proof>;
+    /**
+     * Whether the list holds this entry (§20.6). v null: only that the slot was written at that time (§20.8).
+     * mesh: peers to ask too; `first` when the change came from them, else after the servers.
+     */
+    holds(k: string, v: string | null, at: number, mesh?: {
+        via: WroteMesh;
+        first: boolean;
+    }): Promise<Proof>;
+    private fromServers;
     /** Writes with these keys from now on (this person's own list). */
     own(keys: WroteKeys): this;
+    /** Whether everything given to add is in the list on the servers as last written. */
+    settled(): Promise<boolean>;
     /** Puts entries in the list; resolves true once a server has the root that holds them. */
     add(items: WroteItem[]): Promise<boolean>;
     /** Writes what waits, now; changes made during a write go together in the next one. */
@@ -1319,10 +1381,16 @@ declare class WroteList {
 declare class WroteBook {
     private readonly link;
     private static readonly books;
-    static of(link: StorageServerLink): WroteBook;
+    static of(link: WroteLink): WroteBook;
     private readonly lists;
     private readonly mine;
     private constructor();
+    /** The lists by their room (§20.2), for a peer that asks. */
+    private readonly byRoom;
+    private made;
+    list(room: string): WroteList | null;
+    /** A page a peer asks for by address, sealed. */
+    page(address: string): Promise<Uint8Array | null>;
     /** Someone's list, to read. */
     reader(pub: string, qpub: string): WroteList;
     /** One's own list, to write. */
@@ -1500,6 +1568,7 @@ type StorageUnsubscribe = () => void;
 type GossipMessageListener = (data: {
     message: {
         data: unknown;
+        sender?: string;
     };
     local: boolean;
     fromPeer?: string;
@@ -1650,16 +1719,29 @@ declare class PeerPigeonStorage {
     private verifiedSigner;
     /** A change's entry in its writer's list (§20.1). */
     private entryOf;
-    /** This person's own list, when they have post-quantum keys and there are servers. */
+    /** The lists read and written here: over the servers' link, or by the mesh alone. */
+    private book;
+    private readonly wroteAsks;
+    private readonly silent;
+    /** The peers a message came by: the neighbour that passed it on, then the peer it is from. */
+    private cameBy;
+    private isWroteAsk;
+    private isWroteAnswer;
+    private askWrote;
+    private meshOf;
+    private answerWrote;
+    /** Peers on the mesh that have this list, a few at most. */
+    private whoHas;
+    /** This person's own list, when they have post-quantum keys. */
     private ownList;
     private unlistedPk;
     /**
-     * Puts a change this node just signed in its person's list (§20.3), first on this device. Resolves true once
-     * a server has the list with it. In `transition` nobody waits for that.
+     * Puts a change this node just signed in its person's list (§20.3). Resolves once this device has it kept, and
+     * can give it to a peer that asks (§20.10); the list on the servers follows.
      */
     private listWritten;
     private asItem;
-    /** The list before the change goes out in `required` (§20.7), beside it otherwise. */
+    /** The change kept for its list before it goes out in `required` (§20.7), beside it otherwise. */
     private listFirst;
     /** What was written while no server could be reached, or in a visit that ended first, goes in the list now. */
     private listUnlisted;
@@ -1792,6 +1874,7 @@ declare class PeerPigeonStorage {
     private applyLocalUpsert;
     private applyLocalDelete;
     private handleGossipMessage;
+    /** from: the peers it came by on the mesh, the nearest first (none: from a server). */
     private applyRemoteMutation;
     private setupCrossTabSync;
     private teardownCrossTabSync;

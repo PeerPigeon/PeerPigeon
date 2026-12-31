@@ -1,8 +1,20 @@
 import { signMessage, verifyMessage } from 'unsea';
 import { subtle } from './subtle.js';
-import { clearText, ownedRoomOf, ownerText, sha256Hex, visitorOf, type ServerRecord, type StorageServerLink } from './storage-servers.js';
+import { clearText, ownedRoomOf, ownerText, sha256Hex, visitorOf, type ServerRecord, type StorageServerLink, MemoryBlobCache, fromB64, toB64 } from './storage-servers.js';
 import { PeerPigeonPages, type PagesRoom } from './pages.js';
-import { WroteBook, isWroteKeys, wroteHash, wroteRoomOf, wroteSlotKey, type Proof, type WroteItem, type WroteList } from './wrote.js';
+import { WroteBook, noServers, type WroteLink, type WroteMesh, isWroteKeys, wroteHash, wroteRoomOf, wroteSlotKey, type Proof, type WroteItem, type WroteList } from './wrote.js';
+
+/** How long a peer asked for a list (§20.10) is waited for, and how long one that did not answer is passed over. */
+const WROTE_ASK_MS = 2_500;
+const WROTE_SILENT_MS = 30_000;
+/** Peers that say they have a list: at most this many are asked, and the first is waited past by this much. */
+const WHO_PEERS = 4;
+const WHO_GRACE_MS = 400;
+const LIST_ID = /^[0-9a-f]{64}$/;
+type WroteAsk = { __ppType: 'pp-storage-wrote-req-v1'; req: string; actorId: string; origin: string; list: string; have?: Record<string, number>; addrs?: string[]; who?: 1 };
+type WroteAnswer = { __ppType: 'pp-storage-wrote-res-v1'; req: string; actorId: string; roots?: unknown[]; blobs?: Record<string, string>; holds?: boolean; from?: string };
+/** Lists of nodes with no link to storage servers, shared by the rooms on one mesh. */
+const meshOnly = new WeakMap<object, WroteLink>();
 
 /** Entries for this person's list not yet seen in it on the servers (§20.3): kept with the room's records. */
 const UNLISTED_SPACE = '__unlisted' as unknown as StorageSpace;
@@ -177,7 +189,7 @@ export type StorageEvents = {
 
 export type StorageUnsubscribe = () => void;
 
-type GossipMessageListener = (data: { message: { data: unknown }; local: boolean; fromPeer?: string }) => void;
+type GossipMessageListener = (data: { message: { data: unknown; sender?: string }; local: boolean; fromPeer?: string }) => void;
 type GossipDirectListener = (data: { message: { data: unknown; from?: string } }) => void;
 type GossipPeerListener = (data: { peerId: string }) => void;
 
@@ -1041,19 +1053,19 @@ export class PeerPigeonStorage {
   }
 
   /** The key that signed a change, if its signature holds (and an upsert's time is its record's); else null. */
-  private async verifiedSigner(mutation: StorageMutation): Promise<string | null> {
+  private async verifiedSigner(mutation: StorageMutation, from: string[] = []): Promise<string | null> {
     try {
       if (mutation.op === 'delete') {
         if (typeof mutation.signer !== 'string' || typeof mutation.sig !== 'string') return null;
         const existing = await this.requireDriver().get(this.makePk(mutation.space, mutation.key));
         const text = this.signedText('delete', { space: mutation.space, key: mutation.key, ownerId: existing?.ownerId ?? mutation.ownerId ?? null, value: null, version: 0, updatedAt: mutation.timestamp });
-        return (await verifyMessage(text, mutation.sig, mutation.signer)) && await this.provenEnough(mutation, text) ? mutation.signer : null;
+        return (await verifyMessage(text, mutation.sig, mutation.signer)) && await this.provenEnough(mutation, text, from) ? mutation.signer : null;
       }
       const r = mutation.record;
       if (!r || typeof r.signer !== 'string' || typeof r.sig !== 'string') return null;
       if (r.updatedAt !== mutation.timestamp || r.space !== mutation.space || r.key !== mutation.key) return null;
       const text = this.signedText('upsert', r);
-      return (await verifyMessage(text, r.sig, r.signer)) && await this.provenEnough(mutation, text) ? r.signer : null;
+      return (await verifyMessage(text, r.sig, r.signer)) && await this.provenEnough(mutation, text, from) ? r.signer : null;
     } catch {
       return null;
     }
@@ -1070,27 +1082,119 @@ export class PeerPigeonStorage {
     return { k, v: await wroteHash(`${seed}\n${text}`), at };
   }
 
-  /** This person's own list, when they have post-quantum keys and there are servers. */
+  /** The lists read and written here: over the servers' link, or by the mesh alone. */
+  private book(): WroteBook {
+    if (this.servers) return WroteBook.of(this.servers);
+    const on = this.gossip ?? this;
+    let link = meshOnly.get(on);
+    if (!link) meshOnly.set(on, (link = noServers(new MemoryBlobCache())));
+    return WroteBook.of(link);
+  }
+
+  // The mesh (§20.10)
+
+  private readonly wroteAsks = new Map<string, (a: WroteAnswer) => void>();
+  private readonly silent = new Map<string, number>();
+
+  /** The peers a message came by: the neighbour that passed it on, then the peer it is from. */
+  private cameBy(data: { message: { sender?: string }; fromPeer?: string }): string[] {
+    return [...new Set([data.fromPeer, data.message.sender])].filter((p): p is string => typeof p === 'string' && !!p && p !== this.peerId);
+  }
+
+  private isWroteAsk(v: unknown): v is WroteAsk {
+    const a = v as WroteAsk | null;
+    return a?.__ppType === 'pp-storage-wrote-req-v1' && typeof a.req === 'string' && a.req.length <= 128 && typeof a.origin === 'string' && !!a.origin && typeof a.list === 'string' && LIST_ID.test(a.list);
+  }
+  private isWroteAnswer(v: unknown): v is WroteAnswer {
+    const a = v as WroteAnswer | null;
+    return a?.__ppType === 'pp-storage-wrote-res-v1' && typeof a.req === 'string';
+  }
+
+  private askWrote(send: (envelope: SyncEnvelope) => boolean, q: Omit<WroteAsk, '__ppType' | 'req' | 'actorId' | 'origin'>, enough: (a: WroteAnswer) => boolean = () => true): Promise<WroteAnswer | null> {
+    const req = `${this.makeMutationId(this.userId)}-wrote`;
+    return new Promise((resolve) => {
+      const done = (a: WroteAnswer | null) => { clearTimeout(timer); this.wroteAsks.delete(req); resolve(a); };
+      let timer = setTimeout(() => done(null), WROTE_ASK_MS), first = true;
+      this.wroteAsks.set(req, (a) => {
+        if (enough(a)) return done(a);
+        if (first) { first = false; clearTimeout(timer); timer = setTimeout(() => done(a), WHO_GRACE_MS); }
+      });
+      this.syncEnvelope({ __ppType: 'pp-storage-wrote-req-v1', req, actorId: this.userId, origin: this.peerId, ...q } as unknown as StorageSyncPayload)
+        .then((e) => { if (!send(e)) done(null); }).catch(() => done(null));
+    });
+  }
+
+  private meshOf(peers: string[]): WroteMesh | null {
+    if (!peers.length || !this.gossip?.sendDirect || !this.peerId) return null;
+    return {
+      peers,
+      ask: async (peer, list, q) => {
+        if ((this.silent.get(peer) ?? 0) > Date.now()) return null;
+        let sent = false;
+        const a = await this.askWrote((e) => (sent = this.gossip!.sendDirect!(peer, e) !== null), { list, ...q });
+        if (!a) {
+          if (sent) { this.silent.set(peer, Date.now() + WROTE_SILENT_MS); if (this.silent.size > 500) this.silent.delete(this.silent.keys().next().value as string); }
+          return null;
+        }
+        const blobs: Record<string, Uint8Array> = {};
+        for (const [address, d] of Object.entries(a.blobs ?? {}).slice(0, 4)) if (typeof d === 'string') { try { blobs[address] = fromB64(d); } catch { /* not base64 */ } }
+        return { roots: Array.isArray(a.roots) ? a.roots : [], blobs };
+      },
+    };
+  }
+
+  private async answerWrote(ask: WroteAsk): Promise<void> {
+    if (ask.origin === this.peerId || !this.gossip?.sendDirect) return;
+    void this.ownList(); // so it is found, also before this visit's first write
+    if (isWroteKeys(this.signingKeys) && ask.list === await wroteRoomOf(this.signingKeys.pub, this.signingKeys.qpub)) await this.listUnlisted(false);
+    const list = this.book().list(ask.list);
+    const answer: WroteAnswer = { __ppType: 'pp-storage-wrote-res-v1', req: ask.req, actorId: this.userId, from: this.peerId };
+    if (ask.who) {
+      if (!list?.held) return;
+      answer.holds = true;
+    } else if (Array.isArray(ask.addrs)) {
+      answer.blobs = {};
+      for (const address of ask.addrs.slice(0, 4)) {
+        const sealed = typeof address === 'string' && LIST_ID.test(address) ? await this.book().page(address) : null;
+        if (sealed) answer.blobs[address] = toB64(sealed);
+      }
+    } else answer.roots = await list?.give(ask.have && typeof ask.have === 'object' ? ask.have : {}) ?? [];
+    this.gossip.sendDirect(ask.origin, await this.syncEnvelope(answer as unknown as StorageSyncPayload));
+  }
+
+  /** Peers on the mesh that have this list, a few at most. */
+  private async whoHas(list: string): Promise<string[]> {
+    if (!this.gossip || !this.peerId) return [];
+    // Several devices of the writer can each have a part (§20.10): those that answer soon after the first count too.
+    const peers = new Set<string>();
+    await this.askWrote((e) => { this.gossip!.broadcast(e); return true; }, { list, who: 1 }, (a) => {
+      if (a.holds && typeof a.from === 'string' && a.from) peers.add(a.from);
+      return peers.size >= WHO_PEERS;
+    });
+    return [...peers];
+  }
+
+  /** This person's own list, when they have post-quantum keys. */
   private ownList(): WroteList | null {
-    return this.servers && isWroteKeys(this.signingKeys) ? WroteBook.of(this.servers).writer(this.signingKeys) : null;
+    return isWroteKeys(this.signingKeys) ? this.book().writer(this.signingKeys) : null;
   }
 
   private unlistedPk(pub: string, k: string): string { return `__unlisted:${pub}:${k}`; }
 
   /**
-   * Puts a change this node just signed in its person's list (§20.3), first on this device. Resolves true once
-   * a server has the list with it. In `transition` nobody waits for that.
+   * Puts a change this node just signed in its person's list (§20.3). Resolves once this device has it kept, and
+   * can give it to a peer that asks (§20.10); the list on the servers follows.
    */
-  private async listWritten(mutation: StorageMutation): Promise<boolean> {
+  private async listWritten(mutation: StorageMutation): Promise<void> {
     const keys = this.signingKeys;
-    if (!isWroteKeys(keys) || mutation.space === 'private') return false;
+    if (!isWroteKeys(keys) || mutation.space === 'private') return;
     const text = mutation.op === 'delete'
       ? this.signedText('delete', { space: mutation.space, key: mutation.key, ownerId: mutation.ownerId ?? null, value: null, version: 0, updatedAt: mutation.timestamp })
       : this.signedText('upsert', mutation.record!);
     const item = await this.entryOf(mutation.space, mutation.key, text, mutation.timestamp);
     const row: UnlistedRow = { pk: this.unlistedPk(keys.pub, item.k), space: UNLISTED_SPACE, key: item.k, v: item.v, at: item.at, pub: keys.pub, qpub: keys.qpub };
     await this.requireDriver().put(row as unknown as PersistedRecord);
-    return await this.ownList()?.add([this.asItem(row)]) ?? false;
+    void this.ownList()?.add([this.asItem(row)]).catch(() => {});
   }
 
   private asItem(row: UnlistedRow): WroteItem {
@@ -1102,19 +1206,21 @@ export class PeerPigeonStorage {
     } };
   }
 
-  /** The list before the change goes out in `required` (§20.7), beside it otherwise. */
+  /** The change kept for its list before it goes out in `required` (§20.7), beside it otherwise. */
   private async listFirst(mutation: StorageMutation): Promise<void> {
-    const listed = this.listWritten(mutation).catch(() => false);
+    const listed = this.listWritten(mutation).catch(() => {});
     if (this.required) await listed;
   }
 
   /** What was written while no server could be reached, or in a visit that ended first, goes in the list now. */
-  private async listUnlisted(): Promise<void> {
+  private async listUnlisted(wait = true): Promise<void> {
     const list = this.ownList();
     if (!list) return;
     const rows = (await this.requireDriver().listBySpace(UNLISTED_SPACE)) as unknown as UnlistedRow[];
     const mine = rows.filter((r) => r.pub === list.pub && r.qpub === list.qpub);
-    if (mine.length) await list.add(mine.map((r) => this.asItem(r)));
+    if (!mine.length) return;
+    const added = list.add(mine.map((r) => this.asItem(r)));
+    if (wait) await added; else void added.catch(() => {});
   }
 
   /** Whether what this node signed here before it kept a list is put in it: its own records, as this device keeps them. */
@@ -1130,19 +1236,29 @@ export class PeerPigeonStorage {
     return items.length && await list.add(items) ? items.length : 0;
   }
 
-  private async prove(signer: string, space: StorageSpace, key: string, text: string, at: number): Promise<Proof> {
-    if (!this.servers) return 'unknown';
+  private async prove(signer: string, space: StorageSpace, key: string, text: string, at: number, from: string[] = [], ask = false): Promise<Proof> {
     const own = this.signingKeys?.pub === signer ? this.signingKeys.qpub : undefined;
     const qpub = own ?? await Promise.resolve(this.qpubOption?.(signer)).catch(() => null);
     if (typeof qpub !== 'string' || !qpub) return 'unknown';
     const { k, v } = await this.entryOf(space, key, text, at);
-    return WroteBook.of(this.servers).reader(signer, qpub).holds(k, v, at);
+    const list = this.book().reader(signer, qpub);
+    const by = (peers: string[]) => { const via = this.meshOf(peers); return via ? { via, first: true } : undefined; };
+    // It came by the mesh: those it came by first (§20.10).
+    if (from.length) return list.holds(k, v, at, by(from));
+    // Asked by the app: the servers when there are any, else, and then, whoever on the mesh has the list.
+    const up = this.serversUp();
+    const said = up ? await list.holds(k, v, at) : 'unknown';
+    if (said === 'proven' || !ask) return up ? said : list.holds(k, v, at);
+    const mesh = by(await this.whoHas(await wroteRoomOf(signer, qpub)));
+    if (!mesh) return up ? said : list.holds(k, v, at);
+    const near = await list.holds(k, v, at, mesh);
+    return near === 'proven' || !up ? near : said;
   }
 
   /** §20.7: in `required`, a change its writer's list does not prove counts as one with a bad signature. */
-  private async provenEnough(m: StorageMutation, text: string): Promise<boolean> {
+  private async provenEnough(m: StorageMutation, text: string, from: string[]): Promise<boolean> {
     if (!this.required) return true;
-    return (await this.prove((m.op === 'delete' ? m.signer : m.record?.signer)!, m.space, m.key, text, m.timestamp)) === 'proven';
+    return (await this.prove((m.op === 'delete' ? m.signer : m.record?.signer)!, m.space, m.key, text, m.timestamp, from)) === 'proven';
   }
 
   /**
@@ -1156,7 +1272,7 @@ export class PeerPigeonStorage {
     if (!r?.signer || !r.sig) return 'unknown';
     const text = this.signedText('upsert', r);
     if (!(await verifyMessage(text, r.sig, r.signer).catch(() => false))) return 'unproven';
-    return this.prove(r.signer, space, k, text, r.updatedAt);
+    return this.prove(r.signer, space, k, text, r.updatedAt, [], true);
   }
 
   // ---------------------------------------------------------------- servers
@@ -1357,6 +1473,8 @@ export class PeerPigeonStorage {
         rec.owner = this.signingKeys.pub;
         rec.osig = await signMessage(await ownerText(rec), this.signingKeys.priv);
       }
+      // §20.7: the list on the servers has it first, so whoever reads it there finds it proven.
+      if (this.required && isWroteKeys(this.signingKeys) && !(await this.ownList()!.settled())) return 0;
       // §20.8: what may replace it is only what this person's list proves.
       if (this.required && rec.owner && isWroteKeys(this.signingKeys)) rec.wl = await wroteRoomOf(this.signingKeys.pub, this.signingKeys.qpub);
       return await this.servers.put(rec, write);
@@ -1875,7 +1993,7 @@ export class PeerPigeonStorage {
     return mutation;
   }
 
-  private async handleGossipMessage(data: { message: { data: unknown }; local: boolean; fromPeer?: string }): Promise<void> {
+  private async handleGossipMessage(data: { message: { data: unknown; sender?: string }; local: boolean; fromPeer?: string }): Promise<void> {
     if (data.local) return;
     const payload = data.message?.data;
     if (!this.isSyncEnvelope(payload)) return;
@@ -1894,9 +2012,12 @@ export class PeerPigeonStorage {
 
       // Treat every arrived mutation as a candidate update and resolve conflicts
       // at apply-time (newer version/timestamp wins).
-      await this.applyRemoteMutation(decrypted);
+      await this.applyRemoteMutation(decrypted, this.cameBy(data));
       return;
     }
+
+    if (this.isWroteAsk(decrypted)) { await this.answerWrote(decrypted); return; }
+    if (this.isWroteAnswer(decrypted)) { this.wroteAsks.get(decrypted.req)?.(decrypted); return; }
 
     if (this.isStorageDigest(decrypted)) {
       await this.handleDigest(decrypted, data.fromPeer);
@@ -1915,16 +2036,17 @@ export class PeerPigeonStorage {
     }
 
     if (this.isStorageRetrieveResponse(decrypted)) {
-      await this.handleRetrieveResponse(decrypted);
+      await this.handleRetrieveResponse(decrypted, this.cameBy(data));
     }
   }
 
-  private async applyRemoteMutation(mutation: StorageMutation): Promise<boolean> {
+  /** from: the peers it came by on the mesh, the nearest first (none: from a server). */
+  private async applyRemoteMutation(mutation: StorageMutation, from: string[] = []): Promise<boolean> {
     const driver = this.requireDriver();
     const pk = this.makePk(mutation.space, mutation.key);
     // A signed node takes only signed changes, and the signer is who made one.
     if (this.signingKeys || this.required) {
-      const signer = await this.verifiedSigner(mutation);
+      const signer = await this.verifiedSigner(mutation, from);
       if (!signer) return false;
       mutation = { ...mutation, actorId: signer };
     }
@@ -2263,7 +2385,7 @@ export class PeerPigeonStorage {
     await this.broadcastSyncPayload(response);
   }
 
-  private async handleRetrieveResponse(response: StorageRetrieveResponse): Promise<void> {
+  private async handleRetrieveResponse(response: StorageRetrieveResponse, from: string[] = []): Promise<void> {
     const pending = this.pendingRetrieveRequests.get(response.reqId) ?? null;
     if (pending) {
       this.pendingRetrieveRequests.delete(response.reqId);
@@ -2293,7 +2415,7 @@ export class PeerPigeonStorage {
         timestamp: typeof response.record.updatedAt === 'number' ? response.record.updatedAt : response.timestamp,
         record: response.record,
       };
-      await this.applyRemoteMutation(mutation);
+      await this.applyRemoteMutation(mutation, from);
     }
 
     if (pending) {

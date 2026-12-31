@@ -148,13 +148,13 @@ export async function openBlob(hash: string, sealed: Uint8Array): Promise<Uint8A
   }
 }
 
-function toB64(bytes: Uint8Array): string {
+export function toB64(bytes: Uint8Array): string {
   let s = '';
   for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
   return btoa(s);
 }
 
-function fromB64(text: string): Uint8Array {
+export function fromB64(text: string): Uint8Array {
   const s = atob(text);
   const out = new Uint8Array(s.length);
   for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
@@ -1238,6 +1238,12 @@ export interface StorageServerOptions {
    */
   pageDays?: number;
   /**
+   * 'required': a record saved with its writer's list named (`wl`) is replaced only by one that list proves (spec
+   * §20.8). Only where every writer's app is `required` too. 'transition' (the default): nothing is refused for it,
+   * so apps can go back to an earlier version and still write over their records.
+   */
+  proofs?: 'transition' | 'required';
+  /**
    * The signing key of the account that runs this server (a PigeonIdP account's `pub`), or a function
    * giving it. Anyone can ask a server who its owner is; only the owner gets its stats.
    */
@@ -1317,6 +1323,7 @@ export class StorageServer {
     private readonly options: StorageServerOptions = {},
   ) {
     const kept = new Set<string>();
+    this.required = options.proofs === 'required';
     this.history = new RoomStats(options.roomStats);
     this.revoked = options.revoked ?? { has: (m) => kept.has(m), set: (m, r) => { if (r) kept.add(m); else kept.delete(m); } };
     node.on('message', (m) => { if (m.kind === 'direct' && m.fromPeerId) void this.onMessage(m.fromPeerId, m.data).catch(() => {}); });
@@ -1500,7 +1507,7 @@ export class StorageServer {
   /** Takes a record if it is new or newer, and its write token (or hash) is the slot's. */
   private async take(rec: ServerRecord, handedOver = false): Promise<{ ok: boolean; why?: string }> {
     // Its writer's list first (§20.8): that can ask other servers, and nobody's write to the slot waits for it.
-    if (rec.wl !== undefined) {
+    if (this.required && rec.wl !== undefined) {
       const why = await this.unproven(rec);
       if (why) return { ok: false, why };
     }
@@ -1519,7 +1526,7 @@ export class StorageServer {
     if (!(await ownerSigned(rec))) return { ok: false, why: 'bad-signature' };
     // An owned room takes only its owner's records (signed: checked just above).
     if (rec.room.startsWith('o') && (typeof rec.owner !== 'string' || (await ownedRoomOf(rec.owner)) !== rec.room)) return { ok: false, why: 'not-owner' };
-    if (have?.wl !== undefined && have.wl !== rec.wl) return { ok: false, why: 'not-proven' };
+    if (this.required && have?.wl !== undefined && have.wl !== rec.wl) return { ok: false, why: 'not-proven' };
     if (have) {
       if (have.wh !== rec.wh) return { ok: false, why: 'not-yours' };
       // A user record's owner is whoever wrote it first; only that key replaces it.
@@ -1545,7 +1552,7 @@ export class StorageServer {
     const tag = await wroteTag();
     if (rec.tag !== tag && have?.tag !== tag) return null;
     const root = await wroteRootOf(rec);
-    if (!root) return { ok: false, why: 'bad-signature' };
+    if (!root || root.near) return { ok: false, why: 'bad-signature' };
     if (have && have.tag === tag && await wroteRootOf(have)) {
       if (have.at === rec.at && JSON.stringify(have.blob) === JSON.stringify(rec.blob)) return { ok: true };
       if (!handedOver && root.prev < have.at) return { ok: false, why: 'behind' };
@@ -1581,6 +1588,7 @@ export class StorageServer {
     };
     return (this.reads = link);
   }
+  private readonly required: boolean;
   private reads: StorageServerLink | null = null;
   private readonly writers = new Map<string, WroteList>();
 
@@ -1594,7 +1602,7 @@ export class StorageServer {
       const { answers } = await this.asReader().getEach(rec.wl, await wroteSlotOf(rec.wl));
       for (const a of answers) {
         const root = await wroteRootOf(a);
-        if (root) { list = new WroteList(this.asReader(), root.pub, root.qpub); break; }
+        if (root && !root.near) { list = new WroteList(this.asReader(), root.pub, root.qpub); break; }
       }
       if (!list) return 'later';
       this.writers.set(rec.wl, list);

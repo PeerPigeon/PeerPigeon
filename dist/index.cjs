@@ -4266,7 +4266,7 @@ var wroteSlotOf = (room) => hexOf(`pp-wrote-root-v1:${room}`);
 var tag = null;
 var wroteTag = () => tag ?? (tag = hexOf("pp-wrote-tag-v1").then((h) => h.slice(0, 16)));
 var wroteSlotKey = (room, slot) => wroteHash(`pp-wrote-slot-v1:${room}:${slot}`);
-var wroteText = (r) => JSON.stringify([WROTE, r.pub, r.qpub, r.seq, r.prev, r.root]);
+var wroteText = (r) => JSON.stringify([WROTE, r.pub, r.qpub, r.seq, r.prev, r.near, r.root]);
 function isWroteKeys(k) {
   const v = k;
   return !!v && [v.pub, v.priv, v.qpub, v.qpriv].every((x) => typeof x === "string" && x.length > 0);
@@ -4274,7 +4274,8 @@ function isWroteKeys(k) {
 async function wroteRootOf(rec) {
   try {
     const r = rec?.blob;
-    if (!rec || !r || r.pp !== WROTE || typeof r.pub !== "string" || typeof r.qpub !== "string" || !r.pub || !r.qpub || typeof r.qsig !== "string") return null;
+    if (!rec || !r || r.pp !== WROTE || typeof r.pub !== "string" || typeof r.qpub !== "string" || !r.pub || !r.qpub || typeof r.qsig !== "string" || typeof r.near !== "string") return null;
+    if (r.near && (!/^[0-9a-f]{16}$/.test(r.near) || r.prev !== 0)) return null;
     if (!Number.isSafeInteger(r.seq) || !Number.isSafeInteger(r.prev) || r.prev < 0 || r.seq <= r.prev || rec.at !== r.seq) return null;
     if (rec.tag !== await wroteTag() || rec.room !== await wroteRoomOf(r.pub, r.qpub) || rec.slot !== await wroteSlotOf(rec.room)) return null;
     if (!r.qsig.startsWith("pq1.")) return null;
@@ -4283,6 +4284,36 @@ async function wroteRootOf(rec) {
     return null;
   }
 }
+function noServers(cache) {
+  return {
+    cache,
+    on: () => () => {
+    },
+    keep: () => {
+    },
+    renewBlobs: async () => {
+    },
+    putBlob: async () => 0,
+    getEach: async () => ({ asked: 0, answers: [] }),
+    putEach: async () => [],
+    getBlob: async (hash) => {
+      const s = await cache.get(await blobAddress(hash)).catch(() => null);
+      return s ? openBlob(hash, s) : null;
+    }
+  };
+}
+function firstOf(asks) {
+  return new Promise((resolve) => {
+    let open = asks.length;
+    if (!open) resolve(null);
+    for (const a of asks) void a.catch(() => null).then((v) => {
+      if (v !== null) resolve(v);
+      else if (--open === 0) resolve(null);
+    });
+  });
+}
+var MAX_NEAR = 4;
+var READING_MS = 1500;
 var WroteList = class {
   constructor(link, pub, qpub) {
     this.link = link;
@@ -4305,14 +4336,155 @@ var WroteList = class {
     this.base = 0;
     /** Bytes of roots sent (for measuring). */
     this.sent = 0;
+    // ---------------------------------------------------------------- the mesh (§20.10)
+    /** Roots of this writer's devices that were away from the servers, by `near`, the newest last. */
+    this.nears = /* @__PURE__ */ new Map();
+    this.meshes = /* @__PURE__ */ new Set();
+    this.meshReads = 0;
+    this.meshDone = [];
+    /** This device's own list of what the servers have not been seen to have: its pages, kept while it is used. */
+    this.ownPages = /* @__PURE__ */ new Map();
+    this.nearId = [...globalThis.crypto.getRandomValues(new Uint8Array(8))].map((x) => x.toString(16).padStart(2, "0")).join("");
+    this.nearPages = null;
+    this.nearRoot = null;
+    this.nearHas = /* @__PURE__ */ new Map();
+    this.makingNear = Promise.resolve();
+    this.nearMade = 0;
     const room = {
       get: async () => this.current ? { value: { v: 1, enc: false, root: this.current.root } } : null,
       put: async (_space, _key, value) => this.putRoot(value.root)
     };
-    this.pages = new PeerPigeonPages(room, link, { name: `peerpigeon-wrote:${pub}`, search: false, pageBytes: PAGE_BYTES, lease: true });
+    this.pages = new PeerPigeonPages(room, this.blobs(), { name: `peerpigeon-wrote:${pub}`, search: false, pageBytes: PAGE_BYTES, lease: true });
   }
   where() {
     return this.place ?? (this.place = wroteRoomOf(this.pub, this.qpub).then(async (room) => ({ room, slot: await wroteSlotOf(room) })));
+  }
+  /** Pages from the link (this page's own, its neighbours', the servers'), or from the peer asked now. */
+  blobs() {
+    return {
+      putBlob: (b, o) => this.link.putBlob(b, o),
+      renewBlobs: (h) => this.link.renewBlobs(h),
+      getBlob: async (hash) => {
+        const address = await blobAddress(hash), list = (await this.where()).room;
+        return firstOf([
+          this.link.getBlob(hash),
+          ...[...this.meshes].map(async ({ mesh, peer }) => {
+            const sealed = (await mesh.ask(peer, list, { addrs: [address] }))?.blobs?.[address];
+            const bytes = sealed ? await openBlob(hash, sealed) : null;
+            if (bytes) void this.link.cache.put(address, sealed).catch(() => {
+            });
+            return bytes;
+          })
+        ]);
+      }
+    };
+  }
+  reader(root) {
+    return new PeerPigeonPages({ get: async () => ({ value: { v: 1, enc: false, root: root.root } }), put: async () => {
+    } }, this.blobs(), { name: `peerpigeon-wrote:${this.pub}`, search: false, pageBytes: PAGE_BYTES });
+  }
+  /** A root a peer gave: kept when it holds and is newer than the one had. */
+  async takeGiven(rec) {
+    const r = await wroteRootOf(rec);
+    if (!r || r.pub !== this.pub || r.qpub !== this.qpub) return;
+    if (!r.near) {
+      await this.take(r);
+      return;
+    }
+    if ((this.nears.get(r.near)?.root.seq ?? -1) >= r.seq) return;
+    const { room, slot, tag: tag2, at, blob } = rec;
+    this.nears.delete(r.near);
+    this.nears.set(r.near, { rec: { room, slot, tag: tag2, at, blob }, root: r, pages: await this.reader(r).load() });
+    while (this.nears.size > MAX_NEAR) this.nears.delete(this.nears.keys().next().value);
+  }
+  /** Whether any root had so far proves it. */
+  async had(ok, k) {
+    if (this.current && ok(await this.entry(k).catch(() => void 0))) return true;
+    for (const { pages } of [...this.nears.values()].reverse()) if (ok(await this.entry(k, pages).catch(() => void 0))) return true;
+    return false;
+  }
+  /** Asks the mesh, the peer nearest the change first, until one's list proves it. */
+  async fromMesh(mesh, ok, k) {
+    const list = (await this.where()).room;
+    this.meshReads++;
+    try {
+      for (const peer of mesh.peers) {
+        const have = { ...this.current ? { "": this.current.seq } : {} };
+        for (const [near, n] of this.nears) have[near] = n.root.seq;
+        const given = await mesh.ask(peer, list, { have }).catch(() => null);
+        if (!given) continue;
+        for (const rec of (given.roots ?? []).slice(0, MAX_NEAR + 1)) await this.takeGiven(rec);
+        const at = { mesh, peer };
+        this.meshes.add(at);
+        try {
+          if (await this.had(ok, k)) return true;
+        } finally {
+          this.meshes.delete(at);
+        }
+      }
+      return false;
+    } finally {
+      if (--this.meshReads === 0) for (const done of this.meshDone.splice(0)) done();
+    }
+  }
+  /** What this node has of the list that is newer than `have`, for a peer that asks. */
+  async give(have = {}) {
+    if (this.meshReads) await Promise.race([new Promise((r) => this.meshDone.push(r)), new Promise((r) => setTimeout(r, READING_MS))]);
+    if (this.keys) await this.makeNear();
+    const newer = (near, seq) => !(typeof have[near] === "number" && have[near] >= seq);
+    const out = [];
+    if (this.current && newer("", this.current.seq)) out.push(await this.record(this.current));
+    for (const n of this.nears.values()) if (newer(n.root.near, n.root.seq)) out.push(n.rec);
+    return out;
+  }
+  /** Whether this node has anything of it to give. */
+  get held() {
+    return !!this.current || this.nears.size > 0 || this.waiting.size > 0;
+  }
+  /** A page of this device's own list, as sealed. */
+  page(address) {
+    return this.ownPages.get(address);
+  }
+  async record(root) {
+    const { room, slot } = await this.where();
+    return { room, slot, tag: await wroteTag(), at: root.seq, blob: root };
+  }
+  makeNear() {
+    return this.makingNear = this.makingNear.catch(() => {
+    }).then(async () => {
+      const keys = this.keys;
+      const items = [...this.waiting.values()].filter((i) => this.nearHas.get(i.k)?.v !== i.v);
+      if (!keys || !items.length) return;
+      this.nearPages ?? (this.nearPages = new PeerPigeonPages({
+        get: async () => this.nearRoot ? { value: { v: 1, enc: false, root: this.nearRoot } } : null,
+        put: async (_s, _k, value) => {
+          this.nearRoot = value.root;
+        }
+      }, {
+        putBlob: async (bytes) => {
+          const { address, sealed } = await sealBlob(bytes);
+          this.ownPages.set(address, sealed);
+          return 1;
+        },
+        getBlob: async (hash) => {
+          const s = this.ownPages.get(await blobAddress(hash));
+          return s ? openBlob(hash, s) : null;
+        },
+        // Told every page still used: the others go.
+        renewBlobs: async (hashes) => {
+          const used = new Set(await Promise.all(hashes.map(blobAddress)));
+          for (const a of [...this.ownPages.keys()]) if (!used.has(a)) this.ownPages.delete(a);
+        }
+      }, { name: `peerpigeon-wrote:${this.pub}`, search: false, pageBytes: PAGE_BYTES }));
+      await this.nearPages.setMany(items.map((i) => [i.k, [i.v, i.at]]));
+      for (const i of items) this.nearHas.set(i.k, i);
+      if (++this.nearMade % 32 === 0) await this.nearPages.renew();
+      const seq = Math.max(Date.now(), (this.nears.get(this.nearId)?.root.seq ?? 0) + 1);
+      const bare = { pp: WROTE, pub: this.pub, qpub: this.qpub, seq, prev: 0, near: this.nearId, root: structuredClone(this.nearRoot) };
+      const root = { ...bare, qsig: await (0, import_unsea2.signMessage)(wroteText(bare), keys) };
+      this.nears.delete(this.nearId);
+      this.nears.set(this.nearId, { rec: await this.record(root), root, pages: this.nearPages });
+    });
   }
   /** Entries in the list as last read. */
   get seq() {
@@ -4348,7 +4520,9 @@ var WroteList = class {
     let best = null;
     for (const rec of answers.filter((r) => !!r).sort((a, b) => b.at - a.at)) {
       if (this.current && rec.at <= this.current.seq) break;
-      if (best = await wroteRootOf(rec)) break;
+      best = await wroteRootOf(rec);
+      if (best && !best.near) break;
+      best = null;
     }
     if (best) await this.take(best);
     if (this.current && answers.length) {
@@ -4358,15 +4532,26 @@ var WroteList = class {
     if (!answers.length) return "unreached";
     return answers.length === asked ? "none" : "unreached";
   }
-  async entry(k) {
-    const e = await this.pages.get(k);
+  async entry(k, pages = this.pages) {
+    const e = await pages.get(k);
     return Array.isArray(e) && typeof e[0] === "string" && typeof e[1] === "number" ? e : void 0;
   }
-  /** Whether the list holds this entry (§20.6). v null: only that the slot was written at that time (§20.8). */
-  async holds(k, v, at) {
+  /**
+   * Whether the list holds this entry (§20.6). v null: only that the slot was written at that time (§20.8).
+   * mesh: peers to ask too; `first` when the change came from them, else after the servers.
+   */
+  async holds(k, v, at, mesh) {
     const ok = (e) => !!e && e[1] === at && (v === null || e[0] === v);
+    if (this.keys) await this.makeNear().catch(() => {
+    });
+    if (await this.had(ok, k)) return "proven";
+    if (mesh?.first && await this.fromMesh(mesh.via, ok, k)) return "proven";
+    const said = await this.fromServers(k, ok, at);
+    if (said !== "proven" && mesh && !mesh.first && await this.fromMesh(mesh.via, ok, k)) return "proven";
+    return said;
+  }
+  async fromServers(k, ok, at) {
     try {
-      if (this.current && ok(await this.entry(k))) return "proven";
       if (this.current && Date.now() - this.readAt < FRESH_MS && this.current.seq > at + FRESH_MS) return "unproven";
       const before = this.seq;
       const now3 = await this.refresh();
@@ -4386,7 +4571,7 @@ var WroteList = class {
         if (event.type === "servers" && event.room === room && event.servers.length && (this.waiting.size || !this.renewedAt)) void this.flush();
         if (event.type === "changed" && event.rec.room === room && event.rec.at > this.seq) {
           void wroteRootOf(event.rec).then(async (r) => {
-            if (r && await this.take(r) && this.waiting.size) await this.flush();
+            if (r && !r.near && await this.take(r) && this.waiting.size) await this.flush();
           }).catch(() => {
           });
         }
@@ -4394,6 +4579,10 @@ var WroteList = class {
       this.link.keep(room);
     });
     return this;
+  }
+  /** Whether everything given to add is in the list on the servers as last written. */
+  async settled() {
+    return !this.waiting.size || await this.flush();
   }
   /** Puts entries in the list; resolves true once a server has the root that holds them. */
   add(items) {
@@ -4454,7 +4643,7 @@ var WroteList = class {
     const prev = this.seq;
     if (prev !== this.base) throw new Error("A newer list came meanwhile");
     const seq = Math.max(Date.now(), prev + 1);
-    const bare = { pp: WROTE, pub: this.pub, qpub: this.qpub, seq, prev, root };
+    const bare = { pp: WROTE, pub: this.pub, qpub: this.qpub, seq, prev, near: "", root };
     const signed = { ...bare, qsig: await (0, import_unsea2.signMessage)(wroteText(bare), keys) };
     const rec = { room, slot, tag: await wroteTag(), at: seq, blob: signed };
     this.sent += JSON.stringify(rec).length;
@@ -4484,21 +4673,44 @@ var _WroteBook = class _WroteBook {
     this.link = link;
     this.lists = /* @__PURE__ */ new Map();
     this.mine = /* @__PURE__ */ new Map();
+    /** The lists by their room (§20.2), for a peer that asks. */
+    this.byRoom = /* @__PURE__ */ new Map();
   }
   static of(link) {
     let b = this.books.get(link);
     if (!b) this.books.set(link, b = new _WroteBook(link));
     return b;
   }
+  made(list) {
+    void wroteRoomOf(list.pub, list.qpub).then((room) => {
+      this.byRoom.set(room, list);
+    });
+    return list;
+  }
+  list(room) {
+    return this.byRoom.get(room) ?? null;
+  }
+  /** A page a peer asks for by address, sealed. */
+  async page(address) {
+    for (const l of this.mine.values()) {
+      const p = l.page(address);
+      if (p) return p;
+    }
+    return await this.link.cache.get(address).catch(() => null);
+  }
   /** Someone's list, to read. */
   reader(pub, qpub) {
     const id = `${pub}:${qpub}`;
     const own = this.mine.get(id);
     if (own) return own;
-    const l = this.lists.get(id) ?? new WroteList(this.link, pub, qpub);
+    const l = this.lists.get(id) ?? this.made(new WroteList(this.link, pub, qpub));
     this.lists.delete(id);
     this.lists.set(id, l);
-    if (this.lists.size > MAX_READERS) this.lists.delete(this.lists.keys().next().value);
+    if (this.lists.size > MAX_READERS) {
+      const old = this.lists.keys().next().value, gone = this.lists.get(old);
+      this.lists.delete(old);
+      for (const [room, kept] of this.byRoom) if (kept === gone) this.byRoom.delete(room);
+    }
     return l;
   }
   /** One's own list, to write. */
@@ -4506,7 +4718,7 @@ var _WroteBook = class _WroteBook {
     const id = `${keys.pub}:${keys.qpub}`;
     let l = this.mine.get(id);
     if (!l) {
-      l = this.lists.get(id) ?? new WroteList(this.link, keys.pub, keys.qpub);
+      l = this.lists.get(id) ?? this.made(new WroteList(this.link, keys.pub, keys.qpub));
       this.lists.delete(id);
       this.mine.set(id, l);
     }
@@ -5629,6 +5841,7 @@ var StorageServer = class {
     /** Copies waiting for the receiving server's answer ('back'), by req. */
     this.copies = /* @__PURE__ */ new Map();
     const kept = /* @__PURE__ */ new Set();
+    this.required = options.proofs === "required";
     this.history = new RoomStats(options.roomStats);
     this.revoked = options.revoked ?? { has: (m) => kept.has(m), set: (m, r) => {
       if (r) kept.add(m);
@@ -5813,7 +6026,7 @@ var StorageServer = class {
   }
   /** Takes a record if it is new or newer, and its write token (or hash) is the slot's. */
   async take(rec, handedOver = false) {
-    if (rec.wl !== void 0) {
+    if (this.required && rec.wl !== void 0) {
       const why = await this.unproven(rec);
       if (why) return { ok: false, why };
     }
@@ -5833,7 +6046,7 @@ var StorageServer = class {
     if (asRoot) return asRoot;
     if (!await ownerSigned(rec)) return { ok: false, why: "bad-signature" };
     if (rec.room.startsWith("o") && (typeof rec.owner !== "string" || await ownedRoomOf(rec.owner) !== rec.room)) return { ok: false, why: "not-owner" };
-    if (have?.wl !== void 0 && have.wl !== rec.wl) return { ok: false, why: "not-proven" };
+    if (this.required && have?.wl !== void 0 && have.wl !== rec.wl) return { ok: false, why: "not-proven" };
     if (have) {
       if (have.wh !== rec.wh) return { ok: false, why: "not-yours" };
       if (have.owner !== void 0 && have.owner !== rec.owner) return { ok: false, why: "not-owner" };
@@ -5858,7 +6071,7 @@ var StorageServer = class {
     const tag2 = await wroteTag();
     if (rec.tag !== tag2 && have?.tag !== tag2) return null;
     const root = await wroteRootOf(rec);
-    if (!root) return { ok: false, why: "bad-signature" };
+    if (!root || root.near) return { ok: false, why: "bad-signature" };
     if (have && have.tag === tag2 && await wroteRootOf(have)) {
       if (have.at === rec.at && JSON.stringify(have.blob) === JSON.stringify(rec.blob)) return { ok: true };
       if (!handedOver && root.prev < have.at) return { ok: false, why: "behind" };
@@ -5907,7 +6120,7 @@ var StorageServer = class {
       const { answers } = await this.asReader().getEach(rec.wl, await wroteSlotOf(rec.wl));
       for (const a of answers) {
         const root = await wroteRootOf(a);
-        if (root) {
+        if (root && !root.near) {
           list = new WroteList(this.asReader(), root.pub, root.qpub);
           break;
         }
@@ -6348,6 +6561,12 @@ var StorageServer = class {
 };
 
 // src/storage.ts
+var WROTE_ASK_MS = 2500;
+var WROTE_SILENT_MS = 3e4;
+var WHO_PEERS = 4;
+var WHO_GRACE_MS = 400;
+var LIST_ID = /^[0-9a-f]{64}$/;
+var meshOnly = /* @__PURE__ */ new WeakMap();
 var UNLISTED_SPACE = "__unlisted";
 var TOMBSTONE_SPACE = "~deleted";
 var PAGES_SPACES = ["public", "user", "epublic"];
@@ -6491,6 +6710,9 @@ var PeerPigeonStorage = class {
     this.instanceId = `storage-${Math.random().toString(36).slice(2, 11)}`;
     this.crossTabChannel = null;
     this.crossTabSeenNoticeIds = /* @__PURE__ */ new Set();
+    // The mesh (§20.10)
+    this.wroteAsks = /* @__PURE__ */ new Map();
+    this.silent = /* @__PURE__ */ new Map();
     const userId = String(options.userId ?? "").trim();
     if (!userId) {
       throw new Error("PeerPigeonStorage requires a non-empty userId");
@@ -6962,19 +7184,19 @@ var PeerPigeonStorage = class {
     return JSON.stringify(["pp-storage-signed-v1", op, r.space, r.key, r.ownerId ?? null, r.value ?? null, r.version, r.updatedAt]);
   }
   /** The key that signed a change, if its signature holds (and an upsert's time is its record's); else null. */
-  async verifiedSigner(mutation) {
+  async verifiedSigner(mutation, from = []) {
     try {
       if (mutation.op === "delete") {
         if (typeof mutation.signer !== "string" || typeof mutation.sig !== "string") return null;
         const existing = await this.requireDriver().get(this.makePk(mutation.space, mutation.key));
         const text2 = this.signedText("delete", { space: mutation.space, key: mutation.key, ownerId: existing?.ownerId ?? mutation.ownerId ?? null, value: null, version: 0, updatedAt: mutation.timestamp });
-        return await (0, import_unsea4.verifyMessage)(text2, mutation.sig, mutation.signer) && await this.provenEnough(mutation, text2) ? mutation.signer : null;
+        return await (0, import_unsea4.verifyMessage)(text2, mutation.sig, mutation.signer) && await this.provenEnough(mutation, text2, from) ? mutation.signer : null;
       }
       const r = mutation.record;
       if (!r || typeof r.signer !== "string" || typeof r.sig !== "string") return null;
       if (r.updatedAt !== mutation.timestamp || r.space !== mutation.space || r.key !== mutation.key) return null;
       const text = this.signedText("upsert", r);
-      return await (0, import_unsea4.verifyMessage)(text, r.sig, r.signer) && await this.provenEnough(mutation, text) ? r.signer : null;
+      return await (0, import_unsea4.verifyMessage)(text, r.sig, r.signer) && await this.provenEnough(mutation, text, from) ? r.signer : null;
     } catch {
       return null;
     }
@@ -6987,25 +7209,125 @@ var PeerPigeonStorage = class {
     return { k, v: await wroteHash(`${seed}
 ${text}`), at };
   }
-  /** This person's own list, when they have post-quantum keys and there are servers. */
+  /** The lists read and written here: over the servers' link, or by the mesh alone. */
+  book() {
+    if (this.servers) return WroteBook.of(this.servers);
+    const on = this.gossip ?? this;
+    let link = meshOnly.get(on);
+    if (!link) meshOnly.set(on, link = noServers(new MemoryBlobCache()));
+    return WroteBook.of(link);
+  }
+  /** The peers a message came by: the neighbour that passed it on, then the peer it is from. */
+  cameBy(data) {
+    return [.../* @__PURE__ */ new Set([data.fromPeer, data.message.sender])].filter((p) => typeof p === "string" && !!p && p !== this.peerId);
+  }
+  isWroteAsk(v) {
+    const a = v;
+    return a?.__ppType === "pp-storage-wrote-req-v1" && typeof a.req === "string" && a.req.length <= 128 && typeof a.origin === "string" && !!a.origin && typeof a.list === "string" && LIST_ID.test(a.list);
+  }
+  isWroteAnswer(v) {
+    const a = v;
+    return a?.__ppType === "pp-storage-wrote-res-v1" && typeof a.req === "string";
+  }
+  askWrote(send, q, enough = () => true) {
+    const req = `${this.makeMutationId(this.userId)}-wrote`;
+    return new Promise((resolve) => {
+      const done = (a) => {
+        clearTimeout(timer);
+        this.wroteAsks.delete(req);
+        resolve(a);
+      };
+      let timer = setTimeout(() => done(null), WROTE_ASK_MS), first = true;
+      this.wroteAsks.set(req, (a) => {
+        if (enough(a)) return done(a);
+        if (first) {
+          first = false;
+          clearTimeout(timer);
+          timer = setTimeout(() => done(a), WHO_GRACE_MS);
+        }
+      });
+      this.syncEnvelope({ __ppType: "pp-storage-wrote-req-v1", req, actorId: this.userId, origin: this.peerId, ...q }).then((e) => {
+        if (!send(e)) done(null);
+      }).catch(() => done(null));
+    });
+  }
+  meshOf(peers) {
+    if (!peers.length || !this.gossip?.sendDirect || !this.peerId) return null;
+    return {
+      peers,
+      ask: async (peer, list, q) => {
+        if ((this.silent.get(peer) ?? 0) > Date.now()) return null;
+        let sent = false;
+        const a = await this.askWrote((e) => sent = this.gossip.sendDirect(peer, e) !== null, { list, ...q });
+        if (!a) {
+          if (sent) {
+            this.silent.set(peer, Date.now() + WROTE_SILENT_MS);
+            if (this.silent.size > 500) this.silent.delete(this.silent.keys().next().value);
+          }
+          return null;
+        }
+        const blobs = {};
+        for (const [address, d] of Object.entries(a.blobs ?? {}).slice(0, 4)) if (typeof d === "string") {
+          try {
+            blobs[address] = fromB64(d);
+          } catch {
+          }
+        }
+        return { roots: Array.isArray(a.roots) ? a.roots : [], blobs };
+      }
+    };
+  }
+  async answerWrote(ask) {
+    if (ask.origin === this.peerId || !this.gossip?.sendDirect) return;
+    void this.ownList();
+    if (isWroteKeys(this.signingKeys) && ask.list === await wroteRoomOf(this.signingKeys.pub, this.signingKeys.qpub)) await this.listUnlisted(false);
+    const list = this.book().list(ask.list);
+    const answer = { __ppType: "pp-storage-wrote-res-v1", req: ask.req, actorId: this.userId, from: this.peerId };
+    if (ask.who) {
+      if (!list?.held) return;
+      answer.holds = true;
+    } else if (Array.isArray(ask.addrs)) {
+      answer.blobs = {};
+      for (const address of ask.addrs.slice(0, 4)) {
+        const sealed = typeof address === "string" && LIST_ID.test(address) ? await this.book().page(address) : null;
+        if (sealed) answer.blobs[address] = toB64(sealed);
+      }
+    } else answer.roots = await list?.give(ask.have && typeof ask.have === "object" ? ask.have : {}) ?? [];
+    this.gossip.sendDirect(ask.origin, await this.syncEnvelope(answer));
+  }
+  /** Peers on the mesh that have this list, a few at most. */
+  async whoHas(list) {
+    if (!this.gossip || !this.peerId) return [];
+    const peers = /* @__PURE__ */ new Set();
+    await this.askWrote((e) => {
+      this.gossip.broadcast(e);
+      return true;
+    }, { list, who: 1 }, (a) => {
+      if (a.holds && typeof a.from === "string" && a.from) peers.add(a.from);
+      return peers.size >= WHO_PEERS;
+    });
+    return [...peers];
+  }
+  /** This person's own list, when they have post-quantum keys. */
   ownList() {
-    return this.servers && isWroteKeys(this.signingKeys) ? WroteBook.of(this.servers).writer(this.signingKeys) : null;
+    return isWroteKeys(this.signingKeys) ? this.book().writer(this.signingKeys) : null;
   }
   unlistedPk(pub, k) {
     return `__unlisted:${pub}:${k}`;
   }
   /**
-   * Puts a change this node just signed in its person's list (§20.3), first on this device. Resolves true once
-   * a server has the list with it. In `transition` nobody waits for that.
+   * Puts a change this node just signed in its person's list (§20.3). Resolves once this device has it kept, and
+   * can give it to a peer that asks (§20.10); the list on the servers follows.
    */
   async listWritten(mutation) {
     const keys = this.signingKeys;
-    if (!isWroteKeys(keys) || mutation.space === "private") return false;
+    if (!isWroteKeys(keys) || mutation.space === "private") return;
     const text = mutation.op === "delete" ? this.signedText("delete", { space: mutation.space, key: mutation.key, ownerId: mutation.ownerId ?? null, value: null, version: 0, updatedAt: mutation.timestamp }) : this.signedText("upsert", mutation.record);
     const item = await this.entryOf(mutation.space, mutation.key, text, mutation.timestamp);
     const row = { pk: this.unlistedPk(keys.pub, item.k), space: UNLISTED_SPACE, key: item.k, v: item.v, at: item.at, pub: keys.pub, qpub: keys.qpub };
     await this.requireDriver().put(row);
-    return await this.ownList()?.add([this.asItem(row)]) ?? false;
+    void this.ownList()?.add([this.asItem(row)]).catch(() => {
+    });
   }
   asItem(row) {
     return { k: row.key, v: row.v, at: row.at, done: () => {
@@ -7016,18 +7338,23 @@ ${text}`), at };
       });
     } };
   }
-  /** The list before the change goes out in `required` (§20.7), beside it otherwise. */
+  /** The change kept for its list before it goes out in `required` (§20.7), beside it otherwise. */
   async listFirst(mutation) {
-    const listed = this.listWritten(mutation).catch(() => false);
+    const listed = this.listWritten(mutation).catch(() => {
+    });
     if (this.required) await listed;
   }
   /** What was written while no server could be reached, or in a visit that ended first, goes in the list now. */
-  async listUnlisted() {
+  async listUnlisted(wait = true) {
     const list = this.ownList();
     if (!list) return;
     const rows = await this.requireDriver().listBySpace(UNLISTED_SPACE);
     const mine = rows.filter((r) => r.pub === list.pub && r.qpub === list.qpub);
-    if (mine.length) await list.add(mine.map((r) => this.asItem(r)));
+    if (!mine.length) return;
+    const added = list.add(mine.map((r) => this.asItem(r)));
+    if (wait) await added;
+    else void added.catch(() => {
+    });
   }
   /** Whether what this node signed here before it kept a list is put in it: its own records, as this device keeps them. */
   async listOwn() {
@@ -7041,18 +7368,29 @@ ${text}`), at };
     }
     return items.length && await list.add(items) ? items.length : 0;
   }
-  async prove(signer, space, key, text, at) {
-    if (!this.servers) return "unknown";
+  async prove(signer, space, key, text, at, from = [], ask = false) {
     const own = this.signingKeys?.pub === signer ? this.signingKeys.qpub : void 0;
     const qpub = own ?? await Promise.resolve(this.qpubOption?.(signer)).catch(() => null);
     if (typeof qpub !== "string" || !qpub) return "unknown";
     const { k, v } = await this.entryOf(space, key, text, at);
-    return WroteBook.of(this.servers).reader(signer, qpub).holds(k, v, at);
+    const list = this.book().reader(signer, qpub);
+    const by = (peers) => {
+      const via = this.meshOf(peers);
+      return via ? { via, first: true } : void 0;
+    };
+    if (from.length) return list.holds(k, v, at, by(from));
+    const up = this.serversUp();
+    const said = up ? await list.holds(k, v, at) : "unknown";
+    if (said === "proven" || !ask) return up ? said : list.holds(k, v, at);
+    const mesh = by(await this.whoHas(await wroteRoomOf(signer, qpub)));
+    if (!mesh) return up ? said : list.holds(k, v, at);
+    const near = await list.holds(k, v, at, mesh);
+    return near === "proven" || !up ? near : said;
   }
   /** §20.7: in `required`, a change its writer's list does not prove counts as one with a bad signature. */
-  async provenEnough(m, text) {
+  async provenEnough(m, text, from) {
     if (!this.required) return true;
-    return await this.prove(m.op === "delete" ? m.signer : m.record?.signer, m.space, m.key, text, m.timestamp) === "proven";
+    return await this.prove(m.op === "delete" ? m.signer : m.record?.signer, m.space, m.key, text, m.timestamp, from) === "proven";
   }
   /**
    * Whether the record here (or on the room's servers) is proven by its writer's list, with a post-quantum
@@ -7065,7 +7403,7 @@ ${text}`), at };
     if (!r?.signer || !r.sig) return "unknown";
     const text = this.signedText("upsert", r);
     if (!await (0, import_unsea4.verifyMessage)(text, r.sig, r.signer).catch(() => false)) return "unproven";
-    return this.prove(r.signer, space, k, text, r.updatedAt);
+    return this.prove(r.signer, space, k, text, r.updatedAt, [], true);
   }
   // ---------------------------------------------------------------- servers
   /**
@@ -7268,6 +7606,7 @@ ${text}`), at };
         rec.owner = this.signingKeys.pub;
         rec.osig = await (0, import_unsea4.signMessage)(await ownerText(rec), this.signingKeys.priv);
       }
+      if (this.required && isWroteKeys(this.signingKeys) && !await this.ownList().settled()) return 0;
       if (this.required && rec.owner && isWroteKeys(this.signingKeys)) rec.wl = await wroteRoomOf(this.signingKeys.pub, this.signingKeys.qpub);
       return await this.servers.put(rec, write);
     } catch {
@@ -7777,7 +8116,15 @@ ${text}`), at };
       })) {
         return;
       }
-      await this.applyRemoteMutation(decrypted);
+      await this.applyRemoteMutation(decrypted, this.cameBy(data));
+      return;
+    }
+    if (this.isWroteAsk(decrypted)) {
+      await this.answerWrote(decrypted);
+      return;
+    }
+    if (this.isWroteAnswer(decrypted)) {
+      this.wroteAsks.get(decrypted.req)?.(decrypted);
       return;
     }
     if (this.isStorageDigest(decrypted)) {
@@ -7795,14 +8142,15 @@ ${text}`), at };
       return;
     }
     if (this.isStorageRetrieveResponse(decrypted)) {
-      await this.handleRetrieveResponse(decrypted);
+      await this.handleRetrieveResponse(decrypted, this.cameBy(data));
     }
   }
-  async applyRemoteMutation(mutation) {
+  /** from: the peers it came by on the mesh, the nearest first (none: from a server). */
+  async applyRemoteMutation(mutation, from = []) {
     const driver = this.requireDriver();
     const pk = this.makePk(mutation.space, mutation.key);
     if (this.signingKeys || this.required) {
-      const signer = await this.verifiedSigner(mutation);
+      const signer = await this.verifiedSigner(mutation, from);
       if (!signer) return false;
       mutation = { ...mutation, actorId: signer };
     }
@@ -8074,7 +8422,7 @@ ${text}`), at };
     }
     await this.broadcastSyncPayload(response);
   }
-  async handleRetrieveResponse(response) {
+  async handleRetrieveResponse(response, from = []) {
     const pending = this.pendingRetrieveRequests.get(response.reqId) ?? null;
     if (pending) {
       this.pendingRetrieveRequests.delete(response.reqId);
@@ -8102,7 +8450,7 @@ ${text}`), at };
         timestamp: typeof response.record.updatedAt === "number" ? response.record.updatedAt : response.timestamp,
         record: response.record
       };
-      await this.applyRemoteMutation(mutation);
+      await this.applyRemoteMutation(mutation, from);
     }
     if (pending) {
       const latest = await this.get(response.space, response.key);

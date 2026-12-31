@@ -16,7 +16,7 @@ async function world(servers = 3) {
   const addServer = async () => {
     const store = new MemoryServerRecordStore();
     const node = scope.node(serverId(), STORAGE_SERVER_ROLE);
-    const server = new StorageServer(node, store);
+    const server = new StorageServer(node, store, { proofs: 'required' });
     await server.start();
     const s = { store, node, server };
     kept.push(s);
@@ -98,7 +98,7 @@ test('§20.2 §20.4 a server takes a root only when both signatures, both places
   assert.ok(await wroteRootOf(kept), 'the real root took the slot back');
   const bad = async (change, why) => {
     const blob = { ...kept.blob, seq: kept.at + 10, prev: kept.at, ...change.blob };
-    const text = JSON.stringify(['pp-wrote-v1', blob.pub, blob.qpub, blob.seq, blob.prev, blob.root]);
+    const text = JSON.stringify(['pp-wrote-v1', blob.pub, blob.qpub, blob.seq, blob.prev, blob.near, blob.root]);
     blob.qsig = await signMessage(text, change.keys ?? classic(ann));
     const [ack] = await a.link.putEach({ room, slot, tag, at: blob.seq, ...change.rec, blob }, sha('x'));
     assert.deepEqual(ack, { ok: false, why }, JSON.stringify(Object.keys(change)));
@@ -108,6 +108,7 @@ test('§20.2 §20.4 a server takes a root only when both signatures, both places
   await bad({ keys: ann, rec: { at: kept.at + 99 } }, 'bad-signature');
   await bad({ keys: ann, rec: { tag: 'b'.repeat(16) } }, 'bad-signature'); // over a root, as something else
   await bad({ keys: ann, blob: { prev: 0 } }, 'behind');
+  await bad({ keys: ann, blob: { prev: 0, near: 'ab'.repeat(8) } }, 'bad-signature'); // a device's own (§20.10)
   assert.deepEqual(await w.kept[0].store.get(room, slot), kept);
   // A server from before this revision checks nothing: a reader does.
   await w.kept[0].store.put({ ...kept, at: kept.at + 1e9, blob: { ...kept.blob, seq: kept.at + 1e9 } });
@@ -344,4 +345,18 @@ test('§20.8 a silent server holds up neither the writer nor the servers', async
   while (!(await has()) && Date.now() - t < 9_000) await settle(20);
   assert.ok(Date.now() - t < 5_000, `${Date.now() - t} ms`);
   await w.close();
+});
+
+test('§20.7 §20.8 going back: a server in transition lets apps without lists write over what was saved in required', async () => {
+  const w = await world(0), ann = await w.person(), store = new MemoryServerRecordStore(), node = w.scope.node(serverId(), STORAGE_SERVER_ROLE);
+  const server = new StorageServer(node, store); await server.start();
+  const a = await w.open('account', ann, { owner: ann.pub, proofs: 'required' });
+  await a.st.put('public', 'n', 'required', { waitForServers: true });
+  const room = await ownedRoomOf(ann.pub);
+  assert.equal((await store.list(room))[0].wl, await wroteRoomOf(ann.pub, ann.qpub), 'precondition: saved with its list named');
+  const back = await w.open('account', classic(ann), { owner: ann.pub });
+  await back.st.put('public', 'n', 'back', { waitForServers: true });
+  const r = await w.open('account', null, { owner: ann.pub });
+  assert.equal((await r.st.get('public', 'n')).value, 'back');
+  await server.close();
 });
