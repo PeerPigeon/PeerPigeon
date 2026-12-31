@@ -1,10 +1,15 @@
 # PeerPigeon storage
 
-**Revision 11** (2026-12-27). Normative. Section numbers are stable: a later revision adds sections or
+**Revision 12** (2026-12-31). Normative. Section numbers are stable: a later revision adds sections or
 words, it does not renumber or reuse them.
 
 Changelog:
 
+- Revision 12 (2026-12-31): §20 added, §3.5 added, and §0.1 says where the post-quantum signature is. A person keeps ONE pages
+  store of what they wrote, in every room, with one hybrid signature on its root. Records and rooms do not grow:
+  a hybrid signature on each change (§0.1 until now) is about 4.5 KB for each record, and a list for each person
+  in each room about 8 KB a person. On the wire: a new kind of record on the servers, which servers from before
+  this keep like any other. §3.5: a listing checks what the servers hold as a read does.
 - Revision 11 (2026-12-27): §19 added. A server counts a record as given to another server only once that server
   has it. Until now it counted a record as given when it was put into the link, so a server that came back
   after being off, or whose link broke, could go without what it missed, and serve the older record.
@@ -58,7 +63,8 @@ MUST with no test is a bug in this spec or in the tests.
 §0.1 Every signature a node makes for storage (a signed change, §3; an owner signature for a server,
 §7.4; a clear, §9; a stats or follow ask and a pass, §10) MUST be an UnSea hybrid signature
 (`pq1.<ecdsa>.<mldsa>`, UnSea spec §3), and a node or server MUST verify it against both the signer's
-`pub` and `qpub`.
+`pub` and `qpub`. For a signed change (§3) and an owner signature (§7.4) this is met through the signer's list
+(§20): the record keeps its classic signature, and the hybrid one is on the root of the list that holds it.
 
 §0.2 A classic signature (ECDSA alone) MAY be read for records written before this revision, and MUST
 NOT be made for a new write.
@@ -69,10 +75,10 @@ and stays.
 **Known gaps (revision 1).** These are where the code does not yet meet §0; they are the work that
 follows this spec.
 
-- A signer is identified by its `pub` alone (`mutation.signer`, a record's `owner`), and changes are
-  signed with `signMessage(text, priv)`: classic ECDSA. §0.1 needs the signer's `qpub` carried (or
-  found from its `pub`) and hybrid signing.
-- `verifyMessage(text, sig, pub)` is called with a `pub` string, so a server cannot check the ML-DSA half.
+- Changes and owner signatures are post-quantum only where the signer has a list (§20) and the reader is
+  `required` (§20.7). By default nothing is refused yet.
+- Clears (§9), stats and follow asks and passes (§10) are still signed with classic ECDSA.
+- The gaps of §20 itself are listed there.
 - Waiting for the servers to be found is a local check every 200 ms (no network). It SHOULD wait on the
   event that says they are linked, as §6.5 asks of everything else.
 
@@ -139,6 +145,9 @@ anything.
 ```
 { type: 'pp-storage-op-v1', opId, op, space, key, actorId, timestamp, record, signer, sig, ownerId }
 ```
+
+§3.5 A listing MUST leave out a record a server holds that §3.2 or §3.3 would drop, as a read of that one record
+does.
 
 ---
 
@@ -323,7 +332,9 @@ and on storage servers, which are nodes.
 | §6.1 cross-tab | `tests/storage-cross-tab.test.mjs` |
 | §7–§10 | `tests/storage-servers.test.mjs` |
 | §7.1, §7.4, §7.5, §10.2, §10.3 formats | `tests/storage-conformance.test.mjs` |
-| §0 | not yet: added with the hybrid-signature change |
+| §3.5 | `tests/storage-listing-checked.test.mjs` |
+| §0.1 (signed changes), §20.1–§20.9 | `tests/storage-wrote.test.mjs` |
+| §0.1 (clears, asks, passes) | not yet |
 | §13.1, §13.2, §13.3 | `tests/app-listing.test.mjs` |
 | §14.1, §14.2, §14.3 | `tests/storage-wait-servers.test.mjs` |
 | §15.1, §15.2, §15.3 | `tests/storage-pull.test.mjs` |
@@ -488,3 +499,102 @@ the others in it are kept.
 *Note:* the maintainer, Dec 27, 2026: "losing shit is unacceptable". Found with two PigeonFS servers and a reader:
 one stopped, a record written, started again; the other sent the room as soon as its side of the new link was open,
 the returning server's side was not listening yet, and it was never sent again (3 runs of 3).
+
+---
+
+## §20 What a person wrote: one list, one post-quantum signature
+
+A change is signed with ECDSA P-256 (§3). A quantum computer can work out the private key from the public one, and
+then sign as that person. A list closes that: each person keeps one list of what they wrote, in every room, and signs
+its root with a hybrid signature. Nothing is added to a record, to a room, or for each person in a room. A reader
+looks up only the people whose records it wants proven.
+
+§20.1 **The list.** A writer with hybrid keys (`pub`, `qpub`) has one pages store (`pages.md`), whatever number of rooms
+they write in: name `"peerpigeon-wrote:" + pub`, not encrypted, `search: false`, 4 KB pages, with leases. It has one
+entry for each record slot they wrote, the newest change to it (a delete too): writing a slot again replaces its entry,
+so an older version of a record is no longer proven. An entry is `[V, at]` under the key `K`:
+
+```
+V  = b64url(sha256(seed + "\n" + signedText))                 (seed: §7.1; signedText: §3.1)
+at = the change's timestamp
+K  = b64url(sha256("pp-wrote-slot-v1:" + room + ":" + slot))   for a `user` record, and any record of an owned room
+K  = b64url(sha256(seed + ":wrote:" + space + ":" + key))      for any other
+```
+
+`room` and `slot` are those of §7.1. A room's seed holds its name and its secret, so a list MUST NOT tell what was
+written, nor in which room, to someone who does not have both. (Anyone who has the two keys can see how many
+records the person wrote and when.) `private` records MUST NOT be in it.
+
+§20.2 **Its root.** The root is kept on the servers as a record (§7.2) of a room of its own, made from BOTH keys:
+
+```
+room = sha256("pp-wrote-room-v1:" + pub + ":" + qpub)
+slot = sha256("pp-wrote-root-v1:" + room)
+tag  = first 16 hex of sha256("pp-wrote-tag-v1")
+blob = { pp: 'pp-wrote-v1', pub, qpub, seq, prev, root, qsig }
+qsig = the hybrid signature of JSON.stringify(['pp-wrote-v1', pub, qpub, seq, prev, root])
+```
+
+`root` is the pages store's root, `seq` MUST be higher than that of the root it was made from, whose `seq` is `prev` (0: none), and
+SHOULD be the time in ms. The record's `at` MUST equal `seq`. Pages are found by their SHA-256, so the signature on the
+root covers every entry. The write token MUST be made from `qpriv`, so a server from before this revision, which
+checks nothing else, is written only by who has it (`sha256("pp-wrote-write-v1:" + qpriv)`).
+
+§20.3 **Writing it.** A writer with hybrid keys MUST put every signed change in its list, also in a room with no list yet, and MUST keep each
+entry on the device until it has seen it in a root from the servers, so a closed app or a lost link loses none.
+Before it writes, a writer MUST have the newest root from the servers. When no server answers it MUST NOT write
+(it would start an empty list over the real one), and it writes when they are linked again. Two devices of one person
+can write at once: the one whose root did not hold (§20.4 `behind`), or that hears of a newer root without its
+entries, MUST read the newest one and add its entries to that.
+
+§20.4 **A server and roots.** A server MUST take a record that has the tag of §20.2, or whose slot already holds a root, only when the room, slot, `at` and `qsig`
+all hold (else `bad-signature`), and, in a `put`, only when `prev` is not lower than the `seq` it has (else `behind`). A
+root that holds MUST replace anything in its slot that is not one, whatever its write token, so nobody can sit in it first.
+
+§20.5 **Keeping it.** Pages not renewed are dropped (`pages.md` §5), and a person may be away for a year. So a server
+that holds a root MUST renew every page it names, at least once a day, on whichever servers hold them. A writer
+SHOULD too.
+
+§20.6 **Reading it.** `proof(record)` says one of three things, and a reader needs the signer's `qpub` from somewhere it
+trusts, never from the record or the list:
+
+- `proven`: a root signed by both keys names the entry, and `V` and `at` are the record's;
+- `unproven`: the list was read, is as new as the record, and does not hold it;
+- `unknown`: no `qpub`, no list, a list older than the record, or one that could not be read.
+
+Anything a reader does not understand MUST be `unknown`, and only `proven` proves anything. A reader MUST NOT go back to a root older
+than one it has seen from that writer. Of several servers' answers it MUST take the newest root that holds, so one
+server's bad or old answer does not hide a good one. A server or a peer that holds a list back can make a record
+`unknown`; it cannot make a forged one `proven`.
+
+§20.7 **`transition` and `required`.** In `transition` (the default) lists are made and can be read, and nothing is refused
+for want of one, so apps and servers from before this revision go on working. In `required`, a node MUST treat a change
+that is not `proven` as one whose signature does not verify (§3.3), wherever it came from (the mesh, a server, a pages store),
+and MUST have its own entry in its list before it sends a change. `required` MUST NOT be turned on where someone still writes with an app that
+makes no list.
+
+§20.8 **Overwriting on a server.** Someone with a forged P-256 key could also put a record over the real one. In `required`,
+a `user` record, or one of an owned room, goes to the servers with `wl`: the room (§20.2) of its writer's list. A server
+MUST take a record with `wl` only when that list is `owner`'s and its entry for the slot has the record's `at`
+(else `not-proven`; when it cannot read the list, `later`, and it stays owed), and MUST NOT replace a record that has `wl` with one that
+does not have the same. The record grows by 64 characters; no signature is kept with it.
+
+§20.9 **The cost** MUST NOT depend on how many people are in a room: a room's records, and what a node downloads to join
+one, are the same size with lists as without.
+
+**Known gaps (revision 12).**
+
+- A root is read from the servers only. Its pages also come from neighbours (`files.md`), but with no server
+  linked everything is `unknown`; so `required` is not for rooms meant to work with no server (§16.4) until a root
+  also travels on the mesh.
+- §20.8 keeps the first `wl` a slot had. A forger can still be first in a slot nobody has written, and a server that never
+  had a record can be given a forged one with the same `at`. Readers refuse both.
+- A person's list whose page is gone from every server cannot be added to until that page is back.
+- A change of `qpub` starts a new list.
+- An owner's clear or erase of their room (§9) is still signed with P-256 alone, so someone with a forged key could
+  erase an owned room from the servers. The owner's devices keep their records (§16.1).
+- Only keys an app passes whole (`qpub` and `qpriv` too) make a list; a node's own key does not yet.
+- A reader asks all of a room's servers at once, so it downloads up to three copies of a root and of each page.
+
+*Note:* the maintainer, Dec 31, 2026: "1 room post-quantum not 1 room + each peer!!", and that PeerPigeon is to handle
+millions of peers in a mesh.
