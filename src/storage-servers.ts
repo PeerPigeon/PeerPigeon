@@ -20,7 +20,7 @@ import { verifyMessage } from 'unsea';
 import { subtle } from './subtle.js';
 import { RoomStats, packPoints, unpackPoints, MINUTE_MS, type RoomStatsStore, type RoomStatsPoint } from './room-stats.js';
 import { PeerPigeonPages } from './pages.js';
-import { WroteList, wroteRootOf, wroteSlotKey, wroteSlotOf, wroteTag } from './wrote.js';
+import { WroteList, type WroteRoot, wroteRoomOf, wroteRootOf, wroteSlotKey, wroteSlotOf, wroteTag } from './wrote.js';
 import type { PeerPigeonNode } from './index.js';
 
 export const STORAGE_SERVER_NETWORK = 'peerpigeon-storage';
@@ -191,11 +191,11 @@ type Msg =
   // The owner clearing records off a server, signed (see clearText): the server moves them aside and takes
   // no copy of them as old or older again. moved: how many it had.
   // erase: deleted outright, not set aside. by: an owned room's owner, clearing their own room (not the server's).
-  | { pp: typeof PP; t: 'clear'; req: string; room: string; slots: string[]; at: number; sig: string; erase?: boolean; by?: string }
+  | { pp: typeof PP; t: 'clear'; req: string; room: string; slots: string[]; at: number; sig: string; erase?: boolean; by?: string; qpub?: string; qsig?: string }
   | { pp: typeof PP; t: 'clearr'; req: string; ok: boolean; moved?: number; why?: string }
   // Told to the peers watching the room once records are cleared, with the owner's signature (by: the key):
   // a peer that trusts that key drops its own copies of them (see Storage's clearers).
-  | { pp: typeof PP; t: 'cleared'; room: string; slots: string[]; at: number; sig: string; by: string; erase?: boolean }
+  | { pp: typeof PP; t: 'cleared'; room: string; slots: string[]; at: number; sig: string; by: string; erase?: boolean; qpub?: string; qsig?: string }
   // A room's history (how many were in it, over time), asked as stats are: by the owner or a pass.
   | { pp: typeof PP; t: 'roomstats'; req: string; room: string; from: number; to: number; at: number; sig: string; by?: string; until?: number; gsig?: string }
   | { pp: typeof PP; t: 'roomstatsr'; req: string; ok: boolean; step?: number; points?: unknown }
@@ -265,7 +265,8 @@ function soonAfter<T>(asks: Promise<T | null>[], wanted: (v: T | null) => boolea
   });
 }
 
-const strip = ({ wh: _wh, ...rec }: ServerRecord): Omit<ServerRecord, 'wh'> => rec;
+/** A record as a node is given it: without its write token's hash, and without `wl`, which only servers use (§20.9). */
+const strip = ({ wh: _wh, wl: _wl, ...rec }: ServerRecord): Omit<ServerRecord, 'wh'> => rec;
 
 function isMsg(data: unknown): data is Msg {
   return !!data && typeof data === 'object' && (data as { pp?: unknown }).pp === PP && typeof (data as { t?: unknown }).t === 'string';
@@ -477,7 +478,7 @@ export function defaultBlobCache(): BlobCache {
 // ---------------------------------------------------------------------------
 
 type LinkListener = (event: { type: 'servers'; room: string; servers: string[] } | { type: 'changed'; rec: Omit<ServerRecord, 'wh'> }
-  | { type: 'cleared'; server: string; room: string; slots: string[]; at: number; sig: string; by: string; erase?: boolean }) => void;
+  | { type: 'cleared'; server: string; room: string; slots: string[]; at: number; sig: string; by: string; erase?: boolean; qpub?: string; qsig?: string }) => void;
 
 /**
  * A peer's link to the storage servers: a small PeerPigeon node in the
@@ -646,7 +647,7 @@ export class StorageServerLink {
     }
     if (data.t === 'cleared') {
       if (validRoom(data.room) && validSlots(data.slots) && typeof data.at === 'number' && typeof data.sig === 'string' && typeof data.by === 'string') {
-        this.emit({ type: 'cleared', server: from, room: data.room, slots: data.slots, at: data.at, sig: data.sig, by: data.by, ...(data.erase ? { erase: true } : {}) });
+        this.emit({ type: 'cleared', server: from, room: data.room, slots: data.slots, at: data.at, sig: data.sig, by: data.by, ...(data.erase ? { erase: true } : {}), ...(typeof data.qpub === 'string' && typeof data.qsig === 'string' ? { qpub: data.qpub, qsig: data.qsig } : {}) });
       }
       return;
     }
@@ -818,19 +819,24 @@ export class StorageServerLink {
   /**
    * Clears records off one server, signed by `sign`: as its owner (the default), or as an owned room's owner
    * (options.by, their key). options.erase: the server deletes them outright instead of setting them aside.
+   * options.hybrid: the signer's post-quantum public key, and a hybrid signature by the whole pair (§9.4); a server
+   * in `required` clears nothing of a person with a list without it.
    */
-  async clearAt(serverId: string, room: string, slots: string[], sign: (text: string) => Promise<string>, waitMs = 6_000, options: { erase?: boolean; by?: string } = {}): Promise<number | null> {
+  async clearAt(serverId: string, room: string, slots: string[], sign: (text: string) => Promise<string>, waitMs = 6_000, options: { erase?: boolean; by?: string; hybrid?: { qpub: string; sign: (text: string) => Promise<string> } } = {}): Promise<number | null> {
     const all = [...new Set(slots)];
     if (!validRoom(room) || !validSlots(all, Infinity) || !(await this.linkTo(serverId, waitMs))) return null;
     let moved = 0;
     for (let i = 0; i < all.length; i += CLEAR_MAX_SLOTS) {
       const part = all.slice(i, i + CLEAR_MAX_SLOTS);
       const at = Date.now();
-      const sig = await sign(clearText(serverId, room, part, at, !!options.erase)).catch(() => null);
-      if (!sig) return null;
+      const text = clearText(serverId, room, part, at, !!options.erase);
+      const sig = await sign(text).catch(() => null);
+      const qsig = options.hybrid ? await options.hybrid.sign(text).catch(() => null) : undefined;
+      if (!sig || qsig === null) return null;
       const answer = await this.ask(serverId, {
         pp: PP, t: 'clear', req: newReq(), room, slots: part, at, sig,
         ...(options.erase ? { erase: true } : {}), ...(options.by ? { by: options.by } : {}),
+        ...(options.hybrid && qsig ? { qpub: options.hybrid.qpub, qsig } : {}),
       });
       if (answer?.t !== 'clearr' || !answer.ok) return null;
       moved += answer.moved ?? 0;
@@ -859,9 +865,17 @@ export class StorageServerLink {
 
   /** Writes a record to the room's servers; resolves with how many took it. */
   async put(rec: Omit<ServerRecord, 'wh'>, write: string): Promise<number> {
+    return (await this.putAnswers(rec, write)).took;
+  }
+
+  /** put, and whether a server refused it for want of its writer's list (§20.12): worth sending again once that is there. */
+  async putAnswers(rec: Omit<ServerRecord, 'wh'>, write: string): Promise<{ took: number; unlisted: boolean }> {
     const servers = this.serversFor(rec.room);
     const acks = await Promise.all(servers.map((id) => this.ask(id, { pp: PP, t: 'put', req: newReq(), rec, write })));
-    return acks.filter((a) => a?.t === 'ack' && a.ok).length;
+    return {
+      took: acks.filter((a) => a?.t === 'ack' && a.ok).length,
+      unlisted: acks.some((a) => a?.t === 'ack' && !a.ok && (a.why === 'later' || a.why === 'not-proven')),
+    };
   }
 
   /** The newest copy of a record the room's servers hold, or null. */
@@ -1214,6 +1228,9 @@ export const grantText = (owner: string, member: string, until: number): string 
 /** What the owner signs to take a pass back from `member` at this server (restore: to give it back). */
 export const revokeText = (serverId: string, member: string, at: number, restore: boolean): string => JSON.stringify(['pp-ss-revoke', 1, serverId, member, at, restore]);
 
+/** How long a server waits before it asks again for a list a record named (§20.11). */
+const LEARN_MS = 4_000;
+
 /** The most slots one clear names (a client clears more in turns). */
 export const CLEAR_MAX_SLOTS = 200;
 
@@ -1238,11 +1255,17 @@ export interface StorageServerOptions {
    */
   pageDays?: number;
   /**
-   * 'required': a record saved with its writer's list named (`wl`) is replaced only by one that list proves (spec
-   * §20.8). Only where every writer's app is `required` too. 'transition' (the default): nothing is refused for it,
-   * so apps can go back to an earlier version and still write over their records.
+   * 'required': what a person with a list (§20) writes, clears or erases is taken only when that list, or its
+   * post-quantum key, says so (spec §9.4, §20.8, §20.11). Readers can still be in 'transition' (§20.12), but every app
+   * that writes must give storage the whole key pair. 'transition' (the default): nothing is refused for it, so apps
+   * can go back to an earlier version and still write over their records.
    */
   proofs?: 'transition' | 'required';
+  /**
+   * Where the server keeps whose list is whose (§20.11): a person's P-256 key, and the first list seen of it. Must
+   * outlast a restart (PigeonFS: lists.json in its folder). In memory when not given, learned again from its records.
+   */
+  lists?: { get(pub: string): string | null | undefined | Promise<string | null | undefined>; set(pub: string, list: string): void | Promise<void> };
   /**
    * The signing key of the account that runs this server (a PigeonIdP account's `pub`), or a function
    * giving it. Anyone can ask a server who its owner is; only the owner gets its stats.
@@ -1325,6 +1348,8 @@ export class StorageServer {
     const kept = new Set<string>();
     this.required = options.proofs === 'required';
     this.history = new RoomStats(options.roomStats);
+    const whose = new Map<string, string>();
+    this.lists = options.lists ?? { get: (pub) => whose.get(pub), set: (pub, list) => { whose.set(pub, list); } };
     this.revoked = options.revoked ?? { has: (m) => kept.has(m), set: (m, r) => { if (r) kept.add(m); else kept.delete(m); } };
     node.on('message', (m) => { if (m.kind === 'direct' && m.fromPeerId) void this.onMessage(m.fromPeerId, m.data).catch(() => {}); });
     node.on('peerConnected', () => void this.rebalance());
@@ -1341,6 +1366,8 @@ export class StorageServer {
   onRecord(listener: (rec: ServerRecord) => void): void { this.onChange = listener; }
 
   async start(): Promise<void> {
+    // Before it answers anyone: a strict server must know whose list is whose first.
+    await this.learnLists();
     await this.node.start();
     this.timer = setInterval(() => void this.rebalance(), 10_000);
     (this.timer as { unref?: () => void }).unref?.();
@@ -1507,26 +1534,29 @@ export class StorageServer {
   /** Takes a record if it is new or newer, and its write token (or hash) is the slot's. */
   private async take(rec: ServerRecord, handedOver = false): Promise<{ ok: boolean; why?: string }> {
     // Its writer's list first (§20.8): that can ask other servers, and nobody's write to the slot waits for it.
-    if (this.required && rec.wl !== undefined) {
-      const why = await this.unproven(rec);
+    // Whoever has one known here (§20.11) is held to it, whatever the record names; the others to the one it names.
+    const known = this.required && typeof rec.owner === 'string' ? await this.lists.get(rec.owner) ?? null : null;
+    if (this.required && (known || rec.wl !== undefined)) {
+      const why = await this.unproven(known ? { ...rec, wl: known } : rec);
       if (why) return { ok: false, why };
     }
     // Then one at a time for each slot: what it holds is still so when the record is stored.
     const id = `${rec.room}:${rec.slot}`;
-    const turn = (this.taking.get(id) ?? Promise.resolve()).catch(() => {}).then(() => this.takeNow(rec, handedOver));
+    const turn = (this.taking.get(id) ?? Promise.resolve()).catch(() => {}).then(() => this.takeNow(rec, handedOver, !!known));
     this.taking.set(id, turn);
+    if (!known && rec.wl !== undefined) void turn.then((said) => said.ok ? this.learnFrom(rec) : undefined).catch(() => {});
     void turn.catch(() => {}).then(() => { if (this.taking.get(id) === turn) this.taking.delete(id); });
     return turn;
   }
   private readonly taking = new Map<string, Promise<unknown>>();
-  private async takeNow(rec: ServerRecord, handedOver: boolean): Promise<{ ok: boolean; why?: string }> {
+  private async takeNow(rec: ServerRecord, handedOver: boolean, byKnown: boolean): Promise<{ ok: boolean; why?: string }> {
     const have = await this.store.get(rec.room, rec.slot);
     const asRoot = await this.takeRoot(rec, have, handedOver);
     if (asRoot) return asRoot;
     if (!(await ownerSigned(rec))) return { ok: false, why: 'bad-signature' };
     // An owned room takes only its owner's records (signed: checked just above).
     if (rec.room.startsWith('o') && (typeof rec.owner !== 'string' || (await ownedRoomOf(rec.owner)) !== rec.room)) return { ok: false, why: 'not-owner' };
-    if (this.required && have?.wl !== undefined && have.wl !== rec.wl) return { ok: false, why: 'not-proven' };
+    if (this.required && !byKnown && have?.wl !== undefined && have.wl !== rec.wl) return { ok: false, why: 'not-proven' };
     if (have) {
       if (have.wh !== rec.wh) return { ok: false, why: 'not-yours' };
       // A user record's owner is whoever wrote it first; only that key replaces it.
@@ -1553,6 +1583,8 @@ export class StorageServer {
     if (rec.tag !== tag && have?.tag !== tag) return null;
     const root = await wroteRootOf(rec);
     if (!root || root.near) return { ok: false, why: 'bad-signature' };
+    const known = await this.knownList(root.pub, rec.room);
+    if (this.required && known !== rec.room) return { ok: false, why: 'not-yours' };
     if (have && have.tag === tag && await wroteRootOf(have)) {
       if (have.at === rec.at && JSON.stringify(have.blob) === JSON.stringify(rec.blob)) return { ok: true };
       if (!handedOver && root.prev < have.at) return { ok: false, why: 'behind' };
@@ -1561,6 +1593,75 @@ export class StorageServer {
     try { await this.store.put({ ...rec, seen: Date.now() }); } catch { return { ok: false, why: 'full' }; }
     this.onChange?.(rec);
     return { ok: true };
+  }
+
+  /**
+   * §20.11: the list this server knows for a key: the first it saw, kept for good. `seen`: one whose root just held
+   * with both of its keys, which is the known one from now on when there was none.
+   */
+  private knownList(pub: string, seen: string): Promise<string> {
+    // One at a time: two lists for one key can't both be the first.
+    const turn = this.learning.then(async () => {
+      const known = await this.lists.get(pub);
+      if (!known) await this.lists.set(pub, seen);
+      return known || seen;
+    });
+    this.learning = turn.catch(() => {});
+    return turn;
+  }
+  private learning: Promise<unknown> = Promise.resolve();
+  private readonly lists: NonNullable<StorageServerOptions['lists']>;
+
+  /** §20.11: the list a record names for its owner, when this server knows none: read where it is kept, and known once it holds. */
+  private async learnFrom(rec: ServerRecord): Promise<void> {
+    if (!validId(rec.wl) || typeof rec.owner !== 'string' || await this.lists.get(rec.owner)) return;
+    const ask = `${rec.owner}:${rec.wl}`; // for this person: someone else naming the same list holds nothing up
+    if (this.askedFor.has(ask)) return;
+    // Its root can come after the record: again with the next one, a few seconds on.
+    this.askedFor.add(ask);
+    const later = setTimeout(() => this.askedFor.delete(ask), LEARN_MS);
+    (later as { unref?: () => void }).unref?.();
+    for (let i = 0; i < 3 && !this.stopped; i++) {
+      const list = await this.listOf(rec.wl);
+      if (list) { if (list.pub === rec.owner) await this.knownList(rec.owner, rec.wl); return; }
+      await new Promise((r) => setTimeout(r, LEARN_MS / 4));
+    }
+  }
+  private readonly askedFor = new Set<string>();
+
+  /** The lists whose roots are here already, for keys with none known: the oldest root first. Resolves with how many lists. */
+  private async learnLists(): Promise<number> {
+    const roots: { root: WroteRoot; room: string }[] = [];
+    for (const room of await this.store.rooms()) {
+      if (!validId(room)) continue;
+      const root = await wroteRootOf(await this.store.get(room, await wroteSlotOf(room)));
+      if (root && !root.near) roots.push({ root, room });
+    }
+    roots.sort((a, b) => a.root.seq - b.root.seq);
+    for (const { root, room } of roots) await this.knownList(root.pub, room);
+    return roots.length;
+  }
+
+  /**
+   * How ready this server's records are for `required`: of those with an owner, how many their owner's list proves
+   * (`proven`), does not hold (`unproven`: their owner's device has not listed them, §20.13), could not be told
+   * (`unknown`), and how many are of owners with no list (`noList`: taken as before). Nothing is changed.
+   */
+  async checkProofs(): Promise<{ proven: number; unproven: number; unknown: number; noList: number }> {
+    const n = { proven: 0, unproven: 0, unknown: 0, noList: 0 };
+    for (const room of await this.store.rooms()) {
+      for (const rec of await this.store.list(room)) {
+        if (this.stopped) return n;
+        if (typeof rec.owner !== 'string') continue;
+        const known = await this.lists.get(rec.owner);
+        if (!known) { n.noList++; continue; }
+        const list = await this.listOf(known);
+        const said = !list ? 'unknown' : list.pub !== rec.owner ? 'unproven' : await list.holds(await wroteSlotKey(rec.room, rec.slot), null, rec.at);
+        // Read whole and without it, however old the list: its owner has not listed this one.
+        n[said === 'unknown' && list?.read ? 'unproven' : said]++;
+      }
+    }
+    return n;
   }
 
   /** This server as someone who reads lists: its own copy first, then the other servers'. */
@@ -1597,20 +1698,27 @@ export class StorageServer {
     if (!validId(rec.wl) || typeof rec.owner !== 'string') return 'not-proven';
     const have = await this.store.get(rec.room, rec.slot);
     if (have && have.at >= rec.at) return null; // not stored anyway
-    let list = this.writers.get(rec.wl);
-    if (!list) {
-      const { answers } = await this.asReader().getEach(rec.wl, await wroteSlotOf(rec.wl));
-      for (const a of answers) {
-        const root = await wroteRootOf(a);
-        if (root && !root.near) { list = new WroteList(this.asReader(), root.pub, root.qpub); break; }
-      }
-      if (!list) return 'later';
-      this.writers.set(rec.wl, list);
-      if (this.writers.size > 500) this.writers.delete(this.writers.keys().next().value as string);
-    }
+    const list = await this.listOf(rec.wl);
+    if (!list) return 'later';
     if (list.pub !== rec.owner) return 'not-proven';
     const proof = await list.holds(await wroteSlotKey(rec.room, rec.slot), null, rec.at);
     return proof === 'proven' ? null : proof === 'unproven' ? 'not-proven' : 'later';
+  }
+
+  /** The list kept in a room (§20.2), to read from; null when no server gave its root. */
+  private async listOf(room: string): Promise<WroteList | null> {
+    const had = this.writers.get(room);
+    if (had) return had;
+    const { answers } = await this.asReader().getEach(room, await wroteSlotOf(room));
+    for (const a of answers) {
+      const root = await wroteRootOf(a);
+      if (!root || root.near) continue;
+      const list = new WroteList(this.asReader(), root.pub, root.qpub);
+      this.writers.set(room, list);
+      if (this.writers.size > 500) this.writers.delete(this.writers.keys().next().value as string);
+      return list;
+    }
+    return null;
   }
 
   /** §20.5: the pages of every list whose root is here, their leases started again. Resolves with how many lists. */
@@ -1801,11 +1909,18 @@ export class StorageServer {
           && typeof data.at === 'number' && Math.abs(Date.now() - data.at) <= STATS_SKEW_MS
           && await verifyMessage(clearText(id, data.room, data.slots, data.at, erase), data.sig, signer).catch(() => false);
         if (!fine) return void this.send(from, { pp: PP, t: 'clearr', req: data.req, ok: false, why: 'not-owner' });
+        // §9.4: with the post-quantum key too, and in `required` the one of the signer's known list.
+        const hybrid = data.qsig !== undefined || data.qpub !== undefined;
+        const held = hybrid && typeof data.qpub === 'string' && typeof data.qsig === 'string'
+          && await verifyMessage(clearText(id, data.room, data.slots, data.at, erase), data.qsig, { pub: signer!, qpub: data.qpub }).catch(() => false);
+        if (hybrid && !held) return void this.send(from, { pp: PP, t: 'clearr', req: data.req, ok: false, why: 'bad-signature' });
+        const list = this.required ? await this.lists.get(signer!) : null;
+        if (list && (!held || await wroteRoomOf(signer!, data.qpub as string) !== list)) return void this.send(from, { pp: PP, t: 'clearr', req: data.req, ok: false, why: 'not-proven' });
         if (!this.store.remove) return void this.send(from, { pp: PP, t: 'clearr', req: data.req, ok: false, why: 'unsupported' });
         const moved = await this.store.remove(data.room, data.slots, data.at, erase ? { erase: true } : undefined);
         this.send(from, { pp: PP, t: 'clearr', req: data.req, ok: true, moved });
         for (const peer of this.watchers.get(data.room)?.keys() ?? []) {
-          this.send(peer, { pp: PP, t: 'cleared', room: data.room, slots: data.slots, at: data.at, sig: data.sig, by: signer!, ...(erase ? { erase: true } : {}) });
+          this.send(peer, { pp: PP, t: 'cleared', room: data.room, slots: data.slots, at: data.at, sig: data.sig, by: signer!, ...(erase ? { erase: true } : {}), ...(held ? { qpub: data.qpub, qsig: data.qsig } : {}) });
         }
         return;
       }

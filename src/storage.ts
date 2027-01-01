@@ -156,6 +156,8 @@ export interface StorageOptions extends StorageSyncOptions {
    * Only where every writer's app makes a list. 'transition' (the default): nothing is refused for want of one.
    */
   proofs?: 'transition' | 'required';
+  /** How long after the room's servers link its older records go in their writer's list (§20.13): 15 s; below 0, never by itself. */
+  coverAfterMs?: number;
   /** A writer's post-quantum public key, from somewhere trusted (their account, say); null when not known. */
   qpubOf?: (pub: string) => string | null | undefined | Promise<string | null | undefined>;
   /**
@@ -250,6 +252,9 @@ const PAGES_SPACES = ['public', 'user', 'epublic'] as StorageSpace[];
 /** pages.md §6.8: the device's own list of what it wrote (space, key, time; no value), kept beside its records
  * under a space no app lists. */
 const WRITTEN_SPACE = 'pp-written' as StorageSpace;
+/** §20.13: that a room's older records are in a person's list (never sent). */
+const COVERED_SPACE = 'pp-covered' as StorageSpace;
+const COVER_LANES = 8;
 type WrittenRow = { pk: string; space: StorageSpace; key: string; wrote: StorageSpace; at: number };
 const TOMBSTONE_KEEP_MS = 180 * 24 * 60 * 60 * 1000;
 
@@ -494,6 +499,7 @@ export class PeerPigeonStorage {
   private signingKeys: { pub: string; priv: string; qpub?: string; qpriv?: string } | null;
   private readonly required: boolean;
   private readonly qpubOption: StorageOptions['qpubOf'];
+  private readonly coverAfterMs: number;
   private readonly ownSigningKeys: { pub: string; priv: string; qpub?: string; qpriv?: string } | null;
   // Storage servers, when there are any (see storage-servers.ts).
   private servers: StorageServerLink | null = null;
@@ -559,6 +565,7 @@ export class PeerPigeonStorage {
     this.signingKeys = signerOf(options.signingKeys);
     this.required = options.proofs === 'required';
     this.qpubOption = options.qpubOf;
+    this.coverAfterMs = options.coverAfterMs ?? 15_000;
     this.ownSigningKeys = this.signingKeys;
     this.onGossipMessageBound = (data) => {
       this.handleGossipMessage(data).catch(() => {
@@ -1012,6 +1019,7 @@ export class PeerPigeonStorage {
     if (this.closed) return;
     this.closed = true;
     if (this.foldTimer) { clearTimeout(this.foldTimer); this.foldTimer = null; }
+    if (this.coverTimer) { clearTimeout(this.coverTimer); this.coverTimer = null; }
     this.servers = null;
     this.serversReady = false;
     this.serversWaitDone?.();
@@ -1209,7 +1217,15 @@ export class PeerPigeonStorage {
   /** The change kept for its list before it goes out in `required` (§20.7), beside it otherwise. */
   private async listFirst(mutation: StorageMutation): Promise<void> {
     const listed = this.listWritten(mutation).catch(() => {});
+    this.listing = this.listing.then(() => listed);
     if (this.required) await listed;
+  }
+  private listing: Promise<unknown> = Promise.resolve();
+
+  /** Once all this node signed so far is in its person's list on the servers (false: no server took that). */
+  private async listed(): Promise<boolean> {
+    await this.listing;
+    return await this.ownList()?.settled() ?? false;
   }
 
   /** What was written while no server could be reached, or in a visit that ended first, goes in the list now. */
@@ -1221,6 +1237,100 @@ export class PeerPigeonStorage {
     if (!mine.length) return;
     const added = list.add(mine.map((r) => this.asItem(r)));
     if (wait) await added; else void added.catch(() => {});
+  }
+
+  /**
+   * §20.13: what this person wrote in this room before they had a list, put in it as the servers hold it now: in
+   * their own room all of it, in any other what this device keeps or noted that it wrote. Done once for each list on
+   * a device; by itself, `coverAfterMs` after the room's servers link, so an app calls it only for a room it opens
+   * briefly. Resolves with how many it listed, or null when it can't be done now (no keys, no server, `required`).
+   */
+  async coverWritten(): Promise<number | null> {
+    return (this.covering ??= this.coverNow().catch(() => null).finally(() => { this.covering = null; }));
+  }
+  private covering: Promise<number | null> | null = null;
+  private coverTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private scheduleCover(): void {
+    if (this.coverTimer || this.required || this.coverAfterMs < 0 || !isWroteKeys(this.signingKeys)) return;
+    this.coverTimer = setTimeout(() => { this.coverTimer = null; if (!this.closed) void this.coverWritten(); }, this.coverAfterMs);
+    (this.coverTimer as { unref?: () => void }).unref?.();
+  }
+
+  private async coverNow(): Promise<number | null> {
+    const list = this.ownList(), me = this.signingKeys?.pub;
+    // Never in `required`: by then a record signed with the classic key alone may be a forgery.
+    if (!list || !me || this.required || !this.servers || !this.serverIds || !this.serversUp()) return null;
+    const pk = `__covered:${await wroteRoomOf(list.pub, list.qpub)}`;
+    if (await this.requireDriver().get(pk)) return 0;
+    const now = this.owner ? (this.owner === me ? await this.ownedNow() : []) : await this.writtenNow(me);
+    if (!now || this.closed || this.signingKeys?.pub !== me) return null;
+    const items: WroteItem[] = [];
+    for (const m of now) {
+      const text = m.op === 'delete'
+        ? this.signedText('delete', { space: m.space, key: m.key, ownerId: m.ownerId ?? null, value: null, version: 0, updatedAt: m.timestamp })
+        : this.signedText('upsert', m.record!);
+      items.push(await this.entryOf(m.space, m.key, text, m.timestamp));
+    }
+    if (items.length && !(await list.add(items))) return null;
+    if (this.closed) return items.length;
+    await this.requireDriver().put({ pk, space: COVERED_SPACE, key: pk, at: Date.now() } as unknown as PersistedRecord);
+    return items.length;
+  }
+
+  /** The newest change the servers hold of each record of this person's own room; null when they could not all be read. */
+  private async ownedNow(): Promise<StorageMutation[] | null> {
+    const newest = new Map<string, StorageMutation>();
+    const take = async (m: unknown): Promise<void> => {
+      if (!this.isStorageMutation(m) || m.space === 'private' || !(await this.entryOk(m))) return;
+      const k = `${m.space} ${m.key}`, had = newest.get(k);
+      if (!had || had.timestamp < m.timestamp) newest.set(k, m);
+    };
+    const pages = await this.roomPages();
+    let since: Record<string, number> = {};
+    if (pages) { for await (const [, m] of pages.range<StorageMutation>()) { if (this.closed) return null; await take(m); } since = { ...this.pagesSeen }; }
+    for (const space of ['public', 'user', 'frozen', 'epublic'] as StorageSpace[]) {
+      const { tag } = await this.slotOf(space, '');
+      // Write-once records are in no pages store: all of them, as a listing reads them.
+      const got = await this.servers!.listSince(this.serverIds!.room, tag, PAGES_SPACES.includes(space) ? since : {});
+      if (!Object.keys(got.now).length) return null;
+      for (const rec of got.recs) if (this.closed) return null; else await take(await this.decryptSyncEnvelope(rec.blob as CipherPayload));
+    }
+    // A fold can have left an older one in the pages store: where this device has a newer one of its own, or a delete,
+    // the servers are asked for that record itself.
+    const out: StorageMutation[] = [];
+    for (const m of newest.values()) {
+      const mine = await this.requireDriver().get(this.makePk(m.space, m.key));
+      const gone = await this.tombstoneOf(m.space, m.key);
+      const newer = Math.max(mine?.updatedAt ?? 0, gone?.at ?? 0) > m.timestamp;
+      const exact = newer ? await this.heldNow(m.space, m.key) : m;
+      if (exact) out.push(exact);
+    }
+    return out;
+  }
+
+  /** Of a room with no owner: the change the servers hold now of each record this device keeps or noted as its own, where that is theirs still. */
+  private async writtenNow(me: string): Promise<StorageMutation[]> {
+    const driver = this.requireDriver(), keys = new Map<string, [StorageSpace, string]>();
+    for (const space of ['public', 'user', 'frozen', 'epublic'] as StorageSpace[]) {
+      for (const r of await driver.listBySpace(space)) if (r.signer === me) keys.set(`${space} ${r.key}`, [space, r.key]);
+    }
+    for (const row of (await driver.listBySpace(WRITTEN_SPACE)) as unknown as WrittenRow[]) keys.set(`${row.wrote} ${row.key}`, [row.wrote, row.key]);
+    const out: StorageMutation[] = [], all = [...keys.values()];
+    for (let i = 0; i < all.length && !this.closed; i += COVER_LANES) {
+      for (const m of await Promise.all(all.slice(i, i + COVER_LANES).map(([space, key]) => this.heldNow(space, key)))) {
+        if (m && (m.op === 'delete' ? m.signer : m.record?.signer) === me) out.push(m);
+      }
+    }
+    return out;
+  }
+
+  /** The newest change the servers hold of one record, when its signature holds; else null. */
+  private async heldNow(space: StorageSpace, key: string): Promise<StorageMutation | null> {
+    if (!this.servers || !this.serverIds) return null;
+    const rec = await this.servers.get(this.serverIds.room, (await this.slotOf(space, key)).slot).catch(() => null);
+    const m = rec ? await this.decryptSyncEnvelope(rec.blob as CipherPayload).catch(() => null) : null;
+    return this.isStorageMutation(m) && m.space === space && m.key === key && await this.entryOk(m) ? m : null;
   }
 
   /** Whether what this node signed here before it kept a list is put in it: its own records, as this device keeps them. */
@@ -1236,10 +1346,16 @@ export class PeerPigeonStorage {
     return items.length && await list.add(items) ? items.length : 0;
   }
 
+  /** A key's post-quantum half, from this node's own pair or from whoever the app trusts (qpubOf); null when not known. */
+  private async qpubFor(pub: string): Promise<string | null> {
+    const own = this.signingKeys?.pub === pub ? this.signingKeys.qpub : undefined;
+    const qpub = own ?? await Promise.resolve(this.qpubOption?.(pub)).catch(() => null);
+    return typeof qpub === 'string' && qpub ? qpub : null;
+  }
+
   private async prove(signer: string, space: StorageSpace, key: string, text: string, at: number, from: string[] = [], ask = false): Promise<Proof> {
-    const own = this.signingKeys?.pub === signer ? this.signingKeys.qpub : undefined;
-    const qpub = own ?? await Promise.resolve(this.qpubOption?.(signer)).catch(() => null);
-    if (typeof qpub !== 'string' || !qpub) return 'unknown';
+    const qpub = await this.qpubFor(signer);
+    if (!qpub) return 'unknown';
     const { k, v } = await this.entryOf(space, key, text, at);
     const list = this.book().reader(signer, qpub);
     const by = (peers: string[]) => { const via = this.meshOf(peers); return via ? { via, first: true } : undefined; };
@@ -1299,6 +1415,7 @@ export class PeerPigeonStorage {
           void this.migrateToServers().catch(() => {});
           void this.pullFromServers().catch(() => {});
           this.scheduleFold();
+          this.scheduleCover();
         }
       } else if (event.type === 'changed' && event.rec.room === room) {
         void this.applyServerRecord(event.rec, false).catch(() => {});
@@ -1316,6 +1433,7 @@ export class PeerPigeonStorage {
       void this.migrateToServers().catch(() => {});
       void this.pullFromServers().catch(() => {});
       this.scheduleFold();
+      this.scheduleCover();
     }
   }
 
@@ -1373,7 +1491,8 @@ export class PeerPigeonStorage {
    */
   async eraseFromServers(waitMs = 6_000): Promise<number | null> {
     if (!this.owner || !this.servers || !this.serverIds || this.signingKeys?.pub !== this.owner) return null;
-    const priv = this.signingKeys.priv;
+    const keys = this.signingKeys, priv = keys.priv;
+    const hybrid = isWroteKeys(keys) ? { qpub: keys.qpub, sign: (text: string) => signMessage(text, keys) } : undefined; // §9.4
     const room = this.serverIds.room;
     // An owner's rooms share one room on the servers: this one's records are the ones with its tags.
     const tags = new Set<string>();
@@ -1385,7 +1504,7 @@ export class PeerPigeonStorage {
       if (!recs) continue;
       const slots = recs.filter((r) => tags.has(r.tag)).map((r) => r.slot);
       if (!slots.length) { took = true; continue; }
-      const n = await this.servers.clearAt(id, room, slots, (text) => signMessage(text, priv), waitMs, { erase: true, by: this.owner }).catch(() => null);
+      const n = await this.servers.clearAt(id, room, slots, (text) => signMessage(text, priv), waitMs, { erase: true, by: this.owner, ...(hybrid ? { hybrid } : {}) }).catch(() => null);
       if (n !== null) { took = true; erased += n; }
     }
     return took ? erased : null;
@@ -1398,7 +1517,7 @@ export class PeerPigeonStorage {
    */
   signAs(keys: { pub: string; priv: string; qpub?: string; qpriv?: string } | null): void {
     this.signingKeys = signerOf(keys) ?? this.ownSigningKeys;
-    if (this.serversReady) void this.listUnlisted().catch(() => {});
+    if (this.serversReady) { void this.listUnlisted().catch(() => {}); this.scheduleCover(); }
   }
 
   /** Who signs this peer's changes now (an account's key after signAs), or null when unsigned. */
@@ -1475,9 +1594,13 @@ export class PeerPigeonStorage {
       }
       // §20.7: the list on the servers has it first, so whoever reads it there finds it proven.
       if (this.required && isWroteKeys(this.signingKeys) && !(await this.ownList()!.settled())) return 0;
-      // §20.8: what may replace it is only what this person's list proves.
-      if (this.required && rec.owner && isWroteKeys(this.signingKeys)) rec.wl = await wroteRoomOf(this.signingKeys.pub, this.signingKeys.qpub);
-      return await this.servers.put(rec, write);
+      // §20.8: what may replace it is only what this person's list proves. §20.12: said in both modes, so a server that
+      // does not keep the list itself knows whose it is.
+      if (rec.owner && isWroteKeys(this.signingKeys)) rec.wl = await wroteRoomOf(this.signingKeys.pub, this.signingKeys.qpub);
+      const said = await this.servers.putAnswers(rec, write);
+      // §20.12: a strict server waits for the list. It goes there, and then the record again.
+      if (!said.unlisted || !rec.owner || !isWroteKeys(this.signingKeys) || !(await this.listed())) return said.took;
+      return (await this.servers?.putAnswers(rec, write))?.took ?? said.took;
     } catch {
       return 0;
     }
@@ -1487,10 +1610,16 @@ export class PeerPigeonStorage {
    * Records cleared off a server by a key this node trusts to clear (clearers): its copies of them as old
    * or older go, each with a tombstone so a peer that still has one does not bring it back.
    */
-  private async applyServerClear(c: { server: string; room: string; slots: string[]; at: number; sig: string; by: string; erase?: boolean }): Promise<number> {
+  private async applyServerClear(c: { server: string; room: string; slots: string[]; at: number; sig: string; by: string; erase?: boolean; qpub?: string; qsig?: string }): Promise<number> {
     // A key trusted to clear, or this owned room's own owner (erasing their room).
     if (!(this.clearers.has(c.by) || (!!this.owner && c.by === this.owner)) || !this.serverIds) return 0;
     if (!(await verifyMessage(clearText(c.server, c.room, c.slots, c.at, !!c.erase), c.sig, c.by).catch(() => false))) return 0;
+    // §9.4: and by the post-quantum key this node trusts for it, not the one the message names.
+    if (this.required || c.qsig !== undefined) {
+      const qpub = await this.qpubFor(c.by);
+      if (!qpub && this.required) return 0;
+      if (qpub && !(c.qsig && await verifyMessage(clearText(c.server, c.room, c.slots, c.at, !!c.erase), c.qsig, { pub: c.by, qpub }).catch(() => false))) return 0;
+    }
     const slots = new Set(c.slots);
     const driver = this.requireDriver();
     let dropped = 0;
@@ -1610,6 +1739,18 @@ export class PeerPigeonStorage {
           if (!this.signingKeys || this.signingKeys.pub !== this.owner) throw new Error('Only the owner writes an owned room');
           rec.owner = this.owner;
           rec.osig = await signMessage(await ownerText(rec), this.signingKeys.priv);
+          // §20.1: listed as its records are, so a strict server takes it (§20.11).
+          const list = this.ownList();
+          if (list) {
+            const item = { k: await wroteSlotKey(rec.room, slot), v: await wroteHash(`${this.serverIds.seed}\n${await ownerText(rec)}`), at: rec.at };
+            const listed = list.add([item]).catch(() => false);
+            if (this.required) await listed;
+            if (isWroteKeys(this.signingKeys)) rec.wl = await wroteRoomOf(this.signingKeys.pub, this.signingKeys.qpub);
+            const said = await this.servers.putAnswers(rec, write);
+            if (!said.took && !(said.unlisted && await listed && await this.servers?.put(rec, write))) throw new Error('No storage server took the pages store');
+            this.pagesSeen = this.foldSeen;
+            return;
+          }
         }
         if (!(await this.servers.put(rec, write))) throw new Error('No storage server took the pages store');
         this.pagesSeen = this.foldSeen;

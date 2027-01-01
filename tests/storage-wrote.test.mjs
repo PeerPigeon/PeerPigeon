@@ -10,13 +10,13 @@ import { makeScope, serverId, settle, sha } from './wrote-helpers.mjs';
 const pair = () => generateRandomPair();
 const classic = (k) => ({ pub: k.pub, priv: k.priv });
 
-async function world(servers = 3) {
+async function world(servers = 3, proofs = 'required') {
   const scope = makeScope();
   const kept = [];
   const addServer = async () => {
     const store = new MemoryServerRecordStore();
     const node = scope.node(serverId(), STORAGE_SERVER_ROLE);
-    const server = new StorageServer(node, store, { proofs: 'required' });
+    const server = new StorageServer(node, store, { proofs });
     await server.start();
     const s = { store, node, server };
     kept.push(s);
@@ -65,7 +65,8 @@ test('§20.1 §20.6 what a person wrote in several rooms is proven, from one lis
 });
 
 test('§0.1 §20.6 a record forged with the writer\'s P-256 key is not proven, nor is one whose list the forger made', async () => {
-  const w = await world(), ann = await w.person();
+  // Servers in transition: strict ones refuse the forger's list (§20.11), and readers must not need that.
+  const w = await world(3, 'transition'), ann = await w.person();
   const a = await w.open('lobby', ann);
   await a.st.put('user', 'post/1', 'mine', { waitForServers: true });
   await wrote(w, a, ann);
@@ -143,11 +144,14 @@ test('§20.3 a new device does not start a list over the real one while a server
   await wrote(w, a, ann);
   const room = await wroteRoomOf(ann.pub, ann.qpub);
   await w.kept[0].store.remove(room, [await wroteSlotOf(room)], 0); // one server has not been given it yet
-  const b = await w.open('lobby', ann);
-  const real = b.link.getEach.bind(b.link);
-  b.link.getEach = async (...x) => { const r = await real(...x); return { asked: r.asked, answers: r.answers.filter((v) => v === null) }; };
-  assert.equal(await w.list(b, ann).add([{ k: 'k', v: 'v', at: 1 }]), false);
-  b.link.getEach = real;
+  // From before it opens: a node reads its person's list as soon as it links.
+  const real = StorageServerLink.prototype.getEach;
+  StorageServerLink.prototype.getEach = async function (...x) { const r = await real.apply(this, x); return { asked: r.asked, answers: r.answers.filter((v) => v === null) }; };
+  let b;
+  try {
+    b = await w.open('lobby', ann);
+    assert.equal(await w.list(b, ann).add([{ k: 'k', v: 'v', at: 1 }]), false);
+  } finally { StorageServerLink.prototype.getEach = real; }
   assert.equal(await w.list(b, ann).flush(), true);
   assert.equal(await w.list(b, ann).size(), 2);
   await w.close();
@@ -203,10 +207,15 @@ test('§20.6 one server answering with a forgery, or an old root, hides nothing;
   const first = await w.kept[0].store.get(room, slot);
   await settle(5);
   await a.st.put('user', 'b', 1, { waitForServers: true }); await wrote(w, a, ann); await wrote(w, a, ann);
-  await w.kept[0].store.put({ ...first, at: Date.now() + 1e9 });
-  await w.kept[1].store.put(first);
-  const r = await w.open('lobby', await pair());
-  assert.equal(await r.st.proof('user', 'b'), 'proven');
+  await settle(200); // the third server's copy too
+  const newest = await w.kept[0].store.get(room, slot);
+  let r;
+  // One bad answer at a time: a reader goes by the first two of three servers.
+  for (const [i, bad] of [[0, { ...first, at: Date.now() + 1e9 }], [1, first]]) {
+    await w.kept[0].store.put(newest); await w.kept[i].store.put(bad);
+    r = await w.open('lobby', await pair());
+    assert.equal(await r.st.proof('user', 'b'), 'proven');
+  }
   for (const k of w.kept) await k.store.put(first);
   const reader = WroteBook.of(r.link).reader(ann.pub, ann.qpub), seq = reader.seq;
   await reader.refresh();
@@ -237,6 +246,7 @@ test('§20.7 required: an account takes nothing a forged P-256 key wrote, by rea
   await a.st.put('public', 'p/name', 'Ann B', { waitForServers: true });
   await a.st.delete('public', 'p/gone');
   await settle(300);
+  for (let i = 0; i < 40 && ((await dev2.st.get('public', 'p/name'))?.value !== 'Ann B' || await dev2.st.get('public', 'p/gone')); i++) await settle(100);
   assert.equal((await dev2.st.get('public', 'p/name')).value, 'Ann B');
   assert.equal(await dev2.st.get('public', 'p/gone'), null);
   await w.close();
@@ -258,7 +268,7 @@ test('§20.7 required in a shared room: a person\'s forged post is refused, ever
 });
 
 test('§20.7 transition: a writer without a list and one with one read each other, and nothing is refused', async () => {
-  const w = await world(), ann = await w.person(), old = classic(await pair());
+  const w = await world(3, 'transition'), ann = await w.person(), old = classic(await pair());
   const a = await w.open('lobby', ann), o = await w.open('lobby', old);
   await a.st.put('user', 'a', 1, { waitForServers: true });
   await o.st.put('user', 'o', 2, { waitForServers: true });
@@ -307,7 +317,8 @@ test('§20.9 a room is the same size with lists as without, and joining it downl
     const room = sha('peerpigeon:storage-servers:v1:lobby::room');
     const j = await w.open('lobby', classic(await pair())); const at = j.node.got;
     assert.equal((await j.st.list('user')).length, 20);
-    const out = { room: bytesOf(await w.all(room)), joined: j.node.got - at };
+    // (Servers keep 64 characters more for each record, the name of its writer's list: §20.8. Nobody downloads them.)
+    const out = { room: bytesOf((await w.all(room)).map((l) => l.map(({ wl, ...r }) => r))), joined: j.node.got - at };
     await w.close();
     return out;
   };

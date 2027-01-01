@@ -315,6 +315,9 @@ export class WroteList {
     } catch { return 'unknown'; }
   }
 
+  /** Whether its root has been read (from the servers, or kept from them). */
+  get read(): boolean { return !!this.current; }
+
   // ---------------------------------------------------------------- writing
 
   /** Writes with these keys from now on (this person's own list). */

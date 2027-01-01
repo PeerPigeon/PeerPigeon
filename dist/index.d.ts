@@ -199,6 +199,8 @@ type LinkListener = (event: {
     sig: string;
     by: string;
     erase?: boolean;
+    qpub?: string;
+    qsig?: string;
 }) => void;
 /**
  * A peer's link to the storage servers: a small PeerPigeon node in the
@@ -304,10 +306,16 @@ declare class StorageServerLink {
     /**
      * Clears records off one server, signed by `sign`: as its owner (the default), or as an owned room's owner
      * (options.by, their key). options.erase: the server deletes them outright instead of setting them aside.
+     * options.hybrid: the signer's post-quantum public key, and a hybrid signature by the whole pair (§9.4); a server
+     * in `required` clears nothing of a person with a list without it.
      */
     clearAt(serverId: string, room: string, slots: string[], sign: (text: string) => Promise<string>, waitMs?: number, options?: {
         erase?: boolean;
         by?: string;
+        hybrid?: {
+            qpub: string;
+            sign: (text: string) => Promise<string>;
+        };
     }): Promise<number | null>;
     /** Writes a record to the servers closest to its room (linking to them if needed): what each answered. */
     putEach(rec: Omit<ServerRecord, 'wh'>, write: string): Promise<{
@@ -324,6 +332,11 @@ declare class StorageServerLink {
     }>;
     /** Writes a record to the room's servers; resolves with how many took it. */
     put(rec: Omit<ServerRecord, 'wh'>, write: string): Promise<number>;
+    /** put, and whether a server refused it for want of its writer's list (§20.12): worth sending again once that is there. */
+    putAnswers(rec: Omit<ServerRecord, 'wh'>, write: string): Promise<{
+        took: number;
+        unlisted: boolean;
+    }>;
     /** The newest copy of a record the room's servers hold, or null. */
     get(room: string, slot: string): Promise<Omit<ServerRecord, 'wh'> | null>;
     /** The servers closest to a blob's address, linked (waits up to `waitMs` for new links). */
@@ -486,11 +499,20 @@ interface StorageServerOptions {
      */
     pageDays?: number;
     /**
-     * 'required': a record saved with its writer's list named (`wl`) is replaced only by one that list proves (spec
-     * §20.8). Only where every writer's app is `required` too. 'transition' (the default): nothing is refused for it,
-     * so apps can go back to an earlier version and still write over their records.
+     * 'required': what a person with a list (§20) writes, clears or erases is taken only when that list, or its
+     * post-quantum key, says so (spec §9.4, §20.8, §20.11). Readers can still be in 'transition' (§20.12), but every app
+     * that writes must give storage the whole key pair. 'transition' (the default): nothing is refused for it, so apps
+     * can go back to an earlier version and still write over their records.
      */
     proofs?: 'transition' | 'required';
+    /**
+     * Where the server keeps whose list is whose (§20.11): a person's P-256 key, and the first list seen of it. Must
+     * outlast a restart (PigeonFS: lists.json in its folder). In memory when not given, learned again from its records.
+     */
+    lists?: {
+        get(pub: string): string | null | undefined | Promise<string | null | undefined>;
+        set(pub: string, list: string): void | Promise<void>;
+    };
     /**
      * The signing key of the account that runs this server (a PigeonIdP account's `pub`), or a function
      * giving it. Anyone can ask a server who its owner is; only the owner gets its stats.
@@ -614,6 +636,29 @@ declare class StorageServer {
      * one. null: neither this record nor the one in its slot is a root.
      */
     private takeRoot;
+    /**
+     * §20.11: the list this server knows for a key: the first it saw, kept for good. `seen`: one whose root just held
+     * with both of its keys, which is the known one from now on when there was none.
+     */
+    private knownList;
+    private learning;
+    private readonly lists;
+    /** §20.11: the list a record names for its owner, when this server knows none: read where it is kept, and known once it holds. */
+    private learnFrom;
+    private readonly askedFor;
+    /** The lists whose roots are here already, for keys with none known: the oldest root first. Resolves with how many lists. */
+    private learnLists;
+    /**
+     * How ready this server's records are for `required`: of those with an owner, how many their owner's list proves
+     * (`proven`), does not hold (`unproven`: their owner's device has not listed them, §20.13), could not be told
+     * (`unknown`), and how many are of owners with no list (`noList`: taken as before). Nothing is changed.
+     */
+    checkProofs(): Promise<{
+        proven: number;
+        unproven: number;
+        unknown: number;
+        noList: number;
+    }>;
     /** This server as someone who reads lists: its own copy first, then the other servers'. */
     private asReader;
     private readonly required;
@@ -621,6 +666,8 @@ declare class StorageServer {
     private readonly writers;
     /** §20.8: why a record may not be taken for want of its writer's proof; null when it may. */
     private unproven;
+    /** The list kept in a room (§20.2), to read from; null when no server gave its root. */
+    private listOf;
     /** §20.5: the pages of every list whose root is here, their leases started again. Resolves with how many lists. */
     renewLists(): Promise<number>;
     /** An ask signed, for this server and recently, by its owner or by someone holding the owner's pass. */
@@ -1360,6 +1407,8 @@ declare class WroteList {
         first: boolean;
     }): Promise<Proof>;
     private fromServers;
+    /** Whether its root has been read (from the servers, or kept from them). */
+    get read(): boolean;
     /** Writes with these keys from now on (this person's own list). */
     own(keys: WroteKeys): this;
     /** Whether everything given to add is in the list on the servers as last written. */
@@ -1531,6 +1580,8 @@ interface StorageOptions extends StorageSyncOptions {
      * Only where every writer's app makes a list. 'transition' (the default): nothing is refused for want of one.
      */
     proofs?: 'transition' | 'required';
+    /** How long after the room's servers link its older records go in their writer's list (§20.13): 15 s; below 0, never by itself. */
+    coverAfterMs?: number;
     /** A writer's post-quantum public key, from somewhere trusted (their account, say); null when not known. */
     qpubOf?: (pub: string) => string | null | undefined | Promise<string | null | undefined>;
     /**
@@ -1618,6 +1669,7 @@ declare class PeerPigeonStorage {
     private signingKeys;
     private readonly required;
     private readonly qpubOption;
+    private readonly coverAfterMs;
     private readonly ownSigningKeys;
     private servers;
     private serverIds;
@@ -1743,10 +1795,32 @@ declare class PeerPigeonStorage {
     private asItem;
     /** The change kept for its list before it goes out in `required` (§20.7), beside it otherwise. */
     private listFirst;
+    private listing;
+    /** Once all this node signed so far is in its person's list on the servers (false: no server took that). */
+    private listed;
     /** What was written while no server could be reached, or in a visit that ended first, goes in the list now. */
     private listUnlisted;
+    /**
+     * §20.13: what this person wrote in this room before they had a list, put in it as the servers hold it now: in
+     * their own room all of it, in any other what this device keeps or noted that it wrote. Done once for each list on
+     * a device; by itself, `coverAfterMs` after the room's servers link, so an app calls it only for a room it opens
+     * briefly. Resolves with how many it listed, or null when it can't be done now (no keys, no server, `required`).
+     */
+    coverWritten(): Promise<number | null>;
+    private covering;
+    private coverTimer;
+    private scheduleCover;
+    private coverNow;
+    /** The newest change the servers hold of each record of this person's own room; null when they could not all be read. */
+    private ownedNow;
+    /** Of a room with no owner: the change the servers hold now of each record this device keeps or noted as its own, where that is theirs still. */
+    private writtenNow;
+    /** The newest change the servers hold of one record, when its signature holds; else null. */
+    private heldNow;
     /** Whether what this node signed here before it kept a list is put in it: its own records, as this device keeps them. */
     listOwn(): Promise<number>;
+    /** A key's post-quantum half, from this node's own pair or from whoever the app trusts (qpubOf); null when not known. */
+    private qpubFor;
     private prove;
     /** §20.7: in `required`, a change its writer's list does not prove counts as one with a bad signature. */
     private provenEnough;

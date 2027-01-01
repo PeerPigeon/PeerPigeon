@@ -73,8 +73,9 @@ test('a folded room lists the same, from its pages store and only what came afte
   // (A delete in the same millisecond as the put is missed by a peer that has the put: as before the pages store.)
   await settle(5);
   await a.storage.delete('public', 'gone');
-  await settle(100);
-  const before = await b.storage.list('public');
+  // The delete goes out beside the writes before it: until the server has it.
+  let before;
+  for (let i = 0; i < 50; i++) { await settle(100); before = await b.storage.list('public'); if (before.length === 300) break; }
   assert.equal(before.length, 300, JSON.stringify(before.map((r) => r.key).filter((k) => !k.startsWith('n/'))));
   assert.ok(b.link.listed >= 300, 'unfolded: every record comes from the servers');
 

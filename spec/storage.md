@@ -81,7 +81,8 @@ follows this spec.
 
 - Changes and owner signatures are post-quantum only where the signer has a list (§20) and the reader is
   `required` (§20.7). By default nothing is refused yet.
-- Clears (§9), stats and follow asks and passes (§10) are still signed with classic ECDSA.
+- Stats and follow asks and passes (§10) are still signed with classic ECDSA. Clears carry both signatures (§9.4); the second is
+  needed only by servers in `required`.
 - The gaps of §20 itself are listed there.
 - Waiting for the servers to be found is a local check every 200 ms (no network). It SHOULD wait on the
   event that says they are linked, as §6.5 asks of everything else.
@@ -347,6 +348,7 @@ and on storage servers, which are nodes.
 | §3.5 | `tests/storage-listing-checked.test.mjs` |
 | §0.1 (signed changes), §20.1–§20.9 | `tests/storage-wrote.test.mjs` |
 | §20.10 | `tests/storage-wrote-mesh.test.mjs` |
+| §9.4, §20.11–§20.13 | `tests/storage-strict-servers.test.mjs` |
 | §0.1 (clears, asks, passes) | not yet |
 | §13.1, §13.2, §13.3 | `tests/app-listing.test.mjs` |
 | §14.1, §14.2, §14.3 | `tests/storage-wait-servers.test.mjs` |
@@ -596,7 +598,8 @@ MUST take a record with `wl` only when that list is `owner`'s and its entry for 
 does not have the same. The record grows by 64 characters; no signature is kept with it.
 
 §20.9 **The cost** MUST NOT depend on how many people are in a room: a room's records, and what a node downloads to join
-one, are the same size with lists as without.
+one, are the same size with lists as without. A server keeps `wl` beside a record, 64 characters, and MUST NOT give it to nodes:
+only servers use it.
 
 §20.10 **With no server: on the mesh.** What a writer has not yet seen in its list on the servers it also keeps in a
 list of its own on the device: the same pages store and root as §20.1 and §20.2, with `prev` 0 and `near` 16 random
@@ -625,17 +628,22 @@ address, in base64. `who` asks which peers have the list at all, and is answered
 - A node from before this revision does not answer, and takes the messages as nothing.
 
 §20.11 **Whose list is whose, on a server.** A server MUST keep, for each P-256 key, the first list whose root it saw hold
-(§20.4) with that `pub`: the key's **known list**. It learns it from the roots it keeps or is asked to keep, in either mode, MUST
-keep it through restarts, and MUST NOT change it: an account's `qpub` never changes (PigeonIdP §4.3). Starting this revision, it
-takes them from the roots it already has, the one it has had longest first. In `required`, for a key with a known list, a server
-MUST refuse (`not-yours`) a root of another list with that `pub`, and (`not-proven`) any record whose `owner` is that key and whose
-`wl` (§20.8) is not that list: also in a slot nobody has written, and also when the record there has no `wl`. A key with no known list (a guest's, or an
-account only older apps have used) is taken as before this revision.
+(§20.4) with that `pub`: the key's **known list**. It learns it, in either mode, from the roots it keeps or is asked to keep, and, since a
+list's servers are not always those of the record, from a record it took whose `wl` (§20.8) names a list it did not know: it MUST read
+that list's root where it is kept, and know it only when the root holds and its `pub` is the record's `owner`. It MUST
+keep it through restarts, and MUST NOT change it: an account's `qpub` never changes (PigeonIdP §4.3). When it starts, it
+takes them from the roots it already has, the oldest root first. In `required`, for a key with a known list, a server
+MUST refuse (`not-yours`) a root of another list with that `pub`, and (`not-proven`, or `later` when it cannot read the list or the list is
+older than the record) any record whose `owner` is that key and which the known list does not prove (§20.8), whatever
+`wl` it carries: also in a slot nobody has written. A key with no known list (a guest's, or an
+account only older apps have used) is taken as before this revision. An owned room's pages store root (`pages.md` §6) has an `owner`, so
+its owner MUST list it too: `V` is then made from the text its `osig` signs (§7.4).
 
 §20.12 **Servers can be strict before readers.** A node with hybrid keys MUST send `wl` (§20.8) in both modes, so that servers can
-be in `required` while nodes are in `transition`. A server asked to take a record that its list does not prove yet answers `later`.
-A node answered `later` MUST have its list on the servers (§20.3) and then send the record again, and MUST NOT count it as kept until then.
-A server's `required` MUST NOT be turned on while an app that gives storage half a key pair is still used with the same accounts: what it writes is refused.
+be in `required` while nodes are in `transition`. A node whose record is answered `later` or `not-proven` MUST have its list on the
+servers (§20.3) and then send the record again, and MUST NOT count it as kept by that server until then.
+A server's `required` MUST NOT be turned on while an app from before this revision, or one that gives storage half a key pair, is still used
+with the same accounts: what it writes is refused.
 
 §20.13 **What was written before.** Records from before a person's apps kept a list are in none. In `transition`, a node that
 has a room open with hybrid keys, and is linked to its servers, MUST once put in its person's list the records there that
@@ -656,7 +664,10 @@ the servers have; in any other room, those this device keeps or noted that it wr
   of them is back, or a server.
 - A known list (§20.11) is the first one a server saw: a server that is new after P-256 is broken can be given a
   forged one first. Readers refuse what it keeps for that; the other servers still hold the real one.
-- A record of an account that nobody covered (§20.13: no device of theirs came back) is `unknown` to readers.
+- A record nobody covered (§20.13: no device of theirs came back, or its room is only ever open for a moment) is `unknown` to readers,
+  and a strict server does not take it from another server: it stays where it is. A server can count them (`checkProofs`)
+  before it is made strict.
+- A server that keeps neither a person's list nor anything they wrote since this revision does not know their list yet.
 - What a guest writes is in no list, so strict readers would not show it. Whether they should is still to be decided.
 - A person's list whose page is gone from every server cannot be added to until that page is back.
 - A change of `qpub` starts a new list.
