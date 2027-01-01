@@ -1,10 +1,14 @@
 # PeerPigeon storage
 
-**Revision 12** (2026-12-31). Normative. Section numbers are stable: a later revision adds sections or
+**Revision 13** (2027-01-01). Normative. Section numbers are stable: a later revision adds sections or
 words, it does not renumber or reuse them.
 
 Changelog:
 
+- Revision 13 (2027-01-01): §9.4, §20.11, §20.12 and §20.13 added. Erasing or clearing a room takes the post-quantum key too, a server
+  keeps one list for each key for good, servers can be strict before readers are, and what people wrote before they had a
+  list is put in it. On the wire: `clear` and `cleared` may carry `qpub` and `qsig`, and `wl` is sent in both modes. Servers and nodes from
+  before this ignore both.
 - Revision 12 (2026-12-31): §20 added, §3.5 added, and §0.1 says where the post-quantum signature is. A person keeps ONE pages
   store of what they wrote, in every room, with one hybrid signature on its root. Records and rooms do not grow:
   a hybrid signature on each change (§0.1 until now) is about 4.5 KB for each record, and a list for each person
@@ -292,6 +296,13 @@ A server MUST refuse any other clear (`not-owner`).
 
 §9.3 A server MUST tell the room's watchers (`cleared`, with the signature and `by`). A node MUST drop
 its own copies only when it trusts `by` as a clearer for that room.
+
+§9.4 **Signed with both keys.** A node with hybrid keys (§20.1) MUST send with a clear its `qpub` and `qsig`, the hybrid signature
+of the text in §9.1, beside `sig`; a server from before this revision reads only `sig`. A server MUST refuse (`bad-signature`) a clear
+whose `qsig` does not hold, in either mode. In `required`, when the key that signs has a known list (§20.11), a server MUST refuse
+(`not-proven`) a clear without them, or whose `qpub` is not that list's, whether it is the room's owner or the
+server's own. `cleared` MUST carry them on, and in `required` a node MUST drop its copies only when `qsig` holds with the `qpub` it trusts for `by`
+(§20.6), never the one in the message.
 
 ---
 
@@ -613,17 +624,44 @@ address, in base64. `who` asks which peers have the list at all, and is answered
   record. That something is not in a root from the mesh MUST NOT be read as `unproven`.
 - A node from before this revision does not answer, and takes the messages as nothing.
 
-**Known gaps (revision 12).**
+§20.11 **Whose list is whose, on a server.** A server MUST keep, for each P-256 key, the first list whose root it saw hold
+(§20.4) with that `pub`: the key's **known list**. It learns it from the roots it keeps or is asked to keep, in either mode, MUST
+keep it through restarts, and MUST NOT change it: an account's `qpub` never changes (PigeonIdP §4.3). Starting this revision, it
+takes them from the roots it already has, the one it has had longest first. In `required`, for a key with a known list, a server
+MUST refuse (`not-yours`) a root of another list with that `pub`, and (`not-proven`) any record whose `owner` is that key and whose
+`wl` (§20.8) is not that list: also in a slot nobody has written, and also when the record there has no `wl`. A key with no known list (a guest's, or an
+account only older apps have used) is taken as before this revision.
+
+§20.12 **Servers can be strict before readers.** A node with hybrid keys MUST send `wl` (§20.8) in both modes, so that servers can
+be in `required` while nodes are in `transition`. A server asked to take a record that its list does not prove yet answers `later`.
+A node answered `later` MUST have its list on the servers (§20.3) and then send the record again, and MUST NOT count it as kept until then.
+A server's `required` MUST NOT be turned on while an app that gives storage half a key pair is still used with the same accounts: what it writes is refused.
+
+§20.13 **What was written before.** Records from before a person's apps kept a list are in none. In `transition`, a node that
+has a room open with hybrid keys, and is linked to its servers, MUST once put in its person's list the records there that
+the person signed and the list lacks: in an owned room whose owner they are, every record the room's pages store and
+the servers have; in any other room, those this device keeps or noted that it wrote (§16.1, `pages.md` §6.8).
+
+- It MUST list a record only when the servers hold that very change now, its signature holds, and nothing newer of that slot is there. A device that was
+  away keeps old copies: one of those in the list would make the newer record on the servers `unproven`.
+- It MUST NOT replace an entry with an older one.
+- It MUST NOT write the records again, and MUST NOT do any of this in `required`: by then P-256 may be broken, and
+  listing would vouch for a forgery.
+- It SHOULD wait until the page has settled, list all of a room's in one write, and remember on the device that the room is done.
+
+**Known gaps (revision 13).**
 
 - With no server, a change is proven only while its writer, or a peer that has proven it since it started, is on the
   mesh: a node keeps others' roots in memory, not on the device. In `required` a node that comes later takes the change once one
   of them is back, or a server.
-- §20.8 keeps the first `wl` a slot had. A forger can still be first in a slot nobody has written, and a server that never
-  had a record can be given a forged one with the same `at`. Readers refuse both.
+- A known list (§20.11) is the first one a server saw: a server that is new after P-256 is broken can be given a
+  forged one first. Readers refuse what it keeps for that; the other servers still hold the real one.
+- A record of an account that nobody covered (§20.13: no device of theirs came back) is `unknown` to readers.
+- What a guest writes is in no list, so strict readers would not show it. Whether they should is still to be decided.
 - A person's list whose page is gone from every server cannot be added to until that page is back.
 - A change of `qpub` starts a new list.
-- An owner's clear or erase of their room (§9) is still signed with P-256 alone, so someone with a forged key could
-  erase an owned room from the servers. The owner's devices keep their records (§16.1).
+- A server owner's passes, taking one back, and the asks for stats and follows (§10) are still signed with P-256 alone. They
+  show who visits a server; they change no record.
 - Only keys an app passes whole (`qpub` and `qpriv` too) make a list; a node's own key does not yet.
 - A reader asks all of a room's servers at once, so it downloads up to three copies of a root and of each page.
 
