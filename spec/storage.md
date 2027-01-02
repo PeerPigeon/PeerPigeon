@@ -1,10 +1,12 @@
 # PeerPigeon storage
 
-**Revision 13** (2027-01-01). Normative. Section numbers are stable: a later revision adds sections or
+**Revision 14** (2027-01-02). Normative. Section numbers are stable: a later revision adds sections or
 words, it does not renumber or reuse them.
 
 Changelog:
 
+- Revision 14 (2027-01-02): §17.2 and §17.3 added. A server asks another which blobs it has before copying, and sends only
+  the others. On the wire: `bhave`, answered with `bhas`, between servers. Servers from before this are still served.
 - Revision 13 (2027-01-01): §9.4, §20.11, §20.12 and §20.13 added. Erasing or clearing a room takes the post-quantum key too, a server
   keeps one list for each key for good, servers can be strict before readers are, and what people wrote before they had a
   list is put in it. On the wire: `clear` and `cleared` may carry `qpub` and `qsig`, and `wl` is sent in both modes. Servers and nodes from
@@ -355,7 +357,7 @@ and on storage servers, which are nodes.
 | §15.1, §15.2, §15.3 | `tests/storage-pull.test.mjs` |
 | §15.4, §15.5 | `tests/storage-server-pace.test.mjs` |
 | §16.1, §16.2, §16.3, §16.4 | `tests/storage-own-data.test.mjs` |
-| §17, §17.1 | `tests/storage-blob-copy.test.mjs` |
+| §17, §17.1, §17.2, §17.3 | `tests/storage-blob-copy.test.mjs` |
 | §18 | `tests/relay-on-demand.test.mjs` |
 | §19.1–§19.6 | `tests/storage-handover.test.mjs` |
 
@@ -469,6 +471,18 @@ for that server's answer (`back`, which every version sends) before sending it t
 pause at least as long as that blob took, so each server spends at most about half its time on the copy. A blob
 counts as given only when the answer says it was kept. (The maintainer, Dec 27, 2026: with only §17, the Mac mini
 still sent faster than the iMac could take in, and each was at a full core in turn.)
+
+§17.2 Asked first. Before it copies blobs to another server, a server MUST ask which of them it has (`bhave`: up to
+1,000 addresses, and which of those the asker keeps as pages that expire) and MUST NOT send the ones that are there.
+The answer (`bhas`) names the ones that are not, by their place in the ask; one that the asker keeps for good and the
+answerer as a page that expires counts as not there, so that it is then kept for good. A server answers only another
+server. A server that does not answer is asked again at the next look; only one that has never
+answered, six asks in a row, is taken for one from before this revision, and sent everything as before. (Found Jan 2, 2027: a server has a new peer ID
+each time it starts, so each restart of one made the other send it every blob it already had, 43 GB in each
+direction, and both were too busy to answer people: reading one name took up to 29 s.)
+
+§17.3 A look with nothing to copy MUST NOT go through the blobs again: a server remembers the ones that every one of their
+linked servers has until its servers or its links to them change.
 
 ---
 

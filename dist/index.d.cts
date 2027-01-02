@@ -416,6 +416,8 @@ interface ServerRecordStore {
     /** May reject (a server keeping no more than it was set to, and full): the put is answered not ok. */
     putBlob?(address: string, sealed: Uint8Array): Promise<void>;
     blobs?(): Promise<string[]>;
+    /** Which of these blobs are here, without reading them (§17.2). A store without it is asked for its whole list. */
+    hasBlobs?(addresses: string[]): Promise<boolean[]>;
     blobUsage?(): Promise<{
         count: number;
         bytes: number;
@@ -452,6 +454,7 @@ declare class MemoryServerRecordStore implements ServerRecordStore {
     getBlob(address: string): Promise<Uint8Array<ArrayBufferLike> | null>;
     putBlob(address: string, sealed: Uint8Array): Promise<void>;
     blobs(): Promise<string[]>;
+    hasBlobs(addresses: string[]): Promise<boolean[]>;
     blobUsage(): Promise<{
         count: number;
         bytes: number;
@@ -700,7 +703,19 @@ declare class StorageServer {
     private answered;
     /** Records handed to a linked server: 'kept' once it says so or has them, 'full', or 'unknown' when it doesn't answer. */
     private syncPart;
-    /** Each blob to the closest servers it was not given yet, one at a time (§17). */
+    /** Which of these blobs this server has. */
+    private holds;
+    /** Asks about blobs waiting for the other server's answer ('bhas'), by req. */
+    private held;
+    /** Asks in a row that a server did not answer, by server. */
+    private readonly unheard;
+    /**
+     * The blobs that every one of their servers linked now has, for these servers and links (§17.3): a look with
+     * nothing to do costs next to nothing, however many blobs there are.
+     */
+    private readonly settled;
+    private settledFor;
+    /** Each blob to the closest servers that don't have it: asked first (§17.2), then one at a time (§17). */
     private copyBlobs;
     /** Copies waiting for the receiving server's answer ('back'), by req. */
     private copies;

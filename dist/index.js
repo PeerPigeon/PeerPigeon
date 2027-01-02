@@ -4769,6 +4769,8 @@ function batches(items) {
   return out;
 }
 var BLOB_COPY_GAP_MS = 20;
+var BLOB_ASK_COUNT = 1e3;
+var BLOB_ASK_TRIES = 6;
 async function sendLater(node, peerId, msg) {
   for (let wait = 50, spent = 0; spent < 15e3; spent += wait, wait = Math.min(500, wait * 2)) {
     await new Promise((r) => setTimeout(r, wait));
@@ -5666,6 +5668,9 @@ var MemoryServerRecordStore = class {
   async blobs() {
     return [...this.blobMap.keys()];
   }
+  async hasBlobs(addresses) {
+    return addresses.map((a) => this.blobMap.has(a));
+  }
   async blobUsage() {
     let bytes = 0;
     for (const b of this.blobMap.values()) bytes += b.length;
@@ -5758,6 +5763,16 @@ var StorageServer = class {
     this.placeAgain = false;
     /** Whether another server has a record this one asked it about, by req: its `at` there, 0 for none (§19.3). */
     this.asked = /* @__PURE__ */ new Map();
+    /** Asks about blobs waiting for the other server's answer ('bhas'), by req. */
+    this.held = /* @__PURE__ */ new Map();
+    /** Asks in a row that a server did not answer, by server. */
+    this.unheard = /* @__PURE__ */ new Map();
+    /**
+     * The blobs that every one of their servers linked now has, for these servers and links (§17.3): a look with
+     * nothing to do costs next to nothing, however many blobs there are.
+     */
+    this.settled = /* @__PURE__ */ new Set();
+    this.settledFor = "";
     /** Copies waiting for the receiving server's answer ('back'), by req. */
     this.copies = /* @__PURE__ */ new Map();
     const kept = /* @__PURE__ */ new Set();
@@ -6223,7 +6238,7 @@ var StorageServer = class {
         const sealed = data.bytes instanceof Uint8Array ? data.bytes : typeof data.d === "string" && data.d.length <= Math.ceil(MAX_BLOB_BYTES / 3) * 4 + 64 ? fromB64(data.d) : null;
         let ok = !!this.store.putBlob && validId(data.addr) && !!sealed && sealed.length <= MAX_BLOB_BYTES + 64;
         if (ok) {
-          const have = await this.store.getBlob(data.addr);
+          const have = this.store.hasBlobs ? (await this.store.hasBlobs([data.addr]))[0] : await this.store.getBlob(data.addr);
           const lease = data.lease === 1;
           if (!have) {
             const kept = await this.store.putBlob(data.addr, sealed).then(() => true, () => false);
@@ -6248,6 +6263,21 @@ var StorageServer = class {
         if (!Array.isArray(data.addrs) || !this.store.blobLease || !this.store.leaseBlob) return;
         const now3 = Date.now();
         for (const a of data.addrs.slice(0, 5e3)) if (validId(a) && await this.store.blobLease(a) != null) await this.store.leaseBlob(a, now3);
+        return;
+      }
+      case "bhave": {
+        if (this.node.getPeerRole(from) !== STORAGE_SERVER_ROLE || !Array.isArray(data.addrs) || data.addrs.length > 2 * BLOB_ASK_COUNT || !Array.isArray(data.leased)) return;
+        const leased = new Set(data.leased);
+        const here = await this.holds(data.addrs);
+        const no = [];
+        for (const [i, addr] of data.addrs.entries()) {
+          if (!here[i] || !leased.has(i) && await this.store.blobLease?.(addr) != null) no.push(i);
+        }
+        this.send(from, { pp: PP, t: "bhas", req: data.req, no });
+        return;
+      }
+      case "bhas": {
+        if (typeof data.req === "string" && Array.isArray(data.no)) this.held.get(data.req)?.(data.no);
         return;
       }
       case "bget": {
@@ -6514,31 +6544,88 @@ var StorageServer = class {
     }
     return "kept";
   }
-  /** Each blob to the closest servers it was not given yet, one at a time (§17). */
+  /** Which of these blobs this server has. */
+  async holds(addrs) {
+    if (!this.store.getBlob) return addrs.map(() => false);
+    if (this.store.hasBlobs) return this.store.hasBlobs(addrs);
+    const all = new Set(await this.store.blobs?.());
+    return addrs.map((a) => all.has(a));
+  }
+  /** Each blob to the closest servers that don't have it: asked first (§17.2), then one at a time (§17). */
   async copyBlobs() {
+    if (!this.store.blobs || !this.store.getBlob) return;
     const servers = await this.servers();
     const selfId = this.node.getClientId();
-    if (this.store.blobs && this.store.getBlob) {
-      const stalled = /* @__PURE__ */ new Set();
-      for (const addr of await this.store.blobs()) {
-        if (this.stopped) return;
-        const closest = closestIds(addr, servers, this.hashed).filter((id) => id !== selfId);
+    const others = servers.filter((id) => id !== selfId);
+    const linkedNow = () => {
+      const up = new Set(this.node.getConnectedPeers());
+      return others.filter((id) => up.has(id));
+    };
+    const linked = linkedNow();
+    if (!linked.length) return;
+    const now3 = `${[...others].sort().join()}|${[...linked].sort().join()}`;
+    if (now3 !== this.settledFor) {
+      this.settled.clear();
+      this.settledFor = now3;
+    }
+    const stalled = /* @__PURE__ */ new Set();
+    const isOld = (id) => (this.unheard.get(id) ?? 0) >= BLOB_ASK_TRIES;
+    const todo = (await this.store.blobs()).filter((addr) => !this.settled.has(addr));
+    for (let from = 0; from < todo.length; from += BLOB_ASK_COUNT) {
+      const part = todo.slice(from, from + BLOB_ASK_COUNT);
+      const closest = /* @__PURE__ */ new Map();
+      const wanted = /* @__PURE__ */ new Map();
+      for (const addr of part) {
+        const ids = servers.length <= STORAGE_REPLICAS ? others : closestIds(addr, servers, this.hashed).filter((id) => id !== selfId);
+        closest.set(addr, ids);
         const given = this.placedBlobs.get(addr) ?? [];
-        const todo = closest.filter((id) => !given.includes(id) && !stalled.has(id) && this.node.getConnectedPeers().includes(id));
-        if (!todo.length) continue;
+        for (const id of ids) {
+          if (given.includes(id) || !linked.includes(id)) continue;
+          let l = wanted.get(id);
+          if (!l) wanted.set(id, l = []);
+          l.push(addr);
+        }
+      }
+      const give = (addr, ids) => this.placedBlobs.set(addr, [.../* @__PURE__ */ new Set([...(this.placedBlobs.get(addr) ?? []).filter((id) => closest.get(addr).includes(id)), ...ids])]);
+      const leases = /* @__PURE__ */ new Map();
+      for (const addr of new Set([...wanted.values()].flat())) leases.set(addr, await this.store.blobLease?.(addr) != null);
+      await Promise.all([...wanted].map(async ([id, addrs]) => {
+        if (stalled.has(id) || isOld(id)) return;
+        const leased = addrs.flatMap((a, i) => leases.get(a) ? [i] : []);
+        const no = await this.answered(this.held, id, { pp: PP, t: "bhave", req: newReq(), addrs, leased });
+        if (!no) {
+          this.unheard.set(id, (this.unheard.get(id) ?? 0) + 1);
+          if (!isOld(id)) stalled.add(id);
+          return;
+        }
+        this.unheard.set(id, -Infinity);
+        const missing = new Set(no);
+        for (const [i, addr] of addrs.entries()) if (!missing.has(i)) give(addr, [id]);
+      }));
+      for (const addr of part) {
+        if (this.stopped) return;
+        const owed = () => closest.get(addr).filter((id) => linked.includes(id) && !(this.placedBlobs.get(addr) ?? []).includes(id));
+        if (!owed().length) {
+          this.settled.add(addr);
+          continue;
+        }
+        const up = new Set(linkedNow());
+        const to = owed().filter((id) => !stalled.has(id) && up.has(id));
+        if (!to.length) continue;
         const sealed = await this.store.getBlob(addr);
         if (!sealed) continue;
         const d = toB64(sealed);
-        const lease = await this.store.blobLease?.(addr) != null;
         const sent = [];
         const started = Date.now();
-        for (const id of todo) {
-          if (await this.copyBlob(id, { pp: PP, t: "bput", addr, d, ...lease ? { lease: 1 } : {} })) sent.push(id);
+        for (const id of to) {
+          if (await this.copyBlob(id, { pp: PP, t: "bput", addr, d, ...leases.get(addr) ? { lease: 1 } : {} })) sent.push(id);
           else stalled.add(id);
         }
-        if (sent.length) this.placedBlobs.set(addr, [...given.filter((id) => closest.includes(id)), ...sent]);
+        if (sent.length) give(addr, sent);
+        if (!owed().length) this.settled.add(addr);
         await new Promise((r) => setTimeout(r, Math.max(BLOB_COPY_GAP_MS, Date.now() - started)));
       }
+      await new Promise((r) => setTimeout(r, 0));
     }
   }
   /** One blob to another server, true once it says it kept it (BLOB_PUT_MS at most). */
