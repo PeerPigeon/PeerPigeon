@@ -1,10 +1,11 @@
 # PeerPigeon storage
 
-**Revision 14** (2027-01-02). Normative. Section numbers are stable: a later revision adds sections or
+**Revision 15** (2027-01-02). Normative. Section numbers are stable: a later revision adds sections or
 words, it does not renumber or reuse them.
 
 Changelog:
 
+- Revision 15 (2027-01-02): §17.4 added. A server copies blobs only over its link to the other one. Nothing on the wire changes.
 - Revision 14 (2027-01-02): §17.2 and §17.3 added. A server asks another which blobs it has before copying, and sends only
   the others. On the wire: `bhave`, answered with `bhas`, between servers. Servers from before this are still served.
 - Revision 13 (2027-01-01): §9.4, §20.11, §20.12 and §20.13 added. Erasing or clearing a room takes the post-quantum key too, a server
@@ -358,6 +359,7 @@ and on storage servers, which are nodes.
 | §15.4, §15.5 | `tests/storage-server-pace.test.mjs` |
 | §16.1, §16.2, §16.3, §16.4 | `tests/storage-own-data.test.mjs` |
 | §17, §17.1, §17.2, §17.3 | `tests/storage-blob-copy.test.mjs` |
+| §17.4 | `tests/storage-large-direct.test.mjs` |
 | §18 | `tests/relay-on-demand.test.mjs` |
 | §19.1–§19.6 | `tests/storage-handover.test.mjs` |
 
@@ -483,6 +485,9 @@ direction, and both were too busy to answer people: reading one name took up to 
 
 §17.3 A look with nothing to copy MUST NOT go through the blobs again: a server remembers the ones that every one of their
 linked servers has until its servers or its links to them change.
+
+§17.4 Copies go over the link between the two servers only: a server MUST NOT send a blob it copies to one it is not
+linked to at that moment (`mesh.md` §4.4 is what the other peers do about one that does).
 
 ---
 

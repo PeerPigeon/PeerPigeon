@@ -1,10 +1,12 @@
 # PeerPigeon mesh
 
-**Revision 4** (2026-12-27). Normative. Section numbers are stable: a later revision adds sections or
+**Revision 5** (2027-01-02). Normative. Section numbers are stable: a later revision adds sections or
 words, it does not renumber or reuse them.
 
 Changelog:
 
+- Revision 5 (2027-01-02): §4.4 added. A large direct message is not spread over the mesh. Nothing on the wire changes;
+  peers from before this still spread theirs, and a peer with this revision stops what reaches it.
 - Revision 4 (2026-12-27): §0.1 relaxed. An identity that lasts only while the peer runs may be P-256 alone.
   Nothing on the wire changes.
 
@@ -118,6 +120,18 @@ membership view.
 §4.3 A message's travel time MUST be worked out from local measurements on each link (link round trips
 and time held), never by comparing clocks of different peers.
 
+§4.4 A direct message longer than 16 KB (the whole frame, in characters) MUST NOT be spread. To a neighbour it goes
+straight. Otherwise its sender MUST NOT give it to more than five neighbours (two when it knows a way to the target),
+and a peer passing it on MUST NOT send it to more than one. One whose target is neither in a peer's live view nor at the
+end of a way it knows MUST go no further there, whoever sent it. Shorter ones still look for their target over every
+link.
+
+Note (not normative): found Jan 2, 2027. A storage server from before storage.md §17.1 copied its blobs, about 170 KB
+each, to a server nobody was linked to. Every peer passed each one on to all its neighbours: one machine took in 13 a
+second and sent each 11 times, its servers were at a full core, and lookups took up to 8 s. In a 50-peer partial mesh a
+large message now arrives every time as an answer (123 of 123) and after any one broadcast (41 of 41), and 117 of 123
+times at a peer that nothing was heard from before.
+
 ---
 
 ## §5 Encryption on the mesh
@@ -162,7 +176,7 @@ mesh MAY still be dialled (signaling over the mesh, PSP).
 |---|---|
 | §2.1, §2.2, §3.1–§3.4 | `tests/peer-signatures.test.mjs` |
 | §2.3 | `tests/peer-id.test.mjs` |
-| §4 | `tests/gossip-delivery.test.mjs`, `tests/cecr-conformance.test.mjs` |
+| §4 | `tests/gossip-delivery.test.mjs`, `tests/cecr-conformance.test.mjs`, `tests/storage-large-direct.test.mjs` (§4.4) |
 | §5.1 | `tests/room-isolation.test.mjs` |
 | §5.2, §5.3 | `tests/crypto-pq.test.mjs`, `tests/gossip-delivery.test.mjs` (crypto API) |
 | §6 | `tests/gossip-delivery.test.mjs` (reserved payloads) |

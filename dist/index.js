@@ -1176,6 +1176,8 @@ function signedByPeer(peerId, text, signature, publicKey) {
 }
 
 // src/gossip.ts
+var LARGE_DIRECT_CHARS = 16 * 1024;
+var LARGE_DIRECT_PATHS = { known: 2, unknown: 5 };
 var RELIABLE_REPAIR_TYPE = "pp-gossip-repair-v1";
 var GOSSIP_AGGREGATE_PROTOCOL = "gossip-echo/1";
 var CECR_ID_WIDTH_BITS = 256;
@@ -2622,6 +2624,8 @@ var _GossipProtocol = class _GossipProtocol {
     }
     const onPathIds = new Set(Array.isArray(message.path) ? message.path : []);
     const learned = this.learnedRouteFor(message.to);
+    const isLarge = JSON.stringify(message).length > LARGE_DIRECT_CHARS;
+    if (isLarge && !routable && !learned) return false;
     if (fromPeerId === null) {
       const firstHops = [];
       const add = (peerId) => {
@@ -2630,7 +2634,7 @@ var _GossipProtocol = class _GossipProtocol {
       add(learned);
       if (routable) for (const next of this.orderedRouteCandidates(message.to, void 0, message.originConfigId)) add(next);
       for (const next of this.neighboursNearest(message.to, connected)) add(next);
-      const paths = this.directPathCount(message.to, firstHops.length);
+      const paths = isLarge ? Math.min(learned ? LARGE_DIRECT_PATHS.known : LARGE_DIRECT_PATHS.unknown, firstHops.length) : this.directPathCount(message.to, firstHops.length);
       let sent = 0;
       for (const next of firstHops) {
         if (sent >= paths) break;
@@ -2677,7 +2681,7 @@ var _GossipProtocol = class _GossipProtocol {
       }
     }
     let forwarded = false;
-    for (const next of connected) {
+    for (const next of isLarge ? this.neighboursNearest(message.to, connected) : connected) {
       if (next === fromPeerId || onPathIds.has(this.compactRoutePeerId(next))) continue;
       try {
         this.mesh.send(next, JSON.stringify({
@@ -2686,6 +2690,7 @@ var _GossipProtocol = class _GossipProtocol {
           path: this.extendRoutePath(message.path, next)
         }));
         forwarded = true;
+        if (isLarge) break;
       } catch {
       }
     }
@@ -6646,6 +6651,7 @@ var StorageServer = class {
   }
   /** One message to a linked peer, waiting (up to 15 s) while its send buffer is full; false if it didn't go. */
   async sendInTurn(peerId, msg) {
+    if (!this.node.getConnectedPeers().includes(peerId)) return false;
     if (this.node.sendDirect(peerId, msg) !== null) return true;
     return sendLater(this.node, peerId, msg);
   }

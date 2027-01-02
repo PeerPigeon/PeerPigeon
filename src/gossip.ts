@@ -386,6 +386,11 @@ type GossipAggregateState = {
   settledEmitted: boolean;
 };
 
+/** A direct message longer than this (as sent, in characters) is large (mesh spec §4.4). */
+const LARGE_DIRECT_CHARS = 16 * 1024;
+/** Most paths its sender gives it: with a known way to the target, and with none. */
+const LARGE_DIRECT_PATHS = { known: 2, unknown: 5 };
+
 const RELIABLE_REPAIR_TYPE = 'pp-gossip-repair-v1';
 const GOSSIP_AGGREGATE_PROTOCOL = 'gossip-echo/1';
 const CECR_ID_WIDTH_BITS = 256;
@@ -2218,6 +2223,11 @@ export class GossipProtocol {
     const onPathIds = new Set(Array.isArray(message.path) ? message.path : []);
     const learned = this.learnedRouteFor(message.to);
 
+    // A large one is never spread (mesh spec §4.4): one copy goes on, to a target this peer knows a way to or has in
+    // its live view, and none otherwise.
+    const isLarge = JSON.stringify(message).length > LARGE_DIRECT_CHARS;
+    if (isLarge && !routable && !learned) return false;
+
     // CECR v1.3 multipath (Section 8.6): the sender of a message for
     // a target that is not its neighbour sends it over k different first
     // hops, k = directPathCount(), in the usual order (learned route, then the
@@ -2234,7 +2244,7 @@ export class GossipProtocol {
       add(learned);
       if (routable) for (const next of this.orderedRouteCandidates(message.to, undefined, message.originConfigId)) add(next);
       for (const next of this.neighboursNearest(message.to, connected)) add(next);
-      const paths = this.directPathCount(message.to, firstHops.length);
+      const paths = isLarge ? Math.min(learned ? LARGE_DIRECT_PATHS.known : LARGE_DIRECT_PATHS.unknown, firstHops.length) : this.directPathCount(message.to, firstHops.length);
       let sent = 0;
       for (const next of firstHops) {
         if (sent >= paths) break;
@@ -2296,8 +2306,9 @@ export class GossipProtocol {
     // once (seenDirectIds), so this cannot loop and costs at most one frame
     // per link; the next hop tries the greedy order again first. On a 50-peer
     // partial mesh, greedy routing alone delivered 35/50 direct messages.
+    // A large one goes to one of them, the nearest to the target (mesh spec §4.4).
     let forwarded = false;
-    for (const next of connected) {
+    for (const next of isLarge ? this.neighboursNearest(message.to, connected) : connected) {
       if (next === fromPeerId || onPathIds.has(this.compactRoutePeerId(next))) continue;
       try {
         this.mesh.send(next, JSON.stringify({
@@ -2306,6 +2317,7 @@ export class GossipProtocol {
           path: this.extendRoutePath(message.path, next),
         }));
         forwarded = true;
+        if (isLarge) break;
       } catch {
         // a neighbour that refuses this frame is skipped
       }

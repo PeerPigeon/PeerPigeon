@@ -2222,6 +2222,8 @@ export class StorageServer {
 
   /** One message to a linked peer, waiting (up to 15 s) while its send buffer is full; false if it didn't go. */
   private async sendInTurn(peerId: string, msg: Msg): Promise<boolean> {
+    // A copy goes over the link to that server or not at all (§17.4): never through other peers.
+    if (!this.node.getConnectedPeers().includes(peerId)) return false;
     if (this.node.sendDirect(peerId, msg) !== null) return true;
     return sendLater(this.node, peerId, msg);
   }
